@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubmitOnceController } from "../src/controllers/submit_once_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { press, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
@@ -77,11 +78,192 @@ describe("SubmitOnceController", () => {
     );
   };
 
-  const turboEnd = (target = form(), success = true) => {
+  const turboEnd = (target = form(), success = true, contentType?: string) => {
     target.dispatchEvent(
-      new CustomEvent("turbo:submit-end", { bubbles: true, detail: { success } }),
+      new CustomEvent("turbo:submit-end", {
+        bubbles: true,
+        detail: { success, fetchResponse: { contentType } },
+      }),
     );
   };
+  const streamType = "text/vnd.turbo-stream.html; charset=utf-8";
+
+  it("holds a successful Turbo submission until explicit completion", async () => {
+    await mountAround(
+      'data-stimeo--submit-once-hold-on-stream-success-value="true"',
+      '<button id="send" type="submit">Send</button>',
+    );
+    const root = query("#root");
+    const button = control("#send");
+    const ends = vi.fn();
+    root.addEventListener("stimeo--submit-once:end", ends);
+    button.disabled = true;
+    turboStart(button);
+    button.disabled = false;
+    form().removeAttribute("aria-busy");
+
+    turboEnd(form(), true, streamType);
+
+    expect(button.disabled).toBe(true);
+    expect(form().getAttribute("aria-busy")).toBeNull();
+    expect(form().getAttribute("data-submitting")).toBe("true");
+    expect(nativeSubmit(button).defaultPrevented).toBe(true);
+    expect(ends).not.toHaveBeenCalled();
+    controller(root).finish();
+    expect(button.disabled).toBe(false);
+    expect(form().hasAttribute("data-submitting")).toBe(false);
+    expect(ends).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, undefined, "true"])(
+    "releases an opted-in submission when Turbo success is %s",
+    async (success) => {
+      await mount('data-stimeo--submit-once-hold-on-stream-success-value="true"');
+      const button = control();
+      turboStart(button);
+
+      form().dispatchEvent(
+        new CustomEvent("turbo:submit-end", {
+          bubbles: true,
+          detail: { success, fetchResponse: { contentType: streamType } },
+        }),
+      );
+
+      expect(button.disabled).toBe(false);
+      expect(form().hasAttribute("data-submitting")).toBe(false);
+    },
+  );
+
+  it.each(["text/html", "text/vnd.turbo-stream.html-extra", undefined])(
+    "releases a successful response with non-stream media type %s",
+    async (contentType) => {
+      await mount('data-stimeo--submit-once-hold-on-stream-success-value="true"');
+      const button = control();
+      turboStart(button);
+      turboEnd(form(), true, contentType);
+      expect(button.disabled).toBe(false);
+      expect(form().hasAttribute("data-submitting")).toBe(false);
+    },
+  );
+
+  it("keeps the original timeout while holding a successful response", async () => {
+    await mountAround(
+      'data-stimeo--submit-once-hold-on-stream-success-value="true" data-stimeo--submit-once-timeout-value="1000"',
+      '<button id="send" type="submit">Send</button>',
+    );
+    const button = control("#send");
+    turboStart(button);
+    await vi.advanceTimersByTimeAsync(600);
+    turboEnd(form(), true, streamType);
+    await vi.advanceTimersByTimeAsync(399);
+    expect(button.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(button.disabled).toBe(false);
+    expect(form().hasAttribute("data-submitting")).toBe(false);
+  });
+
+  it("silently releases a held successful response on a true detach", async () => {
+    await mountAround(
+      'data-stimeo--submit-once-hold-on-stream-success-value="true"',
+      '<button id="send" type="submit">Send</button>',
+    );
+    const root = query("#root");
+    const button = control("#send");
+    const ends = vi.fn();
+    root.addEventListener("stimeo--submit-once:end", ends);
+    turboStart(button);
+    turboEnd(form(), true, streamType);
+    expect(button.disabled).toBe(true);
+
+    root.removeAttribute("data-controller");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(button.disabled).toBe(false);
+    expect(form().hasAttribute("data-submitting")).toBe(false);
+    expect(ends).not.toHaveBeenCalled();
+  });
+
+  it("prevents declared cancellation actions only while their form is submitting", async () => {
+    await mountAround(
+      'data-action="keydown.esc->stimeo--submit-once#preventWhileSubmitting"',
+      `<button id="send" type="submit">Send</button>
+       <button id="stop" type="button"
+               data-action="click->stimeo--submit-once#preventWhileSubmitting">Cancel</button>`,
+    );
+    const stop = query<HTMLButtonElement>("#stop");
+    const bubble = vi.fn();
+    const later = vi.fn();
+    document.body.addEventListener("click", bubble);
+    stop.addEventListener("click", later);
+    const click = () => {
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+      stop.dispatchEvent(event);
+      return event;
+    };
+    expect(click().defaultPrevented).toBe(false);
+    expect(bubble).toHaveBeenCalledTimes(1);
+    expect(later).toHaveBeenCalledTimes(1);
+    turboStart(control("#send"));
+
+    expect(click().defaultPrevented).toBe(true);
+    expect(bubble).toHaveBeenCalledTimes(1);
+    expect(later).toHaveBeenCalledTimes(1);
+    expect(press(stop, "Escape").defaultPrevented).toBe(true);
+    expect(press(stop, "Enter").defaultPrevented).toBe(false);
+    turboEnd();
+    expect(click().defaultPrevented).toBe(false);
+    expect(press(stop, "Escape").defaultPrevented).toBe(false);
+  });
+
+  it("does not guard an idle sibling form or a nested controller's form", async () => {
+    document.body.innerHTML = `
+      <div id="root" data-controller="stimeo--submit-once">
+        <form id="form"><button id="send" type="submit">Send</button></form>
+        <form id="idle"><button id="idle-stop" type="button"
+          data-action="click->stimeo--submit-once#preventWhileSubmitting">Cancel</button></form>
+        <form id="nested" data-controller="stimeo--submit-once">
+          <button id="nested-stop" type="button">Cancel</button>
+        </form>
+        <button id="external" type="button" form="form"
+          data-action="click->stimeo--submit-once#preventWhileSubmitting"><span>Cancel</span></button>
+        <button id="unrelated" type="button"
+          data-action="click->stimeo--submit-once#preventWhileSubmitting">Other</button>
+      </div>`;
+    await startApplication();
+    turboStart(control("#send"));
+    const dispatch = (selector: string) => {
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+      query(selector).dispatchEvent(event);
+      return event;
+    };
+    expect(dispatch("#idle-stop").defaultPrevented).toBe(false);
+    expect(dispatch("#unrelated").defaultPrevented).toBe(false);
+    expect(dispatch("#external span").defaultPrevented).toBe(true);
+    const nestedEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
+    query("#nested-stop").dispatchEvent(nestedEvent);
+    controller(query("#root")).preventWhileSubmitting(nestedEvent);
+    expect(nestedEvent.defaultPrevented).toBe(false);
+  });
+
+  it("guards body Escape during the form's submission and leaves other shortcuts available", async () => {
+    await mount();
+    const guard = controller();
+    turboStart(control());
+    const guarded = (target: EventTarget, isComposing = false) => {
+      const event = typeKey(target, "Escape", { isComposing });
+      guard.preventWhileSubmitting(event);
+      return event.defaultPrevented;
+    };
+    expect(guarded(document.body)).toBe(true);
+    expect(guarded(document)).toBe(false);
+    expect(guarded(query("#outside"))).toBe(false);
+    expect(guarded(document.body, true)).toBe(false);
+    form().setAttribute("inert", "");
+    expect(guarded(document.body)).toBe(false);
+    form().removeAttribute("inert");
+    turboEnd();
+    expect(guarded(document.body)).toBe(false);
+  });
 
   it("starts from a native action with exact form/submitter detail and form hooks", async () => {
     await mount(

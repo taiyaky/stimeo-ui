@@ -45,7 +45,7 @@ for its `@rails/actioncable` peer; positioning also needs a pin for
 
 ```erb
 <div data-controller="stimeo--dropdown">
-  <button data-stimeo--dropdown-target="trigger"
+  <button type="button" data-stimeo--dropdown-target="trigger"
           data-action="click->stimeo--dropdown#toggle">Menu</button>
   <div data-stimeo--dropdown-target="menu" hidden>…</div>
 </div>

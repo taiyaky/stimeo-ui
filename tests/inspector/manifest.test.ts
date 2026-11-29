@@ -260,10 +260,11 @@ describe("buildManifest", () => {
       "announceText",
       "announceReadyText",
       "busyLabel",
+      "holdOnStreamSuccess",
       "timeout",
       "restoreFocus",
     ]);
-    expect(submitOnce?.actions).toEqual(["cancel", "finish", "start"]);
+    expect(submitOnce?.actions).toEqual(["cancel", "finish", "preventWhileSubmitting", "start"]);
     expect(submitOnce?.events).toEqual(["start", "end", "reconcile"]);
     const hosts = [{ tag: "button" }, { tag: "input", attr: "type", values: ["submit", "image"] }];
     expect(submitOnce?.conditionalTargets).toEqual([
@@ -582,11 +583,13 @@ describe("buildManifest", () => {
   });
 
   it("merges hand-written managed-aria rules, defaulting to [] when undeclared", () => {
+    /**
+     * Local selection writes to the input. Remote selection writes the label to the input
+     * and the ID to the field. In both modes the controller owns the active option's ARIA.
+     */
     const combobox = manifest.controllers["stimeo--combobox"]?.managedAria ?? [];
     expect(combobox.map((rule) => `${rule.target}:${rule.attrs.join("/")}`)).toEqual([
       "input:aria-activedescendant",
-      // On a combobox `aria-selected` marks the *active candidate*, which the
-      // controller overwrites on connect — the committed value lives in the input.
       "option:aria-selected",
     ]);
     expect(manifest.controllers["stimeo--switch"]?.managedAria).toEqual([]);

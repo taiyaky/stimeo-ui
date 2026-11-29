@@ -27,7 +27,7 @@ export function removeActivedescendantSuggestion(target: string, popup = "listbo
  *   misleads readers of the markup.
  * - `aria-selected` on an option, **only where it marks the active candidate
  *   rather than a committed choice**. Ownership splits by that meaning: where
- *   the committed value lives outside the popup (an editable input's `value`)
+ *   the committed value lives outside the popup (the local input or the remote ID field)
  *   or nothing is ever committed (a command run), the controller overwrites any
  *   authored value on connect, so authoring one is futile. Where the committed
  *   value lives *inside* the popup (`listbox`, `multi-select`, `tree-view`,
@@ -85,7 +85,7 @@ export const managedAriaRules: ManagedAriaRules = {
       target: "option",
       attrs: ["aria-selected"],
       suggestion:
-        "Remove aria-selected from the option target — here it marks the active candidate, which the controller overwrites on connect. The committed value lives in the input.",
+        "Remove aria-selected from the option target. The controller uses it for the active candidate. Local selection writes the value to the input. Remote selection writes the label to the input and the record ID to the field target.",
     },
   ],
   "stimeo--listbox": [

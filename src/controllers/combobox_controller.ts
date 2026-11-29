@@ -4,14 +4,31 @@ import { syncActiveOption } from "../utils/active_option";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { CompositionTracker } from "../utils/composition_tracker";
-import { commitField } from "../utils/field_mirror";
+import { commitField, writeField } from "../utils/field_mirror";
+import { FormResetWatcher } from "../utils/form_reset_watcher";
 import { ListenerSet } from "../utils/listener_set";
 import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { scrollOptionIntoView } from "../utils/option_scroll";
+import { SafeTimeout } from "../utils/safe_timeout";
 import type { StateReason } from "../utils/state_reason";
 import { StateRegions } from "../utils/state_regions";
 import { targetSelector } from "../utils/target_selector";
+
+/** Quiet period before a new remote query starts. */
+const SEARCH_DEBOUNCE_MS = 150;
+
+/** A result belongs to one query, source address and set of live targets. */
+interface RemoteSearch {
+  readonly address: string;
+  readonly input: HTMLInputElement;
+  readonly field: HTMLInputElement;
+  readonly list: HTMLElement;
+  readonly query: string;
+  readonly abort: AbortController;
+  state: "loading" | "ready" | "error";
+}
 
 /**
  * Headless, accessible combobox behavior (list autocomplete).
@@ -44,37 +61,40 @@ import { targetSelector } from "../utils/target_selector";
  * `selected` dispatches `{ value: string, reason: StateReason }`.
  *
  * @remarks
- * Behavior only. Options are authored in the DOM; the controller filters them by
- * hiding options whose text does not match (case-insensitive substring match).
- * Authored `hidden` values are preserved. The consumer owns styling, typically
- * keyed off `[aria-selected]`.
- * When an open listbox has no matching options, the root element gets
- * `data-stimeo--combobox-empty` so the consumer can style the empty state (hide
- * the list, dim it, …) — the library imposes no visuals. The optional `empty`
- * targets are the regions that belong to that state — the "no results" message
- * the page shows in place of options, authored outside the listbox. They are
- * shown while no option matches and hidden otherwise, written wherever the state
- * is, so an authored `hidden` settles at the first reflection and a restored DOM
- * cannot leave the message standing over a listbox full of matches.
+ * By default, opening the list filters authored options by a case-insensitive
+ * substring of their text and preserves authored `hidden` values. Selecting an
+ * option writes its `data-value` (or its text) to the input.
  *
- * Behavior provided:
- * - Typing filters the options and opens the listbox.
- * - Focusing or clicking the input opens the listbox, re-filtered against the
- *   current value (so re-opening with a non-matching value keeps the empty state).
- * - `ArrowDown`/`ArrowUp` move the active option (wrapping); `Enter` selects it;
- *   `Escape` closes the listbox; `Home`/`End` jump to the first/last visible
- *   option.
- * - Selecting an option fills the input (with the option's `data-value` if set,
- *   otherwise its text) and closes the listbox.
- * - A click outside the combobox closes the listbox.
+ * With `sourceUrl`, the same-origin endpoint filters the options. Selecting a
+ * result writes its label (`data-label` or text) to the input and its record ID
+ * (`data-value`) to the named `field` target. Opening with a selected ID uses an
+ * empty query. Editing the label clears the ID, including during IME composition.
+ * The new search waits for confirmed text.
+ *
+ * An open list with zero visible options sets `data-stimeo--combobox-empty` on
+ * the root and reveals optional `empty` targets outside the list. In remote mode
+ * this requires a successful result. A pending or failed search keeps the empty
+ * regions hidden and reports its state through the `status` target.
+ *
+ * Focus, click or confirmed input opens the popup. ArrowDown and ArrowUp move
+ * the active option with wrapping. Home and End reach the first and last visible options.
+ * Enter commits the active option. Selection, Escape, Tab and outside clicks
+ * close the popup.
  */
 export class ComboboxController extends Controller<HTMLElement> {
   /** Identifies the latest published state transition. */
   readonly #moves = new MoveCounter();
   #moveToken = 0;
 
-  static override targets = ["input", "list", "option", "empty"];
-  static actions = ["close", "filter", "onKeydown", "open", "select"] as const;
+  static override targets = ["input", "list", "option", "empty", "field", "status", "retry"];
+  static override values = {
+    sourceUrl: String,
+    loadingMessage: { type: String, default: "Searching…" },
+    resultsMessage: { type: String, default: "{count} found." },
+    emptyMessage: { type: String, default: "No results." },
+    errorMessage: { type: String, default: "Search failed. Try again." },
+  };
+  static actions = ["close", "filter", "onKeydown", "open", "retry", "select"] as const;
   static events = ["selected"] as const;
 
   declare readonly emptyTargets: HTMLElement[];
@@ -85,6 +105,20 @@ export class ComboboxController extends Controller<HTMLElement> {
   declare readonly optionTargets: HTMLElement[];
   declare readonly hasInputTarget: boolean;
   declare readonly hasListTarget: boolean;
+  declare readonly hasFieldTarget: boolean;
+  declare readonly fieldTarget: HTMLInputElement;
+  declare readonly statusTargets: HTMLElement[];
+  declare readonly retryTargets: HTMLButtonElement[];
+  declare readonly sourceUrlValue: string;
+  declare readonly loadingMessageValue: string;
+  declare readonly resultsMessageValue: string;
+  declare readonly emptyMessageValue: string;
+  declare readonly errorMessageValue: string;
+
+  #search: RemoteSearch | null = null;
+  readonly #searchTimer = new SafeTimeout();
+  #confirmedLabel: string | undefined;
+  #renderedSource = "";
 
   /** Owns `hidden` on the regions declared for the empty state. */
   readonly #emptyRegion = new StateRegions({ whenTrue: () => this.emptyTargets }, this.identifier);
@@ -119,11 +153,25 @@ export class ComboboxController extends Controller<HTMLElement> {
    * action.
    */
   #suppressOpen = false;
-  /** Owns IME lifecycle state; confirmed text re-filters the list once. */
+  /** Applies the input text to the local filter or remote query when composition ends. */
   readonly #composition = new CompositionTracker({ onEnd: () => this.filter() });
 
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
+  readonly #formReset = new FormResetWatcher(
+    (form) => Boolean(this.sourceUrlValue) && this.inputTargets[0]?.form === form,
+    () => {
+      this.#readRemoteLabel();
+      this.#cancelSearch();
+      this.close();
+    },
+  );
+  readonly #remoteMorph = new MorphRenderWatcher(() => {
+    if (!this.sourceUrlValue) return;
+    this.#readRemoteLabel();
+    this.#cancelSearch();
+    this.#reconcileOptions();
+  });
 
   /** Starts closed with no active option and registers the outside-click listener. */
   override connect(): void {
@@ -136,21 +184,64 @@ export class ComboboxController extends Controller<HTMLElement> {
     this.#list = this.hasListTarget ? this.listTarget : null;
     this.#listeners.add(document, "click", this.#onOutsideClick, { capture: true });
     this.#connected = true;
+    this.#renderedSource = this.sourceUrlValue;
     this.#reconcile.activate();
+    this.#formReset.observe();
+    this.#remoteMorph.observe(this.element);
   }
 
   /** Removes the document-level listener registered in {@link connect}. */
   override disconnect(): void {
     this.#connected = false;
     this.#reconcile.cancel();
+    this.#cancelSearch();
     this.#composition.disconnect();
     this.#listeners.dispose();
+    this.#formReset.disconnect();
+    this.#remoteMorph.disconnect();
   }
 
   /** Tracks an input added initially or after connect. */
   inputTargetConnected(input: HTMLInputElement): void {
     this.#composition.observe(input);
+    if (input === this.inputTarget) this.#readRemoteLabel();
     if (this.#connected) this.#queueOptionReconciliation();
+  }
+
+  /** Reads the label paired by the page with a newly rendered form field. */
+  fieldTargetConnected(): void {
+    this.#readRemoteLabel();
+    this.#queueOptionReconciliation();
+  }
+
+  /** Stops a request addressed to a form field that has left the widget. */
+  fieldTargetDisconnected(): void {
+    this.#queueOptionReconciliation();
+  }
+
+  /** A new source supersedes any response and options from the previous address. */
+  sourceUrlValueChanged(): void {
+    this.#queueOptionReconciliation();
+  }
+
+  /** Applies new status copy to the current search state. */
+  loadingMessageValueChanged(): void {
+    if (this.sourceUrlValue) this.#reflectRemoteSearch();
+  }
+
+  /** Applies new status copy to the current search state. */
+  resultsMessageValueChanged(): void {
+    if (this.sourceUrlValue) this.#reflectRemoteSearch();
+  }
+
+  /** Applies new status copy to the current search state. */
+  emptyMessageValueChanged(): void {
+    if (this.sourceUrlValue) this.#reflectRemoteSearch();
+  }
+
+  /** Applies new status copy to the current search state. */
+  errorMessageValueChanged(): void {
+    if (this.sourceUrlValue) this.#reflectRemoteSearch();
   }
 
   /**
@@ -212,26 +303,46 @@ export class ComboboxController extends Controller<HTMLElement> {
     this.#optionHidden.return(option);
   }
 
-  /** Filters confirmed input text and opens the listbox. */
+  /**
+   * Opens the listbox for confirmed input, filtering local options or queuing a remote
+   * search. Editing a confirmed remote label clears the ID even during composition.
+   */
   filter(event?: InputEvent): void {
-    if (this.#composition.isComposing(event)) return;
+    const composing = this.#composition.isComposing(event);
+    if (this.sourceUrlValue && this.hasFieldTarget && this.hasInputTarget) {
+      if (this.inputTarget.value !== this.#confirmedLabel && writeField(this.fieldTarget, ""))
+        this.#moveToken = this.#moves.record();
+      if (composing && this.#search && !this.#isCurrentSearch(this.#search)) {
+        this.#cancelSearch();
+        this.#setActive(-1);
+        this.#reflectEmptyState();
+      }
+    }
+    if (composing) return;
     this.open();
   }
 
   /**
-   * Opens the listbox, re-filtering the options against the current input value
-   * so the visible options and empty state always match what is typed (e.g.
-   * re-opening with a stale non-matching value still surfaces the empty state).
+   * Opens the listbox and filters local options against the current input.
+   * Remote mode uses an empty query for a selected ID and the input text otherwise.
+   * Reopening reuses the current search. A new query waits for the debounce interval.
+   * A disabled, read-only or composing remote input leaves the popup as it is.
    */
   open(): void {
     if (!this.hasInputTarget || this.#suppressOpen) return;
+    if (
+      this.sourceUrlValue &&
+      (this.inputTarget.matches(":disabled, [readonly]") || this.#composition.isComposing())
+    )
+      return;
     this.#adoptList();
-    this.#applyFilter();
+    if (!this.sourceUrlValue) this.#applyFilter();
     this.#open = true;
     this.#pendingEntry = null;
     if (this.hasListTarget) this.#listHidden.write(this.listTarget, null);
     this.#expanded.write(this.inputTarget, "true");
     this.#setActive(-1);
+    this.#loadRemote();
     this.#reflectEmptyState();
   }
 
@@ -245,6 +356,158 @@ export class ComboboxController extends Controller<HTMLElement> {
       const text = (option.textContent ?? "").trim().toLowerCase();
       if (text.includes(query)) this.#optionHidden.return(option);
       else if (!option.hidden) this.#optionHidden.write(option, "");
+    }
+  }
+
+  /** Repeats a failed search and returns focus to the visible combobox. */
+  retry(): void {
+    if (this.#search?.state !== "error" || !this.#isCurrentSearch(this.#search)) return;
+    this.inputTarget.focus();
+    this.open();
+    this.#loadRemote(true);
+    this.#reflectEmptyState();
+  }
+
+  #readRemoteLabel(): void {
+    if (this.sourceUrlValue && this.hasInputTarget && this.hasFieldTarget)
+      this.#confirmedLabel = this.inputTarget.value;
+  }
+
+  /** Opening an already confirmed field searches from an empty query. */
+  #remoteQuery(): string {
+    return this.fieldTarget.value === "" ? this.inputTarget.value.trim() : "";
+  }
+
+  #cancelSearch(): void {
+    this.#searchTimer.clearAll();
+    this.#search?.abort.abort();
+    this.#search = null;
+  }
+
+  #isCurrentSearch(search: RemoteSearch): boolean {
+    return (
+      this.#connected &&
+      this.element.isConnected &&
+      this.#search === search &&
+      search.address === this.sourceUrlValue &&
+      this.hasInputTarget &&
+      this.inputTarget === search.input &&
+      this.hasFieldTarget &&
+      this.fieldTarget === search.field &&
+      this.hasListTarget &&
+      this.listTarget === search.list &&
+      this.#remoteQuery() === search.query
+    );
+  }
+
+  /**
+   * Invalidates the previous results immediately, then queues the latest query.
+   * Opening, clicking and confirming IME text can all reach the same request.
+   *
+   * @stimeoRuntimeOnly `sourceUrl` supplies the address of this request; the Value's
+   * callback cancels a request already running when the address changes.
+   */
+  #loadRemote(retry = false): void {
+    if (
+      !this.sourceUrlValue ||
+      !this.#connected ||
+      !this.hasInputTarget ||
+      !this.hasFieldTarget ||
+      !this.hasListTarget ||
+      this.inputTarget.matches(":disabled, [readonly]") ||
+      this.#composition.isComposing()
+    )
+      return;
+    if (!retry && this.#search && this.#isCurrentSearch(this.#search)) return;
+    this.#cancelSearch();
+    const search: RemoteSearch = {
+      address: this.sourceUrlValue,
+      input: this.inputTarget,
+      field: this.fieldTarget,
+      list: this.listTarget,
+      query: this.#remoteQuery(),
+      abort: new AbortController(),
+      state: "loading",
+    };
+    this.#search = search;
+    search.list.replaceChildren();
+    if (retry) {
+      void this.#fetchRemote(search);
+    } else {
+      this.#searchTimer.set(() => {
+        if (this.#isCurrentSearch(search)) void this.#fetchRemote(search);
+      }, SEARCH_DEBOUNCE_MS);
+    }
+  }
+
+  /** Publishes results or a failure only while the same search still owns the list. */
+  async #fetchRemote(search: RemoteSearch): Promise<void> {
+    let options: DocumentFragment | null = null;
+    try {
+      const document = this.element.ownerDocument;
+      const url = new URL(search.address, document.baseURI);
+      url.searchParams.set("q", search.query);
+      const response = await fetch(url, {
+        mode: "same-origin",
+        headers: { Accept: "text/html" },
+        signal: search.abort.signal,
+      });
+      if (response.ok) options = this.#readRemoteOptions(document, await response.text());
+    } catch {}
+    if (!this.#isCurrentSearch(search)) return;
+    search.state = options ? "ready" : "error";
+    if (options) search.list.replaceChildren(options);
+    this.#queueOptionReconciliation();
+  }
+
+  /** Accepts only option elements, comments and whitespace, with unique document IDs. */
+  #readRemoteOptions(document: Document, html: string): DocumentFragment | null {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const ids = new Set<string>();
+    for (const option of template.content.children) {
+      if (
+        !(option instanceof HTMLElement) ||
+        !option.matches("li[role=option]") ||
+        !option.id ||
+        ids.has(option.id) ||
+        document.getElementById(option.id) ||
+        !option.dataset.value?.trim() ||
+        !(option.dataset.label ?? option.textContent)?.trim()
+      )
+        return null;
+      ids.add(option.id);
+      option.setAttribute(`data-${this.identifier}-target`, "option");
+    }
+    const hasText = [...template.content.childNodes].some(
+      (node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim(),
+    );
+    return hasText ? null : template.content;
+  }
+
+  /**
+   * Keeps the live region mounted and the retry control reachable after Tab.
+   *
+   * @stimeoRenderRoot
+   */
+  #reflectRemoteSearch(): void {
+    const state = this.#search && this.#isCurrentSearch(this.#search) ? this.#search.state : null;
+    const count = this.#visibleOptions().length;
+    let message = "";
+    if (state === "error") message = this.errorMessageValue;
+    else if (!this.#isClosed) {
+      if (state === "loading") message = this.loadingMessageValue;
+      if (state === "ready")
+        message =
+          count === 0
+            ? this.emptyMessageValue
+            : this.resultsMessageValue.replace("{count}", String(count));
+    }
+    for (const status of this.statusTargets) {
+      if (status.textContent !== message) status.textContent = message;
+    }
+    for (const retry of this.retryTargets) {
+      if (retry.hidden !== (state !== "error")) retry.hidden = state !== "error";
     }
   }
 
@@ -317,7 +580,7 @@ export class ComboboxController extends Controller<HTMLElement> {
           const activeIndex = this.#findActiveIndex(visible);
           const next = activeIndex === -1 ? 0 : (activeIndex + 1) % visible.length;
           this.#setActive(next);
-        } else if (!this.hasListTarget) {
+        } else if (!this.hasListTarget || this.#search?.state === "loading") {
           this.#pendingEntry = 1;
         }
         break;
@@ -335,7 +598,7 @@ export class ComboboxController extends Controller<HTMLElement> {
               ? visible.length - 1
               : (activeIndex - 1 + visible.length) % visible.length;
           this.#setActive(next);
-        } else if (!this.hasListTarget) {
+        } else if (!this.hasListTarget || this.#search?.state === "loading") {
           this.#pendingEntry = -1;
         }
         break;
@@ -391,37 +654,52 @@ export class ComboboxController extends Controller<HTMLElement> {
     if (!this.#isClosed && !this.element.contains(event.target as Node)) this.close();
   };
 
-  /** Selects an owned option or descendant; API calls preserve external focus. */
+  /**
+   * Selects an owned option addressed by an event or element and preserves external
+   * focus for element calls. Local selection still closes and dispatches `selected`
+   * if the input has left. Remote selection requires the input, the ID field and a
+   * visible option from the current result.
+   */
   select(source: Event | HTMLElement): void {
     const { event, host, origin, reason } = actionSource(source);
     if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
       return;
-    const option = host?.closest<HTMLElement>(targetSelector(this.identifier, "option"));
+    const option = (this.sourceUrlValue ? origin : host)?.closest<HTMLElement>(
+      targetSelector(this.identifier, "option"),
+    );
     if (!option || !this.optionTargets.includes(option)) return;
     const focus = event !== null || this.element.contains(document.activeElement);
     this.#select(option, reason, focus);
   }
 
   /**
-   * Commits an option: fills the input, closes the listbox, notifies listeners.
-   *
-   * An input removed while the popup is open leaves the options clickable, and
-   * {@link ComboboxController.close | close} already survives that state. Selection
-   * does too: the popup comes down and listeners still hear the choice, with only
-   * the field-bound half — the value write, the focus return, and the native
-   * `change` — skipped, because there is no field to carry them.
+   * Commits the local value to the input, or the remote label to the input and ID
+   * to the field. A changed value dispatches native `change` from the target that
+   * holds it. A local selection without an input only closes and reports the choice.
    */
   #select(option: HTMLElement, reason: StateReason = "user", focus = true): void {
     const value = option.dataset.value ?? (option.textContent ?? "").trim();
+    const remote = this.sourceUrlValue !== "";
+    if (
+      remote &&
+      (!this.hasInputTarget || !this.hasFieldTarget || !this.#visibleOptions().includes(option))
+    )
+      return;
     if (!this.hasInputTarget) {
       this.close();
       this.dispatch("selected", { detail: { value, reason } });
       return;
     }
-    const changed = this.inputTarget.value !== value;
+    const field = remote ? this.fieldTarget : this.inputTarget;
+    const label = remote ? (option.dataset.label ?? option.textContent ?? "").trim() : value;
+    const changed = field.value !== value;
     if (changed) this.#moveToken = this.#moves.record();
     const token = this.#moveToken;
-    this.inputTarget.value = value;
+    this.inputTarget.value = label;
+    if (remote) {
+      this.#confirmedLabel = label;
+      writeField(field, value);
+    }
     this.close();
     // Returning focus to the input would re-trigger a `focus`-bound open(); guard
     // it so the listbox stays closed after a selection.
@@ -436,30 +714,33 @@ export class ComboboxController extends Controller<HTMLElement> {
       // auto-submit — hear the commit without knowing this widget. Deliberately
       // NOT `input`: that is this combobox's own filter trigger and would reopen
       // the popup on every selection.
-      commitField(this.inputTarget);
+      commitField(field);
     }
     if (!this.#moves.isLatest(token)) return;
     this.dispatch("selected", { detail: { value, reason } });
   }
 
   /**
-   * Writes whether the open listbox has zero matching options to the state hook
-   * `data-stimeo--combobox-empty` on the root element and to the regions declared
-   * for that state. Behavior only: consumers decide how to present the empty state
-   * via CSS keyed off the attribute, while the `empty` targets carry the copy.
+   * Reflects zero visible options in an open list through the root empty hook
+   * and the `empty` targets. Remote mode exposes this state only after a
+   * successful search. Its status and retry targets also reflect pending and
+   * failed searches.
    *
-   * Every path that can change the answer — opening, filtering, reconciling a
-   * runtime option change, and closing — ends here, so the hook and the regions
-   * are a pure function of the state rather than of the order things happened in.
+   * @stimeoRenderRoot
    */
   #reflectEmptyState(): void {
-    const empty = this.hasListTarget && !this.#isClosed && this.#visibleOptions().length === 0;
+    const empty =
+      this.hasListTarget &&
+      !this.#isClosed &&
+      this.#visibleOptions().length === 0 &&
+      (!this.sourceUrlValue || this.#search?.state === "ready");
     if (empty) {
       this.element.setAttribute(`data-${this.identifier}-empty`, "");
     } else {
       this.element.removeAttribute(`data-${this.identifier}-empty`);
     }
     this.#emptyRegion.reflect(this.element, empty);
+    if (this.sourceUrlValue) this.#reflectRemoteSearch();
   }
 
   /**
@@ -493,16 +774,33 @@ export class ComboboxController extends Controller<HTMLElement> {
     this.#queueOptionReconciliation();
   }
 
-  /** Re-applies `aria-expanded`, filtering and active state after a target collection change. */
+  /**
+   * Re-applies `aria-expanded`, filtering and active state after a target collection change.
+   *
+   * @stimeoRuntimeOnly `sourceUrl` chooses the candidate source for the current
+   * collection; the Value's callback starts a new search while the popup is open.
+   */
   #reconcileOptions(): void {
+    if (this.#search && !this.#isCurrentSearch(this.#search)) this.#cancelSearch();
+    const source = this.sourceUrlValue;
+    if (source !== this.#renderedSource) {
+      if (this.#renderedSource) this.listTargets[0]?.replaceChildren();
+      else this.#readRemoteLabel();
+      this.#renderedSource = source;
+      if (!source) this.#reflectRemoteSearch();
+    }
     if (this.hasInputTarget) {
       this.#expanded.write(this.inputTarget, String(!this.#isClosed));
-      if (!this.#isClosed) this.#applyFilter();
+      if (!this.#isClosed) {
+        if (this.sourceUrlValue) this.#loadRemote();
+        else this.#applyFilter();
+      }
     }
     if (
       this.#pendingEntry !== null &&
       this.hasListTarget &&
       this.hasInputTarget &&
+      this.#search?.state !== "loading" &&
       !this.#isClosed
     ) {
       const index = this.#pendingEntry === 1 ? 0 : this.#visibleOptions().length - 1;
@@ -552,6 +850,13 @@ export class ComboboxController extends Controller<HTMLElement> {
 
   /** The options currently shown (not filtered out). */
   #visibleOptions(): HTMLElement[] {
+    if (this.sourceUrlValue) {
+      const search = this.#search;
+      if (search?.state !== "ready" || !this.#isCurrentSearch(search)) return [];
+      return this.optionTargets.filter(
+        (option) => option.parentElement === search.list && !option.hidden,
+      );
+    }
     return this.hasListTarget ? this.optionTargets.filter((option) => !option.hidden) : [];
   }
 

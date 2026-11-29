@@ -4,7 +4,7 @@
     aria-selected. On selection, data-value (or the text, if absent) is placed in the input. %>
 <div class="combobox" data-controller="stimeo--combobox">
   <label id="fruit-label" class="combobox__label" for="fruit-input"><%= t(
-    "components.combobox.demo.label"
+    "components.combobox.demo.label", default: "Favorite fruit"
   ) %></label>
   <input
     id="fruit-input"
@@ -29,7 +29,7 @@
     data-stimeo--combobox-target="list"
     hidden>
     <% %w[apple apricot banana cherry].each do |fruit| %>
-      <% label = t("components.combobox.demo.fruits.#{fruit}") %>
+      <% label = t("components.combobox.demo.fruits.#{fruit}", default: fruit.capitalize) %>
       <li role="option" id="fruit-<%= fruit %>" class="combobox__option" data-value="<%= label %>"
           data-stimeo--combobox-target="option"
           data-action="click->stimeo--combobox#select"><%= label %></li>
@@ -42,5 +42,5 @@
   <div
     class="combobox__empty"
     data-stimeo--combobox-target="empty"
-    hidden><%= t("components.combobox.demo.empty") %></div>
+    hidden><%= t("components.combobox.demo.empty", default: "No results") %></div>
 </div>

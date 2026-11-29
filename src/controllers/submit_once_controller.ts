@@ -49,6 +49,14 @@ const SUBMITTER_MARK = "submitter";
  *
  * Turbo forms need no `data-action`: the controller observes
  * `turbo:submit-start` and `turbo:submit-end` itself.
+ * With `holdOnStreamSuccess`, a successful Turbo Stream response keeps the form guarded until
+ * `finish`, its original timeout, or teardown. This can cover a response whose
+ * DOM updates finish after `turbo:submit-end`; no completion event or announcement
+ * is emitted while the guard is held. Failed or unknown outcomes return to idle.
+ * `data-submitting` and disabled submit controls expose the held state; Turbo may
+ * clear the form's own `aria-busy` after its request finishes.
+ * `preventWhileSubmitting` stops an explicitly bound event while its form is busy,
+ * including any later actions on the same element and its bubbling listeners.
  *
  * A non-Turbo async form owns its own lifecycle and declares each transition:
  * `submit->stimeo--submit-once#start` applies the busy state synchronously,
@@ -126,6 +134,7 @@ export class SubmitOnceController extends Controller<HTMLElement> {
     announceText: { type: String, default: "" },
     announceReadyText: { type: String, default: "" },
     busyLabel: { type: String, default: "" },
+    holdOnStreamSuccess: { type: Boolean, default: false },
     timeout: { type: Number, default: 0 },
     restoreFocus: { type: Boolean, default: false },
   };
@@ -133,7 +142,7 @@ export class SubmitOnceController extends Controller<HTMLElement> {
   static valueConstraints = {
     timeout: NUMBER_BOUNDS.timer,
   } satisfies NumberValueConstraints<typeof SubmitOnceController.values>;
-  static actions = ["cancel", "finish", "start"] as const;
+  static actions = ["cancel", "finish", "preventWhileSubmitting", "start"] as const;
   static events = ["start", "end", "reconcile"] as const;
 
   declare readonly submitTargets: SubmitControl[];
@@ -143,6 +152,7 @@ export class SubmitOnceController extends Controller<HTMLElement> {
   declare announceTextValue: string;
   declare announceReadyTextValue: string;
   declare busyLabelValue: string;
+  declare holdOnStreamSuccessValue: boolean;
   declare timeoutValue: number;
   declare restoreFocusValue: boolean;
 
@@ -162,8 +172,26 @@ export class SubmitOnceController extends Controller<HTMLElement> {
     this.start(event);
   };
 
+  /**
+   * @stimeoRuntimeOnly `holdOnStreamSuccess` decides whether this Turbo completion releases its guard.
+   */
   readonly #onSubmitEnd = (event: Event): void => {
-    this.#complete(this.#eventForm(event), "turbo", this.#eventSuccess(event));
+    const form = this.#eventForm(event);
+    const success = this.#eventSuccess(event);
+    const session = this.#sessionFor(form);
+    const response = (event as CustomEvent<{ fetchResponse?: { contentType?: string } }>).detail
+      ?.fetchResponse;
+    const mediaType = response?.contentType?.split(";", 1)[0]?.trim().toLowerCase();
+    if (
+      this.holdOnStreamSuccessValue &&
+      success === true &&
+      mediaType === "text/vnd.turbo-stream.html" &&
+      session
+    ) {
+      this.#syncControls(session);
+      return;
+    }
+    this.#complete(form, "turbo", success);
   };
 
   /** Blocks a later native submit while one for the same form is still active. */
@@ -312,8 +340,8 @@ export class SubmitOnceController extends Controller<HTMLElement> {
   }
 
   /**
-   * Completes a non-Turbo async submission for the form associated with
-   * `event`. When called directly with no event, it completes the controller's
+   * Completes a non-Turbo async or held successful Turbo Stream submission for the form
+   * associated with `event`. With no event, it completes the controller's
    * sole active form (or the controller element itself when it is a form).
    */
   finish(event?: Event): void {
@@ -334,6 +362,27 @@ export class SubmitOnceController extends Controller<HTMLElement> {
   cancel(event?: Event): void {
     const form = event ? this.#eventForm(event) : this.#defaultForm();
     this.#complete(form, "canceled", false);
+  }
+
+  /**
+   * Stops an explicitly bound event while its owned form has an active submission.
+   * A document key binding on the form also covers focus falling to the body
+   * when the submit button is disabled. IME and inert forms keep their keys.
+   */
+  preventWhileSubmitting(event: Event): void {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const key = event instanceof KeyboardEvent;
+    if (key && (event.isComposing || this.element.closest("[inert]"))) return;
+    const control = target.closest("button, input, select, textarea, fieldset, output, object");
+    const associated =
+      control && "form" in control && control.form instanceof HTMLFormElement ? control.form : null;
+    const form =
+      associated ??
+      (key && target === this.element.ownerDocument.body ? this.element : target.closest("form"));
+    if (!this.#sessionFor(form)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
   }
 
   /** Disables a newly connected explicit submit target during its form's session. */

@@ -18,7 +18,7 @@
  *
  * **`aria-selected` here means "active candidate", not "committed selection".**
  * That distinction decides where this helper may be used: in a combobox the
- * committed value lives *outside* the popup (the input's text), so
+ * committed value lives *outside* the popup (the local input or the remote ID field), so
  * `aria-selected` is free to track virtual focus; in a listbox or a grid it is
  * the selection itself and must not be repurposed. Only the former kind belongs
  * here — which is why `listbox` marks its active row with `data-active` instead

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While the version is `0.x`, the public API (the `stimeo--*` data attributes) may
 change between releases.
 
+## [0.19.1] - 2026-11-29
+
+### Added
+
+- combobox: search remote options and submit the selected record ID.
+- submit-once: keep the form guarded after a successful Turbo Stream response.
+- Add Rails recipes for task editing and URL filters.
+
+### Changed
+
+- Updated real screen reader sign-offs and supporting evidence.
+
 ## [0.19.0] - 2026-11-25
 
 Minor release focused on keyboard focus, IME editing, and replacing component
@@ -1492,6 +1504,7 @@ Initial public alpha: 101 behavior-only, accessible Stimulus controllers driven
 by `data-*` attributes, shipping no CSS. Published to npm (with provenance) and
 RubyGems.
 
+[0.19.1]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.1
 [0.19.0]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.0
 [0.18.2]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.18.2
 [0.18.1]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.18.1

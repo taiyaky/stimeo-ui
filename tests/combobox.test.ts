@@ -139,6 +139,10 @@ describe("ComboboxController", () => {
     owned.dispatchEvent(new Event("pointerup", { bubbles: true }));
     expect(reports).toHaveLength(1);
     expect(reports[0]?.detail.reason).toBe("user");
+    const text = document.createTextNode("Owned label");
+    target.append(text);
+    text.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    expect(reports).toHaveLength(2);
   });
 
   it.each([false, true])(
@@ -1987,5 +1991,532 @@ describe("ComboboxController", () => {
 
       expect(late.hidden).toBe(false);
     });
+  });
+});
+
+/** Returns a Rails-rendered option with a stable, document-unique ID. */
+const option = (id: string, name = "Alice Smith") =>
+  `<li id="assignee-${id}" role="option" data-value="${id}">${name}</li>`;
+
+describe("ComboboxController remote association", () => {
+  const sourceAttribute = "data-stimeo--combobox-source-url-value";
+  let application: Application;
+  let form: HTMLFormElement;
+  let host: HTMLElement;
+  let input: HTMLInputElement;
+  let field: HTMLInputElement;
+  let list: HTMLElement;
+  let status: HTMLElement;
+  let retry: HTMLButtonElement;
+  const requests: ((response: Response) => void)[] = [];
+  const fetchOptions = vi.fn(
+    (_url: URL, _options: RequestInit) =>
+      new Promise<Response>((resolve) => requests.push(resolve)),
+  );
+
+  beforeEach(async () => {
+    requests.length = 0;
+    fetchOptions.mockClear();
+    vi.stubGlobal("fetch", fetchOptions);
+    document.body.innerHTML = `
+      <form>
+        <div data-controller="stimeo--combobox" data-stimeo--combobox-source-url-value="/assignees?scope=task">
+          <input id="query" role="combobox" aria-controls="choices" aria-expanded="false"
+                 aria-autocomplete="list" aria-label="Assignee" value="Alice Smith"
+                 data-stimeo--combobox-target="input"
+                 data-action="input->stimeo--combobox#filter focus->stimeo--combobox#open
+                              keydown->stimeo--combobox#onKeydown">
+          <input id="assignee-id" type="text" hidden name="assignee_id" value="42"
+                 data-stimeo--combobox-target="field">
+          <ul id="choices" role="listbox" aria-label="Assignees" hidden
+              data-stimeo--combobox-target="list" data-action="click->stimeo--combobox#select"></ul>
+          <p id="status" role="status" data-stimeo--combobox-target="status"></p>
+          <button type="button" hidden data-stimeo--combobox-target="retry"
+                  data-action="click->stimeo--combobox#retry">Retry</button>
+        </div>
+      </form>`;
+    form = document.querySelector("form") as HTMLFormElement;
+    host = form.querySelector("[data-controller]") as HTMLElement;
+    input = document.querySelector("#query") as HTMLInputElement;
+    field = document.querySelector("#assignee-id") as HTMLInputElement;
+    list = document.querySelector("#choices") as HTMLElement;
+    status = document.querySelector("#status") as HTMLElement;
+    retry = document.querySelector("button") as HTMLButtonElement;
+    application = Application.start();
+    application.register("stimeo--combobox", ComboboxController);
+    await tick();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.replaceChildren();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function type(value: string, isComposing = false): void {
+    input.value = value;
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing }));
+  }
+
+  async function answer(index: number, html: string, code = 200): Promise<void> {
+    const resolve = requests[index];
+    if (!resolve) throw new Error(`No request ${index}`);
+    resolve(new Response(html, { status: code }));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  const startSearch = () => vi.advanceTimersByTimeAsync(150);
+  const submitted = () => new FormData(form).get("assignee_id");
+  const signal = (index: number) => fetchOptions.mock.calls[index]?.[1].signal;
+
+  it("keeps the saved pair when a result omits its ID and commits a same-name ID through the field", async () => {
+    const changes = vi.fn();
+    field.addEventListener("change", changes);
+    input.focus();
+    await startSearch();
+    expect(fetchOptions.mock.calls[0]?.[0].search).toBe("?scope=task&q=");
+    await answer(0, option("57"));
+    expect(submitted()).toBe("42");
+    expect(input.value).toBe("Alice Smith");
+    expect(changes).not.toHaveBeenCalled();
+
+    pressKey(input, "ArrowDown");
+    expect(submitted()).toBe("42");
+    expect(changes).not.toHaveBeenCalled();
+    pressKey(input, "Enter");
+    expect(submitted()).toBe("57");
+    expect(input.value).toBe("Alice Smith");
+    expect(changes).toHaveBeenCalledTimes(1);
+    pressKey(input, "ArrowDown");
+    pressKey(input, "Enter");
+    expect(submitted()).toBe("57");
+    expect(changes).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores an older answer during the next query's debounce, before the next fetch starts", async () => {
+    type("alice@example.test");
+    expect(submitted()).toBe("");
+    await startSearch();
+    type("alias");
+    expect(fetchOptions.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+    await answer(0, option("42", "Old answer"));
+    await vi.advanceTimersByTimeAsync(149);
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
+    expect(list.childElementCount).toBe(0);
+    pressKey(input, "ArrowDown");
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    expect(submitted()).toBe("");
+    await vi.advanceTimersByTimeAsync(1);
+    await answer(1, option("57"));
+    expect(list.textContent).toBe("Alice Smith");
+    expect(submitted()).toBe("");
+    pressKey(input, "Escape");
+    pressKey(input, "ArrowDown");
+    expect(input.getAttribute("aria-activedescendant")).toBe("assignee-57");
+    pressKey(input, "Enter");
+    expect(submitted()).toBe("57");
+    expect(input.value).toBe("Alice Smith");
+    expect(new FormData(form).has("query")).toBe(false);
+  });
+
+  it("ignores an old response after the latest options are already visible", async () => {
+    type("old");
+    await startSearch();
+    type("new");
+    await startSearch();
+    await answer(1, option("57"));
+    await answer(0, option("42", "Old answer"));
+    expect(list.textContent).toBe("Alice Smith");
+    pressKey(input, "ArrowDown");
+    expect(submitted()).toBe("");
+    pressKey(input, "Enter");
+    expect(submitted()).toBe("57");
+  });
+
+  it("starts only the last request in a burst of edits", async () => {
+    type("fir");
+    await vi.advanceTimersByTimeAsync(149);
+    type("final");
+    await vi.advanceTimersByTimeAsync(149);
+    expect(fetchOptions).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
+    expect(fetchOptions.mock.calls[0]?.[0].searchParams.get("q")).toBe("final");
+  });
+
+  it("distinguishes loading, no results and failure, then retries the same query", async () => {
+    type("missing");
+    expect(status.textContent).toBe("Searching…");
+    await startSearch();
+    await answer(0, "");
+    expect(status.textContent).toBe("No results.");
+    expect(retry.hidden).toBe(true);
+    type("alias");
+    await startSearch();
+    await answer(1, "", 503);
+    expect(status.textContent).toBe("Search failed. Try again.");
+    expect(retry.hidden).toBe(false);
+    retry.click();
+    expect(document.activeElement).toBe(input);
+    expect(fetchOptions.mock.calls[2]?.[0].searchParams.get("q")).toBe("alias");
+    await answer(2, option("57"));
+    expect(status.textContent).toBe("1 found.");
+    expect(retry.hidden).toBe(true);
+    list.querySelector("li")?.click();
+    expect(submitted()).toBe("57");
+  });
+
+  it("does not search or select draft IME text and searches the confirmed value once", async () => {
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    type("あり", true);
+    pressKey(input, "Enter");
+    expect(fetchOptions).not.toHaveBeenCalled();
+    expect(submitted()).toBe("");
+    input.value = "アリス";
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    type("アリス");
+    await startSearch();
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
+    expect(fetchOptions.mock.calls[0]?.[0].searchParams.get("q")).toBe("アリス");
+    await answer(0, option("57"));
+    expect(list.textContent).toBe("Alice Smith");
+  });
+
+  it("aborts the previous list's request and uses the replacement list without changing the ID", async () => {
+    input.focus();
+    await startSearch();
+    const replacement = list.cloneNode() as HTMLElement;
+    list.replaceWith(replacement);
+    await startSearch();
+    expect(fetchOptions.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+    await answer(0, option("42", "Old result"));
+    await answer(1, option("57", "New result"));
+    expect(list.childElementCount).toBe(0);
+    expect(replacement.textContent).toBe("New result");
+    expect(submitted()).toBe("42");
+  });
+
+  it("uses a newly declared source while open and repaints after a retained list morph", async () => {
+    input.focus();
+    await startSearch();
+    input.parentElement?.setAttribute("data-stimeo--combobox-source-url-value", "/other");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchOptions.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+    await startSearch();
+    expect(fetchOptions.mock.calls[1]?.[0].pathname).toBe("/other");
+    await answer(0, option("42", "Old source"));
+    await answer(1, option("57", "New source"));
+    expect(list.textContent).toBe("New source");
+
+    list.replaceChildren();
+    list.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    await startSearch();
+    await answer(2, option("62", "After morph"));
+    expect(list.textContent).toBe("After morph");
+    expect(submitted()).toBe("42");
+  });
+
+  it("drops a pending search after reset and restores the form's initial pair", async () => {
+    input.focus();
+    await startSearch();
+    type("later");
+    await startSearch();
+    form.reset();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchOptions.mock.calls[1]?.[1].signal?.aborted).toBe(true);
+    await answer(1, option("57"));
+    expect(submitted()).toBe("42");
+    expect(input.value).toBe("Alice Smith");
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    expect(list.childElementCount).toBe(0);
+  });
+
+  it("does not place a duplicate-ID response in the result list", async () => {
+    type("alias");
+    await startSearch();
+    await answer(0, option("57") + option("57", "Other person"));
+    expect(status.textContent).toBe("Search failed. Try again.");
+    expect(list.childElementCount).toBe(0);
+    expect(submitted()).toBe("");
+  });
+
+  it("replaces the saved pair on a retained morph without requiring the targets to reconnect", async () => {
+    input.focus();
+    await startSearch();
+    await answer(0, option("57"));
+    input.value = "New saved name";
+    field.value = "72";
+    input.setAttribute("aria-expanded", "false");
+    list.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    expect(status.textContent).toBe("Searching…");
+    type("New saved name");
+    expect(submitted()).toBe("72");
+    await startSearch();
+    expect(fetchOptions.mock.calls[1]?.[0].searchParams.get("q")).toBe("");
+    await answer(1, option("57"));
+    expect(submitted()).toBe("72");
+  });
+
+  it("cancels a closed remote request on source removal and retains the new local state", async () => {
+    type("original query");
+    await startSearch();
+    pressKey(input, "Escape");
+    host.removeAttribute(sourceAttribute);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signal(0)?.aborted).toBe(true);
+    await answer(0, option("57"));
+    expect(list.childElementCount).toBe(0);
+
+    status.textContent = "Page-owned status";
+    input.setAttribute("aria-expanded", "true");
+    for (const name of ["loading", "results", "empty", "error"]) {
+      host.setAttribute(`data-stimeo--combobox-${name}-message-value`, "Authored copy");
+    }
+    input.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    expect(status.textContent).toBe("Page-owned status");
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops ready options and failure UI when switching off the remote source", async () => {
+    input.focus();
+    await startSearch();
+    await answer(0, option("57"));
+    host.removeAttribute(sourceAttribute);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list.childElementCount).toBe(0);
+    expect(status.textContent).toBe("");
+
+    input.value = "Saved in the form";
+    field.value = "62";
+    host.setAttribute(sourceAttribute, "/second-source");
+    await vi.advanceTimersByTimeAsync(0);
+    type("Saved in the form");
+    expect(submitted()).toBe("62");
+    await startSearch();
+    expect(fetchOptions.mock.calls[1]?.[0].pathname).toBe("/second-source");
+    await answer(1, "", 503);
+    expect(retry.hidden).toBe(false);
+    host.removeAttribute(sourceAttribute);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retry.hidden).toBe(true);
+    expect(status.textContent).toBe("");
+  });
+
+  it("aborts the removed field's in-flight search and loads when the replacement arrives", async () => {
+    input.focus();
+    await startSearch();
+    field.remove();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signal(0)?.aborted).toBe(true);
+    expect(status.textContent).toBe("");
+    await answer(0, option("57", "Before the replacement"));
+    expect(list.childElementCount).toBe(0);
+
+    field.value = "62";
+    input.value = "Replacement assignee";
+    host.append(field);
+    await startSearch();
+    expect(fetchOptions).toHaveBeenCalledTimes(2);
+    type("Replacement assignee");
+    expect(submitted()).toBe("62");
+    await answer(1, option("57", "Current option"));
+    expect(list.textContent).toBe("Current option");
+  });
+
+  it("adopts a replacement input's saved label while the field and list stay in place", async () => {
+    const replacement = input.cloneNode() as HTMLInputElement;
+    replacement.value = "Replacement assignee";
+    field.value = "62";
+    input.replaceWith(replacement);
+    input = replacement;
+    await vi.advanceTimersByTimeAsync(0);
+    type("Replacement assignee");
+    expect(submitted()).toBe("62");
+    await startSearch();
+    expect(fetchOptions.mock.calls[0]?.[0].searchParams.get("q")).toBe("");
+  });
+
+  it("releases both a pending debounce and an in-flight request on separate detachments", async () => {
+    type("waiting for debounce");
+    const withDebounce = vi.getTimerCount();
+    host.remove();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBeLessThan(withDebounce);
+    await startSearch();
+    expect(fetchOptions).not.toHaveBeenCalled();
+    form.append(host);
+    await vi.advanceTimersByTimeAsync(0);
+    type("in flight");
+    await startSearch();
+    host.remove();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signal(0)?.aborted).toBe(true);
+    await answer(0, option("57"));
+    expect(list.childElementCount).toBe(0);
+  });
+
+  it("updates the active live message when each of its values changes", async () => {
+    async function changeMessage(name: string, message: string): Promise<void> {
+      host.setAttribute(`data-stimeo--combobox-${name}-message-value`, message);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    type("alice");
+    await changeMessage("loading", "Looking up people…");
+    expect(status.textContent).toBe("Looking up people…");
+    await startSearch();
+    await answer(0, option("57"));
+    await changeMessage("results", "Matches: {count}");
+    expect(status.textContent).toBe("Matches: 1");
+    type("absent");
+    await startSearch();
+    await answer(1, "");
+    await changeMessage("empty", "No matching people");
+    expect(status.textContent).toBe("No matching people");
+    type("unavailable");
+    await startSearch();
+    await answer(2, "", 503);
+    await changeMessage("error", "Unavailable. Try again.");
+    expect(status.textContent).toBe("Unavailable. Try again.");
+  });
+
+  it("clears a highlighted choice and status as soon as a different IME draft arrives", async () => {
+    input.focus();
+    await startSearch();
+    await answer(0, option("57"));
+    pressKey(input, "ArrowDown");
+    expect(input.getAttribute("aria-activedescendant")).toBe("assignee-57");
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    type("あ", true);
+    expect(submitted()).toBe("");
+    expect(signal(0)?.aborted).toBe(true);
+    expect(status.textContent).toBe("");
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    await startSearch();
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["readonly", "disabled"])("does not open or search a %s input", async (attribute) => {
+    input.setAttribute(attribute, "");
+    const combobox = application.getControllerForElementAndIdentifier(host, "stimeo--combobox");
+    expect(combobox).toBeInstanceOf(ComboboxController);
+    (combobox as ComboboxController).open();
+    expect(list.hidden).toBe(true);
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    await startSearch();
+    expect(fetchOptions).not.toHaveBeenCalled();
+  });
+
+  it("reopens a dismissed error without a focus action and starts retry immediately", async () => {
+    input.setAttribute(
+      "data-action",
+      "input->stimeo--combobox#filter keydown->stimeo--combobox#onKeydown",
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    retry.click();
+    expect(list.hidden).toBe(true);
+    expect(fetchOptions).not.toHaveBeenCalled();
+    type("alias");
+    await startSearch();
+    await answer(0, "", 503);
+    pressKey(input, "Tab");
+    expect(list.hidden).toBe(true);
+    expect(retry.hidden).toBe(false);
+    retry.focus();
+    retry.click();
+    expect(document.activeElement).toBe(input);
+    expect(list.hidden).toBe(false);
+    expect(status.textContent).toBe("Searching…");
+    expect(retry.hidden).toBe(true);
+    expect(fetchOptions).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves a saved pair on unrelated or cancelled resets and adopts a restored pair", async () => {
+    const other = document.createElement("form");
+    document.body.append(other);
+    input.focus();
+    await startSearch();
+    await answer(0, option("57", "Second assignee"));
+    list.querySelector("li")?.click();
+    pressKey(input, "ArrowDown");
+    other.reset();
+    form.addEventListener("reset", (event) => event.preventDefault(), { once: true });
+    form.dispatchEvent(new Event("reset", { bubbles: true, cancelable: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(submitted()).toBe("57");
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    form.reset();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.value).toBe("Alice Smith");
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    type("Alice Smith");
+    expect(submitted()).toBe("42");
+  });
+
+  it("reports malformed top-level text and leaves a newer successful request on a late HTTP error", async () => {
+    type("invalid fragment");
+    await startSearch();
+    await answer(0, `Unexpected text ${option("57")}`);
+    expect(status.textContent).toBe("Search failed. Try again.");
+    expect(list.childElementCount).toBe(0);
+
+    type("older failure");
+    await startSearch();
+    type("latest result");
+    await startSearch();
+    await answer(2, option("62"));
+    await answer(1, "", 503);
+    expect(status.textContent).toBe("1 found.");
+    expect(retry.hidden).toBe(true);
+    expect(list.firstElementChild?.id).toBe("assignee-62");
+  });
+
+  it("reports a rejected fetch and applies a successful retry", async () => {
+    fetchOptions.mockRejectedValueOnce(new TypeError("Network unavailable"));
+    type("alias");
+    await startSearch();
+    expect(status.textContent).toBe("Search failed. Try again.");
+    expect(retry.hidden).toBe(false);
+    retry.click();
+    await answer(0, option("57"));
+    expect(status.textContent).toBe("1 found.");
+    expect(retry.hidden).toBe(true);
+  });
+
+  it("removes old candidates immediately and only commits current, visible results", async () => {
+    type("first");
+    await startSearch();
+    await answer(0, option("57"));
+    const first = list.firstElementChild as HTMLElement;
+    first.hidden = true;
+    first.click();
+    expect(submitted()).toBe("");
+    first.hidden = false;
+    input.value = "Changed by the page before an input event";
+    first.click();
+    pressKey(input, "ArrowDown");
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    expect(submitted()).toBe("");
+
+    type("latest");
+    expect(list.childElementCount).toBe(0);
+    list.insertAdjacentHTML(
+      "afterbegin",
+      option("80").replace("role=", 'data-stimeo--combobox-target="option" role='),
+    );
+    pressKey(input, "ArrowDown");
+    (list.firstElementChild as HTMLElement).click();
+    expect(submitted()).toBe("");
+    await startSearch();
+    await answer(1, option("62"));
+    (list.firstElementChild as HTMLElement).click();
+    expect(submitted()).toBe("62");
   });
 });

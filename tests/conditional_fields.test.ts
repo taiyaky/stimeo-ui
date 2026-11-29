@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConditionalFieldsController } from "../src/controllers/conditional_fields_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
@@ -316,6 +317,49 @@ describe("ConditionalFieldsController", () => {
 
     setChecked(false);
     expect(document.activeElement).toBe(trigger());
+  });
+
+  // Speech-order check: a hidden region drops out of the reading order, a shown region
+  // reads its group, legend and field, and hiding it with focus inside leaves the reader
+  // on the trigger rather than on content that is no longer there.
+  it("removes a hidden region from the speech order and leaves the reader on the trigger", async () => {
+    await mount(
+      `<label>${CHECKBOX} Ship to another address</label>
+       <fieldset data-stimeo--conditional-fields-target="region" data-when-checked>
+         <legend>Delivery address</legend>
+         <label>Street <input name="street"></label>
+       </fieldset>
+       <button type="submit">Continue</button>`,
+      `aria-label="Shipping"`,
+    );
+    const formWithoutRegion = [
+      "form, Shipping",
+      "checkbox, Ship to another address, not checked",
+      "Ship to another address",
+      "button, Continue",
+      "end of form, Shipping",
+    ];
+    expect(await captureSpeech({ container: root(), steps: 4 })).toEqual(formWithoutRegion);
+    expect(await captureSpeech({ container: region(), steps: 1 })).toEqual([]);
+
+    setChecked(true);
+    expect(await captureSpeech({ container: region(), steps: 4 })).toEqual([
+      "group, Delivery address",
+      "Delivery address",
+      "Street",
+      "textbox, Street",
+      "end of group, Delivery address",
+    ]);
+
+    query<HTMLInputElement>("[name='street']").focus();
+    setChecked(false);
+    const active = document.activeElement;
+    expect(active).toBe(trigger());
+    if (!active) return;
+    expect(await captureSpeech({ container: active, steps: 0 })).toEqual([
+      "checkbox, Ship to another address, not checked",
+    ]);
+    expect(await captureSpeech({ container: root(), steps: 4 })).toEqual(formWithoutRegion);
   });
 
   it("does not move focus that is already outside the region", async () => {
