@@ -15,5 +15,9 @@ module Stimeo
     def self.dist_dir
       File.join(ROOT, "dist")
     end
+
+    def self.inspector_dir
+      File.join(ROOT, "rails-inspector")
+    end
   end
 end

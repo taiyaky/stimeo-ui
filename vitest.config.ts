@@ -1,6 +1,14 @@
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  plugins: [
+    {
+      name: "vscode-host-api",
+      resolveId(id) {
+        if (id === "vscode") return id;
+      },
+    },
+  ],
   test: {
     environment: "happy-dom",
     globals: true,

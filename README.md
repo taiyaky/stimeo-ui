@@ -300,8 +300,10 @@ extension on the
 and [Open VSX](https://open-vsx.org/extension/stimeo-labs/stimeo-ui) (for Cursor /
 VSCodium / Windsurf) gives as-you-type diagnostics, quick fixes, completions,
 and contract hovers. No setup: the engine and a manifest snapshot are bundled,
-and when your workspace installs `stimeo-ui`, the nearest installed version
-wins — so diagnostics always match what you run.
+with preference for a verified Rails importmap installation or the nearest npm
+manifest. Rails verification checks the generator's standard pin and files on
+disk, not the assets actually served in a deployment. The extension reports
+when an installation cannot be verified and it is using bundled reference data.
 
 ## Contributing
 

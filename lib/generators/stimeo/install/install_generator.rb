@@ -1,7 +1,10 @@
 # frozen_string_literal: true
 
+require "digest"
 require "fileutils"
+require "json"
 require "pathname"
+require "tmpdir"
 require "rails/generators/base"
 require "stimeo/ui"
 
@@ -25,21 +28,41 @@ module Stimeo
 
       VENDOR_DIR = "vendor/javascript/stimeo"
 
+      INSPECTOR_DIR = "vendor/stimeo/inspector"
+
       def copy_dist
         source = Pathname.new(Stimeo::UI.dist_dir)
         vendor = destination_pathname.join(VENDOR_DIR)
-        # Refresh: wipe the vendored copy first so files removed/renamed in a
-        # newer gem release don't linger here after re-running the generator.
-        FileUtils.rm_rf(vendor)
-        Dir[source.join("**/*.js").to_s].each do |file|
-          relative = Pathname.new(file).relative_path_from(source)
-          # The inspector CLI is a Node tool, not browser code — keep it out
-          # of the asset path (use the npm package for `stimeo check`).
-          next if relative.to_s.start_with?("inspector/")
+        inspector = destination_pathname.join(INSPECTOR_DIR)
+        packaged = Pathname.new(Stimeo::UI.inspector_dir)
+        manifest = packaged.join("manifest.json")
+        proof = packaged.join("install-proof.json")
 
-          target = vendor.join(relative)
-          FileUtils.mkdir_p(target.dirname)
-          FileUtils.cp(file, target)
+        Dir.mktmpdir(".stimeo-install-", destination_root) do |stage|
+          staged = Pathname.new(stage).join("javascript")
+          staged.mkpath
+          copy_browser_javascript(source, staged)
+          # プロジェクト内で動く未パッケージの開発用配置には証明がない。
+          verified = manifest.exist? || proof.exist?
+          staged_manifest = Pathname.new(stage).join("manifest.json")
+          staged_proof = Pathname.new(stage).join("install-proof.json")
+          if verified
+            FileUtils.cp(manifest, staged_manifest) if manifest.file?
+            FileUtils.cp(proof, staged_proof) if proof.file?
+            verify_payload(staged, staged_manifest, staged_proof)
+          end
+
+          # 新旧が混ざっても証明済みと判定されないよう、証明を先に外して最後に置く。
+          FileUtils.rm_f(inspector.join("install-proof.json"))
+          FileUtils.rm_rf(vendor)
+          vendor.dirname.mkpath
+          FileUtils.mv(staged, vendor)
+
+          if verified
+            inspector.mkpath
+            FileUtils.cp(staged_manifest, inspector.join("manifest.json"))
+            File.rename(staged_proof, inspector.join("install-proof.json"))
+          end
         end
         say_status :vendor, "#{VENDOR_DIR} (prebuilt JS from the stimeo-ui gem)"
       end
@@ -109,8 +132,42 @@ module Stimeo
 
       private
 
-      # Generator actions (copy_file/append_to_file) already resolve against
-      # destination_root; this helper is for the direct file checks above.
+      def copy_browser_javascript(source, destination)
+        Dir[source.join("**/*.js").to_s].each do |file|
+          relative = Pathname.new(file).relative_path_from(source)
+          next if relative.to_s.start_with?("inspector/")
+
+          target = destination.join(relative)
+          target.dirname.mkpath
+          FileUtils.cp(file, target)
+        end
+      end
+
+      def verify_payload(staged, manifest, proof)
+        data = JSON.parse(proof.read)
+        manifest_bytes = manifest.binread
+        metadata = JSON.parse(manifest_bytes)
+        unless data.is_a?(Hash) && metadata.is_a?(Hash)
+          raise Thor::Error, "The packaged Stimeo UI Inspector data is invalid"
+        end
+
+        version = metadata.fetch("packageVersion")
+        files = Dir[staged.join("**/*.js").to_s].to_h do |file|
+          relative = Pathname.new(file).relative_path_from(staged).to_s
+          [relative, Digest::SHA256.file(file).hexdigest]
+        end
+
+        return if data.fetch("schemaVersion") == 1 &&
+          data.fetch("packageVersion") == version &&
+          data.fetch("manifestSha256") == Digest::SHA256.hexdigest(manifest_bytes) &&
+          files.key?("index.js") && data.fetch("javascript") == files
+
+        raise Thor::Error, "The packaged Stimeo UI JavaScript and Inspector data do not match"
+      rescue Errno::ENOENT, JSON::ParserError, KeyError, TypeError
+        raise Thor::Error, "The packaged Stimeo UI Inspector data is incomplete or invalid"
+      end
+
+      # Base directory for file operations outside the Rails generator actions.
       def destination_pathname
         Pathname.new(destination_root)
       end

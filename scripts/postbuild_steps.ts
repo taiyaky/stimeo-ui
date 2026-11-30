@@ -10,6 +10,7 @@ import {
   assertCoreControllerRegistry,
 } from "./controller_entries";
 import { collectDemoSources } from "./demo_sources";
+import { writeRailsInstallProof } from "./rails_install_proof";
 import { finalizeJavaScriptArtifact, type RawSourceMap } from "./source_map";
 
 /** What a post-build run wrote. */
@@ -55,6 +56,8 @@ function prepareJavaScript(directory: string, cliPath: string): void {
  *   4. Keeps one final source-map directive per JavaScript artifact, prepends
  *      the Node CLI shebang with its unmapped line in the map, and marks the CLI
  *      executable so the `stimeo` / `stimeo-ui` bins run directly.
+ *   5. Writes the Rails gem's manifest and install proof from the finalized
+ *      output when `package.json` enables `stimeo.buildRailsInspector`.
  *
  * @param manifestOf - builds the manifest for a package version; the reflected
  *   controllers unless a test replaces it.
@@ -68,7 +71,10 @@ export function runPostbuild(
   log: (line: string) => void = console.log,
   manifestOf: (version: string) => Manifest = buildManifest,
 ): PostbuildSummary {
-  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+    version: string;
+    stimeo?: { buildRailsInspector?: boolean };
+  };
   assertCoreControllerRegistry(root, Object.keys(stimeoControllers));
   assertCoreControllerArtifacts(root, distDir);
 
@@ -83,6 +89,7 @@ export function runPostbuild(
   const cliPath = join(outDir, "cli_bin.js");
   prepareJavaScript(distDir, cliPath);
   chmodSync(cliPath, 0o755);
+  if (pkg.stimeo?.buildRailsInspector === true) writeRailsInstallProof(root, distDir);
 
   const summary = {
     controllers: Object.keys(manifest.controllers).length,

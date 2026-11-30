@@ -27,7 +27,7 @@ Gem::Specification.new do |spec|
   spec.metadata["rubygems_mfa_required"] = "true"
 
 
-  # The gem distributes the prebuilt browser JS only — no .d.ts/.map (those stay
+  # The gem distributes prebuilt browser JS — no .d.ts/.map (those stay
   # on npm for bundler users) and no dist/inspector/ (the Node CLI; the generator
   # excludes it from the vendor copy, so keep it out of the payload too). An
   # empty dist/ would produce a gem whose generator vendors nothing, so fail the
@@ -38,8 +38,13 @@ Gem::Specification.new do |spec|
     raise "stimeo-ui.gemspec: dist/ has no JS — run `bun run build` before `gem build`"
   end
 
+  inspector_files = %w[rails-inspector/manifest.json rails-inspector/install-proof.json]
+  unless inspector_files.all? { |f| File.file?(f) }
+    raise "stimeo-ui.gemspec: missing Rails Inspector data — run `bun run build` in the public tree"
+  end
+
   spec.files = Dir["lib/**/*"].select { |f| File.file?(f) } +
-               dist_files + ["LICENSE", "README.md", "CHANGELOG.md"]
+               dist_files + inspector_files + ["LICENSE", "README.md", "CHANGELOG.md"]
   spec.require_paths = ["lib"]
 
   # Rails 7–8 (the generator API used here is stable across them); widen the
