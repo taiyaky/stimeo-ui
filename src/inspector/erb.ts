@@ -15,12 +15,12 @@ import {
   skipLiteral,
 } from "./ruby_scan";
 
-/**
+/*
  * The ERB layer: what the HTML parser is allowed to see of a Rails template.
  *
  * Two complementary passes run over the same source.
- * {@link neutralizeErb} blanks every ERB tag so the parser only ever tokenizes
- * static markup, and {@link erbElements} decodes the one construct that blanking
+ * `neutralizeErb` blanks every ERB tag so the parser only ever tokenizes
+ * static markup, and `erbElements` decodes the one construct that blanking
  * would otherwise erase — a helper call whose `data:` hash renders as the
  * `data-controller` / `data-*-target` / `data-action` attributes the checker
  * exists to check.
@@ -37,14 +37,9 @@ const ERB_TAG = /<%[\s\S]*?%>/g;
  * preserved so that 1-based line/column positions used in diagnostics line up
  * with the original source.
  *
- * Because ERB is blanked rather than interpreted, dynamically-generated markup
- * is naturally excluded from checking: a dynamic identifier such as
- * `data-controller="<%= id %>"` collapses to an empty attribute value and a
- * dynamic attribute name such as `data-<%= x %>-target` no longer matches the
- * `stimeo--*` patterns. This is the intended "dynamic attributes are out of
- * scope" behavior. The literal `data:` hashes {@link erbElements} recovers are
- * the deliberate exception: they are markup an author wrote by hand, merely
- * spelled in Ruby.
+ * The parser uses {@link erbRanges} to preserve unquoted value boundaries, and
+ * validation passes can use the same offsets to identify generated values.
+ * {@link erbElements} separately recovers attributes from literal `data:` hashes.
  *
  * @param source - Raw HTML/ERB source.
  * @returns The source with all ERB tags replaced by position-preserving spaces.

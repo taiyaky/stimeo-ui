@@ -1,0 +1,15 @@
+<section data-controller="stimeo--alert-dialog">
+  <button type="button" data-stimeo--alert-dialog-target="trigger"
+          data-action="click->stimeo--alert-dialog#open">Delete…</button>
+  <div hidden role="alertdialog" aria-modal="true" data-stimeo--alert-dialog-target="dialog"
+       aria-labelledby="<%= dom_id(@project, :title) %>" aria-describedby="help">
+    <h2 id="<%= dom_id(@project, :title) %>">Delete this project?</h2>
+    <%= tag.p("This cannot be undone", id: "help") %>
+    <button type="button" data-stimeo--alert-dialog-target="initialFocus"
+            data-action="click->stimeo--alert-dialog#cancel">Cancel</button>
+    <button type="button" data-action="click->stimeo--alert-dialog#confirm">Delete</button>
+  </div>
+</section>
+<div data-controller="stimeo--flash" data-stimeo--flash-target="region">
+  <% if flash[:notice] %><p data-stimeo--flash-target="message" data-flash-type="notice"><%= flash[:notice] %></p><% end %>
+</div>

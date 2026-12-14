@@ -1,7 +1,7 @@
 import { checkSource } from "./check";
 import type { Manifest } from "./types";
 
-/**
+/*
  * Bundled example index for the MCP server (`stimeo_example` tool and
  * `stimeo://examples/*` resources).
  *
@@ -9,10 +9,10 @@ import type { Manifest } from "./types";
  * markup users copy — so they are the closest thing the project has to
  * "verified reference markup". `scripts/postbuild.ts` walks them at build time
  * (`scripts/demo_sources.ts` locates the demo tree) and serializes the result
- * of {@link buildExamplesIndex} into `dist/inspector/examples.json`, next to
+ * of `buildExamplesIndex` into `dist/inspector/examples.json`, next to
  * `manifest.json`.
  *
- * {@link buildExamplesIndex} is pure so the mapping and the verification gate
+ * `buildExamplesIndex` is pure so the mapping and the verification gate
  * are unit-tested directly; the filesystem walk stays in the build scripts.
  */
 

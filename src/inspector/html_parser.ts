@@ -1,4 +1,4 @@
-/**
+/*
  * A minimal, dependency-free HTML tokenizer/tree builder.
  *
  * The Inspector deliberately ships **zero runtime dependencies** beyond the
@@ -165,16 +165,22 @@ export class PositionIndex {
  *   offsets, ordered by `start`. They are dropped rather than spliced where
  *   they fall inside markup that has no element boundary to sit at — within a
  *   start tag's attribute list, or inside raw-text content.
+ * @param maskedRanges - Source ranges occupied by ERB tags. Within an unquoted
+ *   value, a blanked tag belongs to the value even when it touches a delimiter.
  * @returns The synthetic `#root` node whose children are the top-level elements.
  */
 export function parseHtml(
   source: string,
   synthetics: readonly SyntheticElement[] = [],
+  maskedRanges: readonly (readonly [number, number])[] = [],
 ): ElementNode {
+  const maskedEnds = new Map(maskedRanges);
   const pos = new PositionIndex(source);
   const len = source.length;
   /** Bounds-safe character access (out of range yields an empty string). */
   const ch = (k: number): string => (k >= 0 && k < len ? (source[k] as string) : "");
+  // A blanked ERB tag within an unquoted value occupies one part of the value.
+  const valueSpace = (k: number): boolean => WHITESPACE.has(ch(k)) && !maskedEnds.has(k);
 
   const root: ElementNode = {
     tag: "#root",
@@ -336,7 +342,7 @@ export function parseHtml(
       while (k < len && WHITESPACE.has(ch(k))) k++;
       if (ch(k) === "=") {
         k++;
-        while (k < len && WHITESPACE.has(ch(k))) k++;
+        while (k < len && valueSpace(k)) k++;
         const quote = ch(k);
         if (quote === '"' || quote === "'") {
           k++;
@@ -348,7 +354,9 @@ export function parseHtml(
           k++; // skip closing quote
         } else {
           const valStart = k;
-          while (k < len && !WHITESPACE.has(ch(k)) && ch(k) !== ">") k++;
+          while (k < len && ch(k) !== ">" && !valueSpace(k)) {
+            k = maskedEnds.get(k) ?? k + 1;
+          }
           attrValue = source.slice(valStart, k);
           valueStart = valStart;
           valueEnd = k;

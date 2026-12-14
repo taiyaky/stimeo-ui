@@ -109,10 +109,9 @@ function nearestHost(
  *   nearest known name for a likely typo, or the exact ARIA to add.
  *
  * Any element may opt out via {@link IGNORE_ATTR} (`data-stimeo-ignore`): an
- * empty value suppresses every diagnostic anchored at the element or its
- * descendants; a whitespace-separated {@link DiagnosticCode} list narrows the
- * suppression to those codes. Unknown codes in the list are themselves
- * reported (`unknown-ignore-code`, never suppressible).
+ * empty value suppresses all diagnostics on the element and its descendants
+ * except `unknown-ignore-code`. A whitespace-separated {@link DiagnosticCode}
+ * list selects the codes to suppress. Unknown codes are always reported.
  *
  * @remarks
  * Scope is resolved within a single source string. A controller and its targets
@@ -124,7 +123,8 @@ function nearestHost(
  * legitimate exception:
  * declare the runtime host with {@link FRAGMENT_ATTR} on the fragment root and
  * `orphan-target` is suppressed for that identifier (names are still checked).
- * ERB is neutralized first, so dynamically-generated attributes are skipped.
+ * ERB expressions are blanked before parsing. ARIA value checks use their source
+ * ranges to skip generated values while checking other attributes on the same element.
  *
  * @param source - Raw HTML/ERB source.
  * @param manifest - The bundled controller manifest to check against.
@@ -132,12 +132,10 @@ function nearestHost(
  */
 export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
-  const tree = parseHtml(neutralizeErb(source), erbElements(source));
+  const ranges = erbRanges(source);
+  const tree = parseHtml(neutralizeErb(source), erbElements(source), ranges);
   const known = manifest.controllers;
   const knownIdentifiers = Object.keys(known);
-
-  /** `[start, end)` offsets of every ERB tag in the raw source. */
-  const ranges = erbRanges(source);
 
   /**
    * Whether the attribute's value text was (even partially) ERB-generated.
@@ -392,10 +390,8 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
    * about the scope's configuration — this is per element, so sibling targets
    * are judged independently. An unconditional rule always holds.
    *
-   * Targets are counted from their declarations, so an ERB-generated target
-   * *name* leaves an element uncounted. That biases the count downward, the
-   * same direction the rest of the engine takes: the stage-2 required-target
-   * check already reports such markup, so the miscount is not silent.
+   * Only statically named targets contribute to the count. A generated target
+   * name can leave the count below the number of targets present at runtime.
    */
   const contentHolds = (
     scope: ElementNode,
@@ -782,8 +778,8 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
     ): void {
       const rules = controller.actionParams.filter((rule) => rule.action === method);
       if (rules.length === 0) return;
-      // A generated descriptor list, or an element the parser could not read, can
-      // carry the attribute out of sight; only the enum check survives that.
+      // Incomplete markup can hide parameters. Check nonempty literal values,
+      // but skip diagnostics for missing, empty, or misspelled parameters.
       const readable = !isDynamicValue(action) && element.origin === "markup" && !element.opaque;
       const expected = new Map<string, ActionParamRule>(
         rules.map((rule) => [`data-${identifier}-${dasherize(rule.param)}-param`, rule]),
@@ -991,10 +987,8 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
   }
 
   // --- Stage 2: conditional targets per scope ------------------------------
-  // A feature that is opt-in but incomplete without its whole set. Judged from the
-  // *presence* set rather than the element set: the question is only whether the
-  // author declared the target anywhere in this scope. A `requireInside` rule is
-  // the exception — it asks where the parts sit, so it reads their elements.
+  // Presence rules look for a target anywhere in this scope. Rules that require
+  // containment or a shared host also inspect the target elements.
   for (const { node, identifier, controller } of scopes) {
     const complete = scopeIsComplete(node, node, identifier);
     const present = presence.get(node)?.get(identifier) ?? new Set<string>();
@@ -1221,9 +1215,7 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
   // --- Stage 3: accessibility (ARIA) per scope -----------------------------
   for (const { node, identifier, controller } of scopes) {
     for (const req of controller.a11y) {
-      // A conditional requirement only exists in the configuration it names —
-      // outside it the attribute is not merely optional but wrong, so an
-      // undecidable or unmet condition must skip the requirement entirely.
+      // Apply the requirement only when the controller configuration matches.
       if (conditionHolds(node, identifier, req.when) !== true) continue;
       // The root scope ("") is the controller element; otherwise the target's
       // own element(s). Targets that are absent are stage 2's concern, not ours
@@ -1343,11 +1335,8 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
   }
 
   // --- Stage 3: attributes forbidden by the surrounding markup -------------
-  // The pass above reports attributes the *controller* owns; this one reports
-  // attributes the author owns that contradict what is around them — required
-  // in one configuration of the element's contents and wrong in the other.
-  // Warning severity, because one file at one instant cannot tell a stale
-  // declaration from a genuinely in-progress one.
+  // Warn about authored attributes that may be stale given the current contents.
+  // A template can contain some items while the application is still loading more.
   for (const { node, identifier, controller } of scopes) {
     for (const rule of controller.forbiddenAria) {
       const elements =
@@ -1371,7 +1360,7 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
             el,
             "forbidden-aria",
             "warning",
-            `${name} on the ${where} of "${identifier}" contradicts the markup around it.`,
+            `${name} on the ${where} of "${identifier}" may conflict with the surrounding markup.`,
             attr,
             rule.suggestion,
           );
@@ -1832,15 +1821,14 @@ function checkA11y(
   for (const [name, allowed] of allowedByAttr) {
     const attr = el.attrs.find((a) => a.name === name);
     if (!attr) continue;
-    // An empty value satisfies nothing an unconstrained requirement asks for:
-    // ARIA computes no accessible name from `aria-label=""` and no role from
-    // `role=""`, so treating the attribute as present would report markup that
-    // is complete as written while the platform sees the value as absent. A
-    // constrained rule keeps reporting the value itself, which is the more
-    // precise diagnostic and carries a machine fix. A templating expression
-    // reads as empty here only because neutralization blanks it, and what it
-    // renders is unknowable from source — that case belongs to the runtime.
-    if (allowed.anyValue && attr.value.trim() === "" && !isDynamicValue(attr)) {
+    // The attribute is present, but only the rendered page can supply its value.
+    if (isDynamicValue(attr)) {
+      anyPresent = true;
+      continue;
+    }
+    // Unconstrained attributes still need a nonempty value. For constrained
+    // attributes the allowed-value check below provides a specific correction.
+    if (allowed.anyValue && attr.value.trim() === "") {
       blank ??= attr;
       continue;
     }
@@ -1958,7 +1946,7 @@ function isNativelyFocusable(el: ElementNode): boolean {
   return false;
 }
 
-/** Parsed integer `tabindex`, or `null` when absent or not a valid integer. */
+/** Leading base-10 integer in `tabindex`, or `null` when absent or unparseable. */
 function tabindexValue(el: ElementNode): number | null {
   const attr = el.attrs.find((a) => a.name === "tabindex");
   if (!attr) return null;
@@ -1972,9 +1960,8 @@ function tabindexValue(el: ElementNode): number | null {
  *
  * - `"tab"`: the element must be in the Tab order — natively focusable /
  *   `contenteditable` with no `tabindex`, or `tabindex >= 0`. A `tabindex="-1"`
- *   (or a present-but-invalid value) fails, catching the "removed from Tab
- *   order" bug a presence-only check would miss.
- * - `"focus"`: the controller focuses it programmatically, so any valid
+ *   or a value with no leading integer fails this check.
+ * - `"focus"`: the controller focuses it programmatically, so any parseable
  *   `tabindex` (including the roving `-1`), a natively focusable element, or
  *   `contenteditable` suffices.
  *
@@ -2016,13 +2003,9 @@ const IDREF_ATTRS = new Set([
 ]);
 
 /**
- * Opts an element (and its subtree) out of diagnostics: an empty value
- * suppresses everything, a whitespace-separated {@link DiagnosticCode} list
- * suppresses exactly those codes. The escape hatch for the rare markup the
- * static rules cannot see well enough (a reference resolved in another
- * partial, an intentionally exotic composition) — each use is greppable and
- * reviewable. Single-dash namespace like {@link FRAGMENT_ATTR}, so it can
- * never collide with a controller's own attribute namespace.
+ * Suppresses diagnostics on an element and its descendants. An empty value
+ * suppresses all codes except `unknown-ignore-code`. A whitespace-separated
+ * {@link DiagnosticCode} list selects which other codes to suppress.
  */
 const IGNORE_ATTR = "data-stimeo-ignore";
 

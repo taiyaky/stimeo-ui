@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { delay, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link IntersectionController}: observer wiring
+/*
+ * Behavioral tests for `IntersectionController`: observer wiring
  * (threshold list, rootMargin, root selector), the enter/exit/change/passed
  * events, the `data-intersecting`/`data-passed` + ratio custom-property hooks,
  * `once` semantics, and Turbo teardown/reconnect resilience.

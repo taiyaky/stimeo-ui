@@ -65,9 +65,8 @@ const PLACEMENTS: ReadonlySet<string> = new Set([
  * `autoUpdate` cleanup is released on `disconnect()` (Turbo navigation included)
  * so no observer outlives the element, and `#sync` reconciles to a single live
  * observer (keyed on the applied options and elements) so reconnects never stack
- * observers. That cleanup stops future updates but cannot cancel one already
- * computing, so a pass that lands after its own attach was replaced stands down
- * instead of writing.
+ * observers. Cleanup also discards any pending measurement. Only a live
+ * attachment writes coordinates, updates the placement hook, or emits `position`.
  */
 export class AnchoredController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -105,8 +104,6 @@ export class AnchoredController extends Controller<HTMLElement> {
 
   /** `autoUpdate` cleanup while tracking; `null` when detached. */
   #stop: (() => void) | null = null;
-  /** Identity of the live attach; `null` when detached — see {@link #onComputed}. */
-  #attachId: symbol | null = null;
   /** True between connect and disconnect (Stimulus may fire value callbacks before connect). */
   #connected = false;
   #position: PositionResult | null = null;
@@ -221,36 +218,21 @@ export class AnchoredController extends Controller<HTMLElement> {
     this.#appliedKey = key;
     this.#appliedAnchor = anchor;
     this.#appliedFloating = floating;
-    if (anchor && floating) this.#attach(anchor, floating);
-  }
-
-  #attach(anchor: Element, floating: HTMLElement): void {
-    const id = Symbol("anchored-attach");
-    this.#attachId = id;
-    this.#stop = attachPositioning(anchor, floating, this.#options, (result) =>
-      this.#onComputed(id, floating, result),
-    );
+    if (anchor && floating) {
+      this.#stop = attachPositioning(anchor, floating, this.#options, (result) =>
+        this.#onComputed(floating, result),
+      );
+    }
   }
 
   #detach(): void {
     this.#stop?.();
     this.#stop = null;
-    this.#attachId = null;
     this.#position = null;
   }
 
-  /**
-   * Reflects the resolved side onto the CSS hook and announces the placement.
-   *
-   * The pass carries the attach that started it and the element it positioned,
-   * and lands only while that attach is still the live one: `autoUpdate`'s
-   * cleanup stops further updates but cannot cancel one already computing, so a
-   * pass superseded mid-flight would otherwise write and dispatch afterwards.
-   * The element cannot stand in for that identity — an option change re-attaches
-   * against the very same pair.
-   */
-  #onComputed(id: symbol, floating: HTMLElement, result: PositionResult): void {
-    if (id !== this.#attachId) return;
+  /** Stores the live attachment's placement for morph repair and publishes it. */
+  #onComputed(floating: HTMLElement, result: PositionResult): void {
     this.#position = result;
     this.#reflectPosition(floating, result);
     this.dispatch("position", {

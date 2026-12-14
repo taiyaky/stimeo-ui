@@ -14,7 +14,7 @@ import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
+/*
  * Table-driven pair matrix for the layered-Escape contract: for every
  * (outer, inner) overlay-kind pair, an inner layer opened from within an open
  * outer layer must close on the first press (it activated last) and the outer

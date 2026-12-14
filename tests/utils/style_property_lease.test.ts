@@ -593,7 +593,7 @@ describe("StylePropertyLease records", () => {
       expect(records(element)).toEqual(["data-stimeo--outer-style---progress-lease"]);
     });
 
-    it("takes for the top of a copy the lease whose declaration it carries, of two whose records list neither beneath the other", () => {
+    it("restores the intervening page declaration from a copy in either registration order", () => {
       for (const [first, second] of [
         ["stimeo--column-a1", "stimeo--column-b1"],
         ["stimeo--column-b2", "stimeo--column-a2"],

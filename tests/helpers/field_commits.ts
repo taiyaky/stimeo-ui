@@ -1,4 +1,4 @@
-/**
+/*
  * Captures the native `change` events a widget emits from the form fields it
  * mirrors its own state into.
  *

@@ -20,7 +20,6 @@ import { delay } from "./helpers/timing";
  * (no websocket in happy-dom); broadcasts are driven by calling the captured
  * `received` mixin directly.
  */
-
 describe("TypingIndicatorController", () => {
   let application: Application;
   let createdWith: Record<string, unknown> | string | null = null;

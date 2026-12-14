@@ -13,7 +13,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * min-duration floor, `aria-busy` mirroring, the live-region announcement, timer
  * teardown on disconnect, and a load across Turbo's cache.
  */
-
 describe("SpinnerController", () => {
   let application: Application;
 

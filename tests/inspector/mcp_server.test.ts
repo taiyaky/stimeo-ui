@@ -138,14 +138,7 @@ describe("McpSession", () => {
     expect(result.serverInfo).toMatchObject({ name: "stimeo-ui", version: "9.9.9" });
   });
 
-  it("keeps the server instructions searchable and inside the host truncation limit", () => {
-    // This is the discovery layer the tool descriptions cannot reach: per the
-    // MCP schema `instructions` is a hint a client MAY put in front of the
-    // model, and clients that defer tool definitions still tend to load it
-    // with the tool names — so it can be read before any tool is. Both
-    // assertions follow from clients truncating it: the trigger vocabulary has
-    // to survive, and it has to survive near the start. Some clients cut it at
-    // 2,048 characters, so the whole text stays under 2KB; the margin is slack.
+  it("keeps instructions under 2,048 bytes with discovery keywords in the first 400 characters", () => {
     const session = new McpSession(fakeContext);
     const response = roundTrip(session, "initialize", { protocolVersion: "2025-03-26" });
     const result = response?.result as Record<string, unknown>;

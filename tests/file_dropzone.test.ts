@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link FileDropzoneController}: dialog/keyboard selection,
+/*
+ * Behavioral tests for `FileDropzoneController`: dialog/keyboard selection,
  * drop handling and drag state, accept/size/duplicate/count validation, preview
  * generation with objectURL release, native-input mirroring, focus hand-off on
  * removal, shared-announcer messages, the selection across Turbo's cache and morphs,

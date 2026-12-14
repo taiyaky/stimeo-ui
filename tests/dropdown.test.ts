@@ -14,7 +14,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * They assert the disclosure contract: ARIA state, open/close toggling, and the
  * keyboard/outside-click affordances — not any visual styling.
  */
-
 describe("DropdownController", () => {
   let application: Application;
 

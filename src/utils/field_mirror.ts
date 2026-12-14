@@ -1,4 +1,4 @@
-/**
+/*
  * The hidden form fields a widget keeps in step with the state it owns.
  *
  * A widget whose value lives in ARIA attributes submits nothing on its own, so
@@ -10,7 +10,7 @@
  * The write and the report are separate calls because they answer to different
  * rules. A mirror is refreshed on connect, after a morph, and whenever the
  * widget repairs itself — none of which a form should treat as an edit. Only
- * the user's own commit reports one, which is why {@link commitField} is never
+ * the user's own commit reports one, which is why `commitField` is never
  * folded into the writes.
  */
 

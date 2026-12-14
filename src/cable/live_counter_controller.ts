@@ -269,7 +269,7 @@ export class LiveCounterController extends Controller<HTMLElement> {
     // (screen and server stay consistent). A declared channel with no live
     // subscription is the same window, so the gate reads the declaration.
     if (!this.#ready) return;
-    // Action params arrive as authored strings; normalize and ignore garbage.
+    // Use the default increment if conversion does not yield a safe integer.
     const raw = Number(event?.params?.delta ?? 1);
     const delta = Number.isSafeInteger(raw) ? raw : 1;
     // Channel-less (local-only) counters have no echo coming, so they always bump

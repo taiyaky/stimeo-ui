@@ -40,20 +40,19 @@ const TRANSIENT_STATES = new Set(["copied", "error"]);
  * control that triggers `copy`), `feedback` (the **visible** completion slot).
  *
  * Values: `text` (copy this instead of reading `source`), `feedbackDuration` (ms the
- * completion state is held; `0` or less arms no timer, so it stands until the next
- * copy — a reconnect still clears it), `copiedLabel` /
+ * completion state is held, with `0` keeping it until the next copy or reconnect
+ * and negative values using the 2000 ms default), `copiedLabel` /
  * `errorLabel` (what the visible slot shows), `announceCopiedText` /
- * `announceErrorText` (what assistive tech hears; empty announces nothing).
+ * `announceErrorText` (messages sent to the shared announcer when nonempty).
  *
  * @remarks
  * Behavior only — icon swaps and styling are the consumer's, keyed off `data-state`
  * (`idle` / `copied` / `error`).
  *
  * **The `feedback` slot must not carry live-region semantics.** Announcing is the
- * page's shared `stimeo--announcer` job: it is seated before the change it reads,
- * which a slot filled on demand cannot be, and it already collapses a repeat of the
- * same wording so a second copy is still heard. A `role="status"` on the slot as
- * well would say everything twice.
+ * page's shared `stimeo--announcer` job. It handles repeated messages in a live
+ * region that is present before the copy. Adding `role="status"` to the visible
+ * slot can produce duplicate announcements.
  *
  * `copied` and `error` are transient: the timer that clears them belongs to one
  * connection, so a fresh `connect()` that finds either — a page Turbo restores from its
@@ -113,14 +112,11 @@ export class ClipboardController extends Controller<HTMLElement> {
   readonly #timers = new SafeTimeout();
 
   /**
-   * Whether this connection is still live. `copy()` suspends on the Clipboard API,
-   * and a teardown that lands while it is suspended must win: the continuation
-   * would otherwise write to an element nobody owns and arm a timer past the
-   * `clearAll()` that was supposed to be the last word. Stimulus also runs the label
-   * callbacks ahead of `connect()`, while this is still false: a result restored with
-   * the markup is `connect()`'s to settle, not theirs.
+   * Identifies the connection that owns each pending write. Stimulus can reconnect
+   * the same instance before the Clipboard API settles. A null value also keeps
+   * label callbacks from changing restored feedback before `connect()` adopts it.
    */
-  #connected = false;
+  #connection: symbol | null = null;
   #result: boolean | null = null;
   /** The first slot's authored baseline, retained until a copy acquires another slot. */
   #feedback: { element: HTMLElement; original: string } | null = null;
@@ -133,7 +129,7 @@ export class ClipboardController extends Controller<HTMLElement> {
   readonly #morphRender = new MorphRenderWatcher(() => this.#renderResult());
 
   override connect(): void {
-    this.#connected = true;
+    this.#connection = Symbol();
     this.#adopt();
     this.#result = null;
     this.#feedback = this.hasFeedbackTarget
@@ -143,7 +139,7 @@ export class ClipboardController extends Controller<HTMLElement> {
   }
 
   override disconnect(): void {
-    this.#connected = false;
+    this.#connection = null;
     this.#morphRender.disconnect();
     this.#timers.clearAll();
   }
@@ -176,10 +172,12 @@ export class ClipboardController extends Controller<HTMLElement> {
    * once per completed attempt — including on failure — so consumers can react
    * either way. `message` is the authored label for that outcome, so a part that
    * shows wording — `stimeo--clipboard:copy->stimeo--toast#show` — needs nothing
-   * else; wiring both that and the announcer reads the same result twice.
+   * else. Announcing through both the toast and the shared announcer can
+   * produce duplicate announcements.
    * An attempt whose connection ended while it was in flight reports nothing.
    */
   async copy(): Promise<void> {
+    const connection = this.#connection;
     const text = this.#resolveText();
     let success = false;
     try {
@@ -188,7 +186,7 @@ export class ClipboardController extends Controller<HTMLElement> {
     } catch {
       success = false;
     }
-    if (!this.#connected) return;
+    if (!connection || connection !== this.#connection) return;
 
     this.#reportResult(success);
     const message = success ? this.copiedLabelValue : this.errorLabelValue;
@@ -304,7 +302,7 @@ export class ClipboardController extends Controller<HTMLElement> {
    * `previous`, the label this controller wrote for that result.
    */
   #followLabel(state: "copied" | "error", label: string, previous: string | undefined): void {
-    if (!this.#connected) return;
+    if (!this.#connection) return;
     if (this.element.getAttribute("data-state") !== state || !this.hasFeedbackTarget) return;
     const element = this.feedbackTarget;
     if (

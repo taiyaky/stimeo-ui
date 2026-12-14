@@ -11,7 +11,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * "select all" contract — `indeterminate` derivation, the parent→children
  * cascade, the `data-state` aggregate, and the `change` event.
  */
-
 describe("CheckboxController", () => {
   let application: Application;
 

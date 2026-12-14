@@ -1,4 +1,4 @@
-/**
+/*
  * Shared `prefers-reduced-motion` lookup for the motion-aware controllers.
  *
  * This one-liner keeps the media query string and the environment guard

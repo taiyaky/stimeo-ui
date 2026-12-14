@@ -24,6 +24,7 @@ export const ANNOUNCING_CONTROLLERS: readonly string[] = [
   "stimeo--character-counter",
   "stimeo--clipboard",
   "stimeo--countdown",
+  "stimeo--data-grid",
   "stimeo--direct-upload",
   "stimeo--empty-state",
   "stimeo--file-dropzone",

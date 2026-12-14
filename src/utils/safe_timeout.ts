@@ -1,12 +1,12 @@
-/**
+/*
  * Self-cleaning timer registries shared by Stimeo controllers.
  *
  * Stimulus controllers frequently schedule `setTimeout` / `setInterval` work
  * (auto-dismiss, debouncing, polling). When the element leaves the DOM — a
  * Turbo Drive navigation, a Turbo Stream replacement, or any `disconnect()` —
  * orphaned timers keep firing against a detached controller, leaking memory and
- * mutating stale state. {@link SafeTimeout} and {@link SafeInterval} track every
- * timer they create so a single {@link TimerRegistry.clearAll | clearAll()} call
+ * mutating stale state. `SafeTimeout` and `SafeInterval` track every
+ * timer they create so a single clearAll() call
  * in `disconnect()` tears them all down.
  *
  * These are intentionally low-level primitives: they own *registration and

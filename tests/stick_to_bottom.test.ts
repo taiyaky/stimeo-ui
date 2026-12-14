@@ -6,8 +6,8 @@ import { query } from "./helpers/dom";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link StickToBottomController}. happy-dom has no layout, so the
+/*
+ * Behavioral tests for `StickToBottomController`. happy-dom has no layout, so the
  * scroll geometry is stubbed and `scrollTo` is mocked: pinned detection, the opt-in
  * `pinOnConnect` start (instant jump, whatever `behavior` says), follow-on-append while
  * pinned, the has-new flag + event while unpinned, the region declared for that flag,
@@ -229,7 +229,7 @@ describe("StickToBottomController", () => {
 
   it("starts at the bottom, pinned, with pinOnConnect", async () => {
     setup('data-stimeo--stick-to-bottom-pin-on-connect-value="true"');
-    setGeom(1000, 400, 0); // rendered at the top: distance 1000 > 80, so unpinned by geometry
+    setGeom(1000, 400, 0); // The initial distance of 600 px exceeds the 80 px threshold.
     const scrollTo = spyOnLandingScrollTo();
     await start();
 

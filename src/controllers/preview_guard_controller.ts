@@ -10,11 +10,10 @@ const TRANSIENT = new TransientHooks({ attributes: ["data-preview-hidden"] });
 const CONTENT_RECORD = "content";
 
 /**
- * Headless **preview guard** (Hotwire-specific): hides or placeholders a volatile element
- * — a balance, a notification count, a live timestamp — *only while Turbo is showing a
- * preview* (`html[data-turbo-preview]`), so a stale cached snapshot does not briefly flash
- * the old value on a back/restore visit. No APG pattern; it keeps displayed information
- * accurate and hands focus back if guarding took it.
+ * The **preview guard** hides volatile content, such as a balance or a live timestamp,
+ * while Turbo displays a cached preview during an application visit
+ * (`html[data-turbo-preview]`). It can display a placeholder while the new page loads
+ * and returns focus if guarding displaced it.
  *
  * Markup contract (identifier: `stimeo--preview-guard`):
  *   <span data-controller="stimeo--preview-guard"

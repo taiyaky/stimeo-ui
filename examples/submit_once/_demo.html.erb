@@ -2,8 +2,8 @@
     consumer authored while the button is disabled. The busy ↔ ready transition
     goes to the shared stimeo--announcer your app seats once, in its layout,
     where it is read without moving focus; aria-busy stays state the reader can
-    query, not a notification. This catalog has no server, so demo.js fires
-    Turbo's start / end lifecycle around a short fake round trip. %>
+    query, not a notification. demo.js dispatches turbo:submit-start and
+    turbo:submit-end around a simulated request. %>
 <% announce_start = t("components.submit_once.demo.announce_start") %>
 <% announce_ready = t("components.submit_once.demo.announce_ready") %>
 <% submit_label = t("components.submit_once.demo.submit") %>

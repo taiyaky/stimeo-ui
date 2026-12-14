@@ -14,7 +14,6 @@ import { tick } from "./helpers/timing";
  * Behavioral tests for {@link ComboboxController}: list-autocomplete filtering,
  * `aria-expanded`/`aria-activedescendant`, and arrow/Enter/Escape interaction.
  */
-
 describe("ComboboxController", () => {
   let application: Application;
 

@@ -1,4 +1,4 @@
-/**
+/*
  * Shared IME helpers for tests.
  *
  * An IME writes its draft into the composing field and the engine reports each
@@ -6,7 +6,7 @@
  * `insertCompositionText`, `isComposing: true`. `CompositionTracker` follows
  * the field's text from those inputs, so a test that writes a draft and reports
  * it with a bare `input` models a script's write instead, and the composition
- * ends there. A test that means the IME uses {@link composeDraft}.
+ * ends there. A test that means the IME uses `composeDraft`.
  */
 
 /** A field an IME composes in. */

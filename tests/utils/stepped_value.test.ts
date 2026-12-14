@@ -298,7 +298,7 @@ describe("stepped values", () => {
   it("steps from a decimal value whose grid position carries rounding noise", () => {
     const range = { min: 0, max: 2, step: 0.1 };
 
-    // 0.3 / 0.1 is just below 3, and 1.1 / 0.1 just above 11.
+    // 0.3 / 0.1 rounds just below 3, while 1.1 / 0.1 rounds to 11.
     expect(stepSteppedValue(0.3, 1, range)).toBe(0.4);
     expect(stepSteppedValue(1.1, -1, range)).toBe(1);
   });

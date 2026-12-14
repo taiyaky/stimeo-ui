@@ -24,7 +24,7 @@ const DELEGATED_EVENTS = ["click", "focusin", "focusout", "keydown", "mouseover"
  * instance preserves that order across reconnects; a new instance uses DOM order.
  *
  * Markup contract (identifier: `stimeo--toast`):
- *   <div data-controller="stimeo--toast"
+ *   <div data-controller="stimeo--toast" data-action="show->stimeo--toast#show"
  *        data-stimeo--toast-duration-value="5000"
  *        data-stimeo--toast-max-value="3">
  *     <!-- Attribute-only trigger: no hand-written JS required. -->
@@ -44,8 +44,8 @@ const DELEGATED_EVENTS = ["click", "focusin", "focusout", "keydown", "mouseover"
  *     </div>
  *   </div>
  *
- * Implements WAI-ARIA live region status/alert announcements, limits simultaneous
- * elements, and pauses dismiss timeouts on hover or focus to comply with WCAG 2.2.1.
+ * Uses live regions for status and alert messages and limits the number of visible toasts.
+ * The dismissal timer pauses while the pointer is over the toast or the toast contains focus.
  * Pausing never dismisses: a deadline that lapsed while the timer sat queued settles
  * once the last of hover and focus is released, so the pointer's target and the
  * focused control stay where they are.
@@ -310,6 +310,8 @@ export class ToastController extends Controller<HTMLElement> {
    *   <button data-action="click->stimeo--toast#show"
    *           data-stimeo--toast-message-param="Saved"
    *           data-stimeo--toast-type-param="status">Show</button>
+   *
+   * Dispatch the event on the element bound to `show->stimeo--toast#show`.
    *
    *   element.dispatchEvent(new CustomEvent("show", { detail: { message, type } }))
    *

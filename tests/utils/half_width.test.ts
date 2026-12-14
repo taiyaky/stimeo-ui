@@ -6,7 +6,6 @@ import { halfWidthChar, toHalfWidth } from "../../src/utils/half_width";
  * controllers: the shifted block, the ideographic space, and everything the
  * mapping must leave alone.
  */
-
 describe("halfWidthChar", () => {
   it("shifts the full-width ASCII block to its half-width twin", () => {
     expect(halfWidthChar("１")).toBe("1");

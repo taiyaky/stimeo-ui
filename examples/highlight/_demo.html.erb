@@ -1,8 +1,7 @@
 <%# Highlight-on-insert demo: the list runs in container (observe) mode, so the
-    controller highlights each <li> added to it. This catalog has no Turbo Stream
-    backend, so demo.js appends rows on click — exactly the mutation a Turbo Stream
-    append would make. The library only toggles data-highlight; demo.css owns the
-    flash/fade transition keyed on that hook. %>
+    controller highlights each <li> added to it. demo.js appends a row on click to
+    simulate a Turbo Stream append. demo.css styles the flash/fade transition using
+    the controller's data-highlight attribute. %>
 <div class="highlight-demo">
   <button
     type="button"

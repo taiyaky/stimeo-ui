@@ -9,8 +9,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link OverflowMenuController}. happy-dom has no layout, so item
+/*
+ * Behavioral tests for `OverflowMenuController`. happy-dom has no layout, so item
  * widths and the container width are stubbed and `update()` drives the rebalance:
  * priority-ordered overflow into the menu, restore when space returns, the More toggle
  * and state hooks, the change event, debounced resize, the moreLabel fallback, focus

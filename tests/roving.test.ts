@@ -13,7 +13,6 @@ import { tick } from "./helpers/timing";
  * orientation, wrap/clamp, Home/End, the `focusin` sync for click/programmatic
  * focus, the `change` event, dynamic items, and listener teardown.
  */
-
 describe("RovingController", () => {
   let application: Application;
 

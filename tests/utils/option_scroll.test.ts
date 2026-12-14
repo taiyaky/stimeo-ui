@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { scrollOptionIntoView } from "../../src/utils/option_scroll";
 
-/**
- * Unit tests for {@link scrollOptionIntoView}. happy-dom has no layout, so the
+/*
+ * Unit tests for `scrollOptionIntoView`. happy-dom has no layout, so the
  * rect/size INPUTS are modeled per case — this pins the delta logic (the only
  * thing the helper owns); real geometry belongs to a real browser.
  */

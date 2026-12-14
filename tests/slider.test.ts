@@ -14,7 +14,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * `aria-valuenow` bounds/stepping, keyboard control, and the
  * `--stimeo--slider-fraction` custom property exposed to the consumer's CSS.
  */
-
 describe("SliderController", () => {
   let application: Application;
 

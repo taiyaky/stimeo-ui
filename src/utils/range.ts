@@ -1,4 +1,4 @@
-/**
+/*
  * Range normalization shared by the value-bearing controllers (progress, meter,
  * slider, range-slider).
  *

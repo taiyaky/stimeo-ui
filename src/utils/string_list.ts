@@ -1,13 +1,10 @@
-/**
+/*
  * JSON string-list parsing for the controllers that take a list as a Value.
  *
  * Stimulus offers an `Array` Value type, but its reader runs `JSON.parse` inside
  * the value observer — **before** the `<name>ValueChanged` callback — and
- * rethrows on malformed text. The throw propagates out of the observer that runs
- * during connection, so a single unparseable attribute stops the controller from
- * connecting at all: no lifecycle callback runs and the element is left inert
- * rather than degraded. A consumer cannot guard against it either, because the
- * callback that would hold the `try` never runs.
+ * rethrows on malformed text. The observer can fail after `initialize()` but
+ * before `connect()`. The change callback cannot catch a failure in the reader.
  *
  * Declaring the attribute as a `String` Value and parsing it here keeps a
  * malformed declaration local to the value it declares. The attribute text is

@@ -1,9 +1,8 @@
 <%# Dirty-form demo: edit either field and its form gets data-dirty (shown as a badge).
     When both forms are dirty, one Turbo visit dispatches both guard events and opens
     one native confirm using the first eligible form in live DOM order. "Save" calls
-    markClean for that form; this catalog has no server, so it stands in for a successful
-    save. The library owns data-dirty and navigation coordination; the demo only styles
-    the visible state. %>
+    markClean on that form to simulate a successful save. The library owns data-dirty
+    and navigation coordination. The demo styles the visible state. %>
 <div class="dirty-form-demo">
   <form
     class="dirty-form"

@@ -29,6 +29,9 @@ interface Wording {
  *
  * Markup contract (identifier: `stimeo--confirm`):
  *   <div data-controller="stimeo--confirm">
+ *     <!-- A direct trigger belongs inside the controller's scope. -->
+ *     <a href="/items/1" data-action="click->stimeo--confirm#request"
+ *        data-stimeo--confirm-message-param="Delete this item?">Delete</a>
  *     <div data-stimeo--confirm-target="dialog" role="alertdialog" aria-modal="true"
  *          aria-labelledby="ct" aria-describedby="cm" hidden>
  *       <h2 id="ct" data-stimeo--confirm-target="title">Are you sure?</h2>
@@ -40,11 +43,8 @@ interface Wording {
  *     </div>
  *   </div>
  *
- *   <!-- Driven automatically through Turbo's confirm hook: -->
+ *   <!-- Forms using Turbo's confirm hook can also sit outside the controller. -->
  *   <form data-turbo-confirm="Delete this item?" action="/items/1" method="post">…</form>
- *   <!-- Or intercept any link/button directly: -->
- *   <a href="/items/1" data-action="click->stimeo--confirm#request"
- *      data-stimeo--confirm-message-param="Delete this item?">Delete</a>
  *
  * `open` dispatches `{ message }`; `resolve` dispatches `{ confirmed }`. An `open`
  * subscriber may settle the prompt at once; the dialog then stays closed with no modal

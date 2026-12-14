@@ -16,7 +16,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * thumb, and the `--stimeo--range-slider-start`/`--stimeo--range-slider-end`
  * custom properties.
  */
-
 describe("RangeSliderController", () => {
   let application: Application;
 

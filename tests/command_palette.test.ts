@@ -14,7 +14,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * focus trapping, Combobox-style filtering, virtual focus tracking via
  * aria-activedescendant, and keyboard/mouse selection.
  */
-
 describe("CommandPaletteController", () => {
   let application: Application;
   let listenerAbort: AbortController;

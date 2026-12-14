@@ -1,4 +1,4 @@
-/**
+/*
  * Guarded `localStorage` access shared by controllers that persist client state.
  *
  * `window.localStorage` can throw while resolving the storage object or while

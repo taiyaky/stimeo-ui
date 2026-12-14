@@ -8,7 +8,7 @@ import { byId } from "./helpers/dom";
 import { press as keyboardPress } from "./helpers/keyboard";
 import { describeTrapTabMatrix, focusClick, type TabInner } from "./helpers/trap_tab_matrix";
 
-/**
+/*
  * Table-driven pair matrix for the focus trap's Tab handling: the controllers that
  * build a trap × the widgets that handle `Tab` themselves while open. The widget
  * closes and leaves the key unconsumed; the trap moves focus to the stop after the

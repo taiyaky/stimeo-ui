@@ -1,19 +1,16 @@
 import { readFileSync } from "node:fs";
 import type { Manifest } from "./types";
 
-/**
+/*
  * Loading and shape-validation of `manifest.json` files, shared by every
  * consumer that reads a manifest from disk: the CLI (the copy bundled next to
  * `cli_bin.js`), the VS Code extension (a workspace's installed copy or its
- * bundled snapshot), and the MCP server. Keeping the guard in one place means a
- * corrupt or cross-version manifest degrades the same way everywhere instead of
- * crashing one surface and passing another.
+ * bundled snapshot), and the MCP server. All three check the same fields.
  */
 
 /**
- * Array-typed fields the engine iterates on every controller entry. Fields
- * nested *inside* an a11y requirement need no entry here — they ride along as
- * parsed JSON and are never iterated blindly.
+ * Required array fields on each controller entry. The engine expects nested
+ * accessibility requirements to follow the manifest schema.
  */
 const CONTROLLER_ARRAY_FIELDS = [
   "targets",
@@ -89,8 +86,8 @@ export function isCompatibleManifest(value: unknown): value is Manifest {
 }
 
 /**
- * Reads and parses one manifest file; throws on missing/corrupt files and on
- * manifests whose shape the bundled engine cannot consume.
+ * Reads one manifest file. Throws on a read error, invalid JSON, or a manifest
+ * that fails {@link isCompatibleManifest}.
  */
 export function readManifestFile(path: string): Manifest {
   const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));

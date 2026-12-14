@@ -1,18 +1,19 @@
 import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
+import { announce } from "../utils/announce";
 import { isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
 import { commitField, writeFields } from "../utils/field_mirror";
 import { INTERACTIVE_HOST_SELECTOR, isInteractiveHost } from "../utils/interactive_host";
+import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import type { StateReason } from "../utils/state_reason";
 import { targetSelector } from "../utils/target_selector";
 
 /** Cycle order for a sortable column header's `aria-sort`. */
-const SORT_CYCLE = ["none", "ascending", "descending"] as const;
-type SortDirection = (typeof SORT_CYCLE)[number];
+type SortDirection = "none" | "ascending" | "descending";
 
 /** Row attributes a page can rewrite in place that move the published selection. */
 const OBSERVED_ATTRIBUTES = ["aria-selected", "data-value"];
@@ -36,9 +37,8 @@ function sameSelection(a: Selection, b: Selection): boolean {
  * stalling.
  */
 function nextSortDirection(current: string): SortDirection {
-  const index = SORT_CYCLE.indexOf(current as SortDirection);
-  const from = index < 0 ? 0 : index;
-  return SORT_CYCLE[(from + 1) % SORT_CYCLE.length] ?? "ascending";
+  if (current === "ascending") return "descending";
+  return current === "descending" ? "none" : "ascending";
 }
 
 /**
@@ -46,10 +46,15 @@ function nextSortDirection(current: string): SortDirection {
  * roving keyboard navigation over an interactive table.
  *
  * Markup contract (identifier: `stimeo--data-grid`):
+ *   <div role="group" data-stimeo--data-grid-group>
  *   <table data-controller="stimeo--data-grid" role="grid" aria-label="Users"
  *          data-stimeo--data-grid-selection-value="single"
  *          data-stimeo--data-grid-name-value="user_id">
- *     <caption><div data-stimeo--data-grid-target="fields"></div></caption>
+ *     <caption>
+ *       <div data-stimeo--data-grid-target="fields"></div>
+ *       <span hidden id="chosen" data-stimeo--data-grid-target="selectedLabel">Row selected</span>
+ *       <span hidden data-stimeo--data-grid-target="deselectedLabel">Row deselected</span>
+ *     </caption>
  *     <thead><tr role="row">
  *       <th role="columnheader" aria-sort="none" tabindex="-1"
  *           data-stimeo--data-grid-target="columnHeader"
@@ -62,6 +67,12 @@ function nextSortDirection(current: string): SortDirection {
  *           data-action="keydown->stimeo--data-grid#onKeydown">Jane</td>
  *     </tr></tbody>
  *   </table>
+ *   </div>
+ *
+ * An unnamed selection group directly around the grid borrows the selection
+ * label while the newly selected cell keeps focus. The row owns selection.
+ * On row entry the focused cell borrows a description. Without a suitable group
+ * or for deselection, user feedback uses ariaNotify or the shared announcer.
  *
  * Implements the WAI-ARIA APG **Grid** pattern plus `aria-sort`. The whole grid is
  * a single Tab stop (roving `tabindex`: exactly one cell/header is `0`, the rest
@@ -138,10 +149,17 @@ function nextSortDirection(current: string): SortDirection {
  */
 export class DataGridController extends Controller<HTMLElement> {
   readonly #moves = new MoveCounter();
-  #connectionGeneration = 0;
+  #generation = 0;
   /** The cell this controller last gave the Tab stop. */
-  #stopHolder: HTMLElement | null = null;
-  static override targets = ["columnHeader", "row", "cell", "fields"];
+  #stop: HTMLElement | null = null;
+  static override targets = [
+    "columnHeader",
+    "row",
+    "cell",
+    "fields",
+    "selectedLabel",
+    "deselectedLabel",
+  ];
   static override values = {
     selection: { type: String, default: "none" },
     name: { type: String, default: "rows[]" },
@@ -153,19 +171,28 @@ export class DataGridController extends Controller<HTMLElement> {
   declare readonly columnHeaderTargets: HTMLElement[];
   declare readonly rowTargets: HTMLElement[];
   declare readonly cellTargets: HTMLElement[];
+  declare readonly selectedLabelTargets: HTMLElement[];
+  declare readonly deselectedLabelTargets: HTMLElement[];
   declare readonly fieldsTarget: HTMLElement;
   declare readonly hasFieldsTarget: boolean;
   declare selectionValue: string;
   declare nameValue: string;
   declare formValue: string;
 
-  readonly #selected = new AttributeLease<HTMLElement>("aria-selected", this.identifier);
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
-  readonly #sort = new AttributeLease<HTMLElement>("aria-sort", this.identifier);
-  readonly #multiselectable = new AttributeLease<HTMLElement>(
-    "aria-multiselectable",
-    this.identifier,
-  );
+  readonly #listeners = new ListenerSet();
+  readonly #group = this.#lease("aria-label");
+  readonly #refs = this.#lease("aria-describedby");
+  readonly #description = this.#lease("aria-description");
+  #entry: HTMLElement | null = null;
+  readonly #selected = this.#lease("aria-selected");
+  readonly #tabindex = this.#lease("tabindex");
+  readonly #sort = this.#lease("aria-sort");
+  readonly #multi = this.#lease("aria-multiselectable");
+
+  /** Each borrowed attribute records its owner under the registered identifier. */
+  #lease(attribute: string): AttributeLease<HTMLElement> {
+    return new AttributeLease(attribute, this.identifier);
+  }
 
   /**
    * Collapses the target callbacks, Value changes and observed row writes of one
@@ -194,21 +221,27 @@ export class DataGridController extends Controller<HTMLElement> {
    * fire again.
    */
   override connect(): void {
-    this.#restoreBaseline();
-    this.#settled = this.#selection();
+    const group = this.element.parentElement;
+    if (group) this.#group.return(group);
+    this.#settled = this.#restoreBaseline();
     this.#reconcile.observe(this.element);
-    this.#observeRows();
+    this.#observer.observe(this.element, { subtree: true, attributes: OBSERVED_ATTRIBUTES });
+    this.#listeners.add(this.element, "focusin", this.#enter);
+    this.#listeners.add(this.element, "focusout", this.#clearEntry);
   }
 
   /** Releases the row observer and drops a queued pass, so neither outlives the element. */
   override disconnect(): void {
-    this.#connectionGeneration += 1;
+    this.#generation += 1;
     this.#reconcile.disconnect();
     this.#observer.disconnect();
-    if (!this.scope.containsElement(this.element)) this.#multiselectable.return(this.element);
+    this.#listeners.dispose();
+    this.#clearEntry();
+    if (!this.scope.containsElement(this.element)) this.#multi.return(this.element);
   }
 
   /**
+   * @stimeoRenderRoot
    * Rebuilds the DOM-owned baselines from the live grid: exactly one navigable
    * cell is in the Tab sequence, `aria-multiselectable` follows `selection`, every
    * selectable row carries an explicit `aria-selected`, and the fields mirror the
@@ -223,36 +256,24 @@ export class DataGridController extends Controller<HTMLElement> {
    * is removed keeps every cell at `-1` and drops out of the Tab sequence
    * entirely.
    */
-  #restoreBaseline(): void {
-    const cells = this.#navigableCells();
-    const holder = this.#stopHolder;
-    const kept = holder !== null && holder.tabIndex === 0 && cells.includes(holder);
+  #restoreBaseline(): Selection {
+    const cells = this.#matrix().flat();
+    const holder = this.#stop;
+    const kept = holder?.tabIndex === 0 && cells.includes(holder);
     const active = (kept ? holder : cells.find((cell) => cell.tabIndex === 0)) ?? cells[0];
-    if (active) this.#setActiveCell(active, { focus: false }, cells);
-    this.#syncSelectable();
-    const pageWrote = this.#takePageRecords();
+    if (active) this.#setActiveCell(active, false, cells);
+    this.#multi.write(this.element, this.selectionValue === "multiple" ? "true" : null);
+    const pageWrote = this.#pageWrote();
     this.#normalizeSelection();
-    this.#flushMutations(pageWrote);
-    this.#mirrorFields(false);
-  }
-
-  /**
-   * The pass the page's changes run: the baselines are rebuilt, then a selection
-   * that moved is reported. The report comes last, so rows a subscriber rewrites
-   * are the next pass's to settle.
-   */
-  #reconcileRows(): void {
-    this.#restoreBaseline();
-    this.#reportMove();
-  }
-
-  /**
-   * Reports the selection as `reconcile` when it differs from the one last
-   * settled. The settled selection is replaced before dispatching, so a move a
-   * subscriber makes is measured against what it was told.
-   */
-  #reportMove(): void {
+    this.#settleRows(pageWrote);
     const selection = this.#selection();
+    this.#mirrorFields(selection, false);
+    return selection;
+  }
+
+  /** Settle before dispatch so a synchronous subscriber starts from the published selection. */
+  #reconcileRows(): void {
+    const selection = this.#restoreBaseline();
     if (sameSelection(selection, this.#settled)) return;
     this.#settled = selection;
     this.dispatch("reconcile", { detail: { rows: [...selection.keys()] } });
@@ -301,13 +322,15 @@ export class DataGridController extends Controller<HTMLElement> {
   }
 
   /** Re-establishes the tab stop when a cell joins the grid after connect. */
-  cellTargetConnected(): void {
+  cellTargetConnected(cell: HTMLElement): void {
+    if (cell !== this.#entry) this.#release(cell);
     this.#reconcile.schedule();
   }
 
   /** Re-establishes the tab stop when a cell leaves the grid. */
   cellTargetDisconnected(cell: HTMLElement): void {
-    this.#returnTabindex(cell);
+    if (cell === this.#entry) this.#clearEntry();
+    this.#releaseTab(cell);
     this.#reconcile.schedule();
   }
 
@@ -321,12 +344,12 @@ export class DataGridController extends Controller<HTMLElement> {
     if (!this.scope.containsElement(header) || !this.columnHeaderTargets.includes(header)) {
       this.#sort.return(header);
     }
-    this.#returnTabindex(header);
+    this.#releaseTab(header);
     this.#reconcile.schedule();
   }
 
   /** Returns tabindex only after the element loses every navigable target role. */
-  #returnTabindex(cell: HTMLElement): void {
+  #releaseTab(cell: HTMLElement): void {
     if (
       this.scope.containsElement(cell) &&
       (this.cellTargets.includes(cell) || this.columnHeaderTargets.includes(cell))
@@ -349,90 +372,96 @@ export class DataGridController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #normalizeSelection(): void {
-    const rows = this.rowTargets;
-    if (this.selectionValue === "none") {
-      // Reclaim, do not merely skip: a grid that *became* unselectable would
-      // otherwise keep announcing rows as selected while the logic refuses to
-      // change them. In ARIA the absence of the attribute is what "not
-      // selectable" looks like, so the rows have to lose it outright.
-      for (const row of rows) this.#writeSelection(row, null);
-      return;
-    }
-    const single = this.selectionValue === "single";
-    const first = rows.find((row) => row.getAttribute("aria-selected") === "true");
-    for (const row of rows) {
-      if (single) {
-        this.#writeSelection(row, row === first ? "true" : "false");
-      } else if (row.getAttribute("aria-selected") !== "true") {
-        this.#writeSelection(row, "false");
-      }
+    const mode = this.selectionValue;
+    let taken = false;
+    for (const row of this.rowTargets) {
+      const chosen = !taken && row.getAttribute("aria-selected") === "true";
+      this.#writeSelection(row, mode === "none" ? null : String(chosen));
+      if (chosen && mode === "single") taken = true;
     }
   }
 
-  /**
-   * Mirrors `selection="multiple"` onto `aria-multiselectable` (APG Grid) so SRs
-   * announce that more than one row can be selected; cleared for single/none so a
-   * grid never carries a misleading attribute.
-   *
-   * @stimeoRenderRoot
-   */
-  #syncSelectable(): void {
-    if (this.selectionValue === "multiple") {
-      this.#multiselectable.write(this.element, "true");
+  /** Checks the cell itself so focus on a link or editor stays with that widget. */
+  #selectedCell(cell: HTMLElement): boolean {
+    const row = cell.parentElement;
+    return (
+      row?.getAttribute("aria-selected") === "true" &&
+      this.rowTargets.includes(row) &&
+      this.cellTargets.includes(cell) &&
+      !isInteractiveHost(cell)
+    );
+  }
+
+  /** A state cue belongs to the cell entered from another row, including a Tab return. */
+  readonly #enter = ({ target, relatedTarget }: FocusEvent): void => {
+    const label = this.selectedLabelTargets[0];
+    if (
+      !label?.textContent?.trim() ||
+      !(target instanceof HTMLElement) ||
+      (relatedTarget instanceof Element && relatedTarget.parentElement === target.parentElement) ||
+      !this.#selectedCell(target)
+    )
+      return;
+    // A copy may receive focus before Stimulus delivers its target connection.
+    this.#release(target);
+    this.#entry = target;
+    const refs = target.getAttribute("aria-describedby");
+    if (refs?.trim() && label.id) {
+      this.#refs.write(target, `${refs} ${label.id}`);
     } else {
-      this.#multiselectable.write(this.element, null);
+      const prior = target.getAttribute("aria-description");
+      this.#description.write(target, [prior, label.textContent.trim()].filter(Boolean).join(". "));
     }
+  };
+
+  /** Discard transient descriptions on blur, teardown and selection loss. */
+  readonly #clearEntry = (): void => {
+    if (this.#entry) this.#release(this.#entry);
+    this.#group.returnAll();
+    this.#entry = null;
+  };
+
+  /** Return the original description, including a lease carried by a cache copy. */
+  #release(cell: HTMLElement): void {
+    this.#refs.return(cell);
+    this.#description.return(cell);
   }
 
   /** Cycles an owned column header's sort from an event, the header, or its descendant. */
   sort(source: Event | HTMLElement): void {
-    const { event, host, origin, reason } = actionSource(source);
-    if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
-      return;
-    const header = host?.closest<HTMLElement>(targetSelector(this.identifier, "columnHeader"));
-    if (!header || !this.columnHeaderTargets.includes(header)) return;
-    if (event?.defaultPrevented) return;
-    // A sortable header hosts a `<button>`, and that button's activation is
-    // exactly what this click carries, so it is the one control that does not
-    // take the event away. A link or a field inside the header is its own
-    // destination, and sorting on its click would act in parallel.
-    const control = event ? this.#claimingControl(event, header) : null;
-    if (control && !(control instanceof HTMLButtonElement)) return;
-
-    const direction = nextSortDirection(header.getAttribute("aria-sort") ?? "none");
-
-    // Only one column is sorted at a time: reset the others to `none`.
-    for (const other of this.columnHeaderTargets) {
-      this.#sort.write(other, other === header ? direction : "none");
-    }
-
-    this.#setActiveCell(header, { focus: false });
-    this.dispatch("sort", { detail: { column: header, direction, reason } });
+    this.#action(source, "columnHeader");
   }
 
   /** Toggles an owned row from an action event, the row, or its descendant. */
   toggleSelect(source: Event | HTMLElement): void {
+    if (this.selectionValue !== "none") this.#action(source, "row");
+  }
+
+  /** A nested widget owns its clicks, except for a sortable header's own button. */
+  #action(source: Event | HTMLElement, name: "columnHeader" | "row"): void {
     const { event, host, origin, reason } = actionSource(source);
-    if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
+    if (
+      event?.defaultPrevented ||
+      (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
+    )
       return;
-    // The pointer path guards on `selection="none"` exactly as the keyboard path
-    // does, so a grid that declares itself unselectable never grows selected rows.
-    if (this.selectionValue === "none") return;
-    // A widget that handled the click owns it, exactly as the keyboard path
-    // stands down on a keystroke a descendant consumed.
-    if (event?.defaultPrevented) return;
-    if (event && host instanceof HTMLElement && this.#claimedByDescendant(event, host)) return;
-    const row = host?.closest<HTMLElement>(targetSelector(this.identifier, "row"));
-    if (row && this.rowTargets.includes(row)) this.#toggleRow(row, reason);
+    const target = host?.closest<HTMLElement>(targetSelector(this.identifier, name));
+    const targets = name === "row" ? this.rowTargets : this.columnHeaderTargets;
+    if (!target || !targets.includes(target)) return;
+    if (name === "row") {
+      if (event && host instanceof HTMLElement && this.#control(event, host)) return;
+      this.#toggleRow(target, reason);
+    } else {
+      const control = event && this.#control(event, target);
+      if (!control || control instanceof HTMLButtonElement) this.#cycleSort(target, reason);
+    }
   }
 
   /** Grid navigation + sort/select activation. Bound to cells and headers. */
   onKeydown(event: KeyboardEvent): void {
     // A descendant widget that already claimed the key (a grabbed drag handle, a
     // nested menu) must not ALSO act on it — composition depends on this yield.
-    if (event.defaultPrevented) return;
-    if (isReservedArrowChord(event)) return;
-    if (event.isComposing) return;
+    if (event.defaultPrevented || isReservedArrowChord(event) || event.isComposing) return;
     if (
       (event.key === "Home" || event.key === "End") &&
       (event.altKey || event.metaKey || event.shiftKey)
@@ -443,37 +472,33 @@ export class DataGridController extends Controller<HTMLElement> {
     // A native control inside the cell never calls `preventDefault()` — its
     // activation IS the default action — so the yield above cannot see it. This
     // recognises those by element shape instead.
-    if (this.#claimedByDescendant(event, cell)) return;
+    if (this.#control(event, cell)) return;
     const matrix = this.#matrix();
-    const position = this.#locate(matrix, cell);
-    if (!position) return;
-    const [row, col] = position;
-    const rowCells = matrix[row] ?? [];
-
+    const row = matrix.findIndex((cells) => cells.includes(cell));
+    const cells = matrix[row];
+    if (!cells) return;
+    const col = cells.indexOf(cell);
+    const key = logicalArrowKey(event.key, this.element);
     let target: HTMLElement | undefined;
-    // Logical, not physical. The key is normalised rather than the
-    // delta negated: these two branches are not mirror images — their guards
-    // differ — so swapping the key keeps each guard with its own direction.
-    switch (logicalArrowKey(event.key, this.element)) {
+    switch (key) {
       case "ArrowRight":
-        target = this.#cellInRow(matrix, row, col + 1);
+        target = cells[col + 1] ?? cell;
         break;
       case "ArrowLeft":
-        target = this.#cellInRow(matrix, row, Math.max(col - 1, 0));
+        target = cells[col - 1] ?? cell;
         break;
       case "ArrowDown":
-        target = this.#cellInRow(matrix, Math.min(row + 1, matrix.length - 1), col);
+      case "ArrowUp": {
+        // Clamp to the last available column when the next row is shorter.
+        const next = matrix[row + (key === "ArrowDown" ? 1 : -1)];
+        target = next?.[col] ?? next?.at(-1) ?? cell;
         break;
-      case "ArrowUp":
-        target = this.#cellInRow(matrix, Math.max(row - 1, 0), col);
-        break;
+      }
       case "Home":
-        target = event.ctrlKey ? this.#cellInRow(matrix, 0, 0) : rowCells[0];
+        target = (event.ctrlKey ? matrix[0] : cells)?.[0];
         break;
       case "End":
-        target = event.ctrlKey
-          ? this.#cellInRow(matrix, matrix.length - 1, Number.POSITIVE_INFINITY)
-          : rowCells[rowCells.length - 1];
+        target = (event.ctrlKey ? matrix.at(-1) : cells)?.at(-1);
         break;
       case "Enter":
       case " ":
@@ -486,22 +511,8 @@ export class DataGridController extends Controller<HTMLElement> {
 
     if (target) {
       event.preventDefault();
-      this.#setActiveCell(target, { focus: true }, matrix.flat());
+      this.#setActiveCell(target, true, matrix.flat());
     }
-  }
-
-  /**
-   * Whether the event was addressed to a control inside `host` rather than to the
-   * grid.
-   *
-   * Cells and headers hold consumer markup, and APG's grid pattern expects that
-   * markup to include working controls — a row action button, an inline editor.
-   * Those own their own keystrokes and clicks, so the grid stands down entirely
-   * rather than acting in parallel. An editable host (its `contenteditable` state
-   * is inherited, so the walk is explicit) counts the same way.
-   */
-  #claimedByDescendant(event: Event, host: HTMLElement): boolean {
-    return this.#claimingControl(event, host) !== null;
   }
 
   /**
@@ -511,7 +522,7 @@ export class DataGridController extends Controller<HTMLElement> {
    * path treat a sortable header's `<button>` as the activation it is while every
    * other control still takes the event away.
    */
-  #claimingControl(event: Event, host: HTMLElement): HTMLElement | null {
+  #control(event: Event, host: HTMLElement): HTMLElement | null {
     const source = event.target as HTMLElement;
     const control = source.closest<HTMLElement>(INTERACTIVE_HOST_SELECTOR);
     if (control && host.contains(control)) return control;
@@ -535,12 +546,13 @@ export class DataGridController extends Controller<HTMLElement> {
   }
 
   /** Cycles a header's sort on keyboard activation and emits `sort`. */
-  #cycleSort(header: HTMLElement): void {
+  #cycleSort(header: HTMLElement, reason?: StateReason): void {
     const direction = nextSortDirection(header.getAttribute("aria-sort") ?? "none");
     for (const other of this.columnHeaderTargets) {
       this.#sort.write(other, other === header ? direction : "none");
     }
-    this.dispatch("sort", { detail: { column: header, direction, reason: "user" } });
+    if (reason) this.#setActiveCell(header);
+    this.dispatch("sort", { detail: { column: header, direction, reason: reason ?? "user" } });
   }
 
   /**
@@ -549,9 +561,9 @@ export class DataGridController extends Controller<HTMLElement> {
    * @stimeoRuntimeOnly `selection` decides how this one toggle treats the other rows.
    */
   #toggleRow(row: HTMLElement, reason: StateReason = "user"): void {
-    const generation = this.#connectionGeneration;
+    const generation = this.#generation;
     const selected = row.getAttribute("aria-selected") === "true";
-    const pageWrote = this.#takePageRecords();
+    const pageWrote = this.#pageWrote();
     // Enforce single-ness on every toggle, not only when turning a row on:
     // switching one *off* would otherwise leave a second `true` behind until
     // the next baseline pass.
@@ -561,7 +573,7 @@ export class DataGridController extends Controller<HTMLElement> {
       }
     }
     this.#writeSelection(row, selected ? "false" : "true");
-    this.#flushMutations(pageWrote);
+    this.#settleRows(pageWrote);
 
     // Settled before anything is reported, so a listener that moves the rows
     // again is measured against this selection.
@@ -569,13 +581,44 @@ export class DataGridController extends Controller<HTMLElement> {
     const changed = !sameSelection(selection, this.#settled);
     this.#settled = selection;
     if (!changed) {
-      this.#mirrorFields(false);
+      this.#mirrorFields(selection, false);
       return;
     }
     const token = this.#moves.record();
-    this.#mirrorFields(true);
-    if (generation !== this.#connectionGeneration || !this.#moves.isLatest(token)) return;
+    const focus = row.ownerDocument.activeElement;
+    this.#mirrorFields(selection, true);
+    const current = () => generation === this.#generation && this.#moves.isLatest(token);
+    if (!current()) return;
     this.dispatch("selectionchange", { detail: { rows: [...selection.keys()], reason } });
+    if (
+      reason !== "user" ||
+      !current() ||
+      !row.isConnected ||
+      this.selectionValue === "none" ||
+      focus !== row.ownerDocument.activeElement ||
+      !this.rowTargets.includes(row) ||
+      row.getAttribute("aria-selected") !== String(!selected)
+    )
+      return;
+    const label = (
+      selected ? this.deselectedLabelTargets : this.selectedLabelTargets
+    )[0]?.textContent?.trim();
+    if (!label) return;
+    const grid = this.element as HTMLElement & { ariaNotify?(text: string): void };
+    const group = grid.parentElement;
+    if (
+      !selected &&
+      focus instanceof HTMLElement &&
+      focus.parentElement === row &&
+      this.#selectedCell(focus) &&
+      group?.matches(
+        `[role=group][data-${this.identifier}-group]:not([aria-label],[aria-labelledby],[title])`,
+      )
+    ) {
+      this.#entry = focus;
+      this.#group.write(group, label);
+    } else if (grid.ariaNotify) grid.ariaNotify(label);
+    else announce(label);
   }
 
   /** The selected rows in DOM order, each with the `data-value` it submits, if any. */
@@ -587,23 +630,14 @@ export class DataGridController extends Controller<HTMLElement> {
     );
   }
 
-  /** Watches authored state on this component's targets without discarding page records. */
-  #observeRows(): void {
-    this.#observer.observe(this.element, {
-      subtree: true,
-      attributes: OBSERVED_ATTRIBUTES,
-    });
-  }
-
   /**
    * Empties the observer's queue before the grid writes to the rows, and says
    * whether the page had queued anything about them. Those records still owe a
    * pass: a toggle in `multiple` mode rewrites only its own row, so it does not fold
    * in what the page wrote to the others.
    */
-  #takePageRecords(): boolean {
-    const records = this.#observer.take();
-    return records.length > 0 && this.#concernsRows(records);
+  #pageWrote(): boolean {
+    return this.#concernsRows(this.#observer.take());
   }
 
   /**
@@ -617,8 +651,9 @@ export class DataGridController extends Controller<HTMLElement> {
   }
 
   /** Expires own claims and reserves a pass for queued authored row changes. */
-  #flushMutations(pageWrote: boolean): void {
-    const authored = this.#concernsRows(this.#observer.take());
+  #settleRows(pageWrote: boolean): void {
+    if (this.#entry && !this.#selectedCell(this.#entry)) this.#clearEntry();
+    const authored = this.#pageWrote();
     if (pageWrote || authored) this.#reconcile.schedule();
   }
 
@@ -629,12 +664,9 @@ export class DataGridController extends Controller<HTMLElement> {
    *
    * @stimeoRenderRoot
    */
-  #mirrorFields(notify: boolean): void {
+  #mirrorFields(selection: Selection, notify: boolean): void {
     if (!this.hasFieldsTarget) return;
-    const values = this.rowTargets
-      .filter((row) => row.getAttribute("aria-selected") === "true")
-      .map((row) => row.dataset.value)
-      .filter((value): value is string => value !== undefined);
+    const values = [...selection.values()].filter((value): value is string => value !== undefined);
     const options = { name: this.nameValue, form: this.formValue };
     if (writeFields(this.fieldsTarget, values, options) && notify) {
       commitField(this.fieldsTarget);
@@ -651,22 +683,13 @@ export class DataGridController extends Controller<HTMLElement> {
    * all reports `-1` and would then never receive the attribute it needs to be
    * focusable.
    */
-  #setActiveCell(
-    cell: HTMLElement,
-    { focus }: { focus: boolean },
-    cells?: readonly HTMLElement[],
-  ): void {
-    this.#stopHolder = cell;
-    for (const candidate of cells ?? this.#navigableCells()) {
+  #setActiveCell(cell: HTMLElement, focus = false, cells?: readonly HTMLElement[]): void {
+    this.#stop = cell;
+    for (const candidate of cells ?? this.#matrix().flat()) {
       const wanted = candidate === cell ? "0" : "-1";
       this.#tabindex.write(candidate, wanted);
     }
     if (focus) cell.focus();
-  }
-
-  /** All navigable elements (headers + cells) in DOM order. */
-  #navigableCells(): HTMLElement[] {
-    return this.#matrix().flat();
   }
 
   /** The grid as rows of navigable cells, derived from each `role="row"`. */
@@ -682,21 +705,6 @@ export class DataGridController extends Controller<HTMLElement> {
       .filter((cells) => cells.length > 0);
   }
 
-  /** Finds `[rowIndex, colIndex]` of `cell` within `matrix`, or null. */
-  #locate(matrix: HTMLElement[][], cell: HTMLElement): [number, number] | null {
-    for (let row = 0; row < matrix.length; row++) {
-      const col = (matrix[row] ?? []).indexOf(cell);
-      if (col !== -1) return [row, col];
-    }
-    return null;
-  }
-
-  /** The cell at `[row, col]`, clamping `col` to that row's last cell. */
-  #cellInRow(matrix: HTMLElement[][], row: number, col: number): HTMLElement | undefined {
-    const cells = matrix[row];
-    if (!cells || cells.length === 0) return undefined;
-    return cells[Math.min(col, cells.length - 1)];
-  }
   /**
    * Records one changed selection attribute before this controller's mutation watcher
    * receives it.

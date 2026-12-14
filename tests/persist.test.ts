@@ -9,8 +9,8 @@ import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 import { writeValueAttribute } from "./helpers/value_delivery";
 
-/**
- * Behavioral contract for {@link PersistController}: validated versioned drafts,
+/*
+ * Behavioral contract for `PersistController`: validated versioned drafts,
  * exact success/error events, runtime Value changes, dynamic fields, and complete
  * Turbo teardown.
  */

@@ -15,7 +15,6 @@ import { tick } from "./helpers/timing";
  * MutationObserver, observer / timer teardown, and the messages a page restored from
  * Turbo's cache carries.
  */
-
 describe("FlashController", () => {
   let application: Application;
   let announces: Array<{ message?: string; assertive?: boolean }>;
@@ -1193,8 +1192,7 @@ describe("FlashController", () => {
       vi.advanceTimersByTime(1000); // auto-dismiss started: leaving, finalize pending
       expect(el.getAttribute("data-flash-state")).toBe("leaving");
 
-      // A second `region` arriving before the old one leaves (Turbo Stream `after`)
-      // re-scans the messages. The leaving one is in neither collection by then.
+      // A new region triggers a rescan while the leaving message awaits removal.
       const fresh = document.createElement("div");
       fresh.setAttribute("data-stimeo--flash-target", "region");
       regionEl().after(fresh);

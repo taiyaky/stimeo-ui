@@ -16,7 +16,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * (mirroring the send gate as the real `disabled` attribute), the change
  * event, and teardown.
  */
-
 describe("LiveCounterController", () => {
   let application: Application;
   let mixin: CableSubscriptionMixin | null = null;

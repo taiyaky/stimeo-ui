@@ -51,7 +51,8 @@ const OWNED_DISABLED = "owns-disabled";
  *   <div data-controller="stimeo--calendar"
  *        data-stimeo--calendar-month-value="2026-05"
  *        data-stimeo--calendar-selected-value="2026-05-31"
- *        data-stimeo--calendar-announce-text-value="Selected date: {date}">
+ *        data-stimeo--calendar-announce-text-value="Selected date: {date}"
+ *        data-stimeo--calendar-selected-label-value="{day}, selected">
  *     <input type="hidden" name="on" data-stimeo--calendar-target="field" />
  *     <input type="hidden" name="month" data-stimeo--calendar-target="monthField" />
  *     <button data-action="click->stimeo--calendar#prev">Previous</button>
@@ -139,6 +140,17 @@ const OWNED_DISABLED = "owns-disabled";
  * An optional `announceText` template sends a committed date to a shared
  * announcer after focus settles. The `{date}` placeholder uses the calendar locale.
  *
+ * An optional `selectedLabel` template is the accessible name of the day the grid
+ * publishes as selected, written to that cell's `aria-label` for a screen reader
+ * that does not speak `aria-selected` on a grid cell. `{date}` is the long date in
+ * the calendar locale and `{day}` the number the cell shows. The filled template
+ * is the cell's whole name, in place of its text, so it carries one of the two.
+ * The name is part of the paint, so a pick shows it before anything reports the
+ * pick. The attribute is borrowed: an `aria-label` the author wrote on that cell
+ * comes back when the selection leaves it, when the template is emptied, and when
+ * the cell or the controller identifier leaves. No other cell's `aria-label` is
+ * touched.
+ *
  * Behavior only. The controller updates attributes (`aria-selected`, `data-outside`,
  * `tabindex`, …) and text content on the 42 pre-allocated `day` targets.
  */
@@ -162,6 +174,7 @@ export class CalendarController extends Controller<HTMLElement> {
     weekStart: { type: Number, default: 0 }, // 0 = Sunday, 1 = Monday, etc.
     locale: { type: String, default: "" },
     announceText: { type: String, default: "" },
+    selectedLabel: { type: String, default: "" },
   };
 
   static valueConstraints = {
@@ -187,12 +200,14 @@ export class CalendarController extends Controller<HTMLElement> {
   declare weekStartValue: number;
   declare localeValue: string;
   declare announceTextValue: string;
+  declare selectedLabelValue: string;
 
   readonly #daySelection = new AttributeLease<HTMLElement>("aria-selected", this.identifier);
   readonly #dayTabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
   readonly #dayDate = new AttributeLease<HTMLElement>("data-date", this.identifier);
   readonly #dayOutside = new AttributeLease<HTMLElement>("data-outside", this.identifier);
   readonly #dayToday = new AttributeLease<HTMLElement>("data-today", this.identifier);
+  readonly #dayLabel = new AttributeLease<HTMLElement>("aria-label", this.identifier);
 
   /** The date currently receiving focus in the grid (local time). */
   focusedDate: Date = new Date();
@@ -361,6 +376,11 @@ export class CalendarController extends Controller<HTMLElement> {
    * author updates them together with the Value.
    */
   weekStartValueChanged(): void {
+    this.#repaint.schedule();
+  }
+
+  /** Repaints when `selectedLabel` changes after connect, so the selected day's name follows. */
+  selectedLabelValueChanged(): void {
     this.#repaint.schedule();
   }
 
@@ -576,7 +596,12 @@ export class CalendarController extends Controller<HTMLElement> {
       this.#dayToday.write(el, String(dateStr === todayStr));
 
       // selection state: the day the grid publishes, which a bound can withhold
-      this.#daySelection.write(el, String(dateStr === selection));
+      const selected = dateStr === selection;
+      this.#daySelection.write(el, String(selected));
+      // Only the selected day borrows `aria-label`; every other cell gets its own back.
+      const name = selected ? this.#selectedDayName(date) : "";
+      if (name) this.#dayLabel.write(el, name);
+      else this.#dayLabel.return(el);
 
       // roving tabindex
       const isFocused = toISODateString(this.focusedDate) === dateStr;
@@ -748,6 +773,7 @@ export class CalendarController extends Controller<HTMLElement> {
     this.#dayDate.return(day);
     this.#dayOutside.return(day);
     this.#dayToday.return(day);
+    this.#dayLabel.return(day);
   }
 
   #returnAllDayLeases(): void {
@@ -756,6 +782,7 @@ export class CalendarController extends Controller<HTMLElement> {
     this.#dayDate.returnAll();
     this.#dayOutside.returnAll();
     this.#dayToday.returnAll();
+    this.#dayLabel.returnAll();
   }
 
   /**
@@ -829,15 +856,30 @@ export class CalendarController extends Controller<HTMLElement> {
    * @stimeoRuntimeOnly The template words the outgoing announcement.
    */
   #announceSelection(date: Date): void {
-    const formatter = intlFormatter(
+    announce(fillTemplate(this.announceTextValue, { date: this.#longDate(date) }), {
+      afterFocus: true,
+    });
+  }
+
+  /**
+   * The name `selectedLabel` gives the selected day, or `""` when it declares none:
+   * `{date}` filled with the long date and `{day}` with the number the cell shows.
+   */
+  #selectedDayName(date: Date): string {
+    const template = this.selectedLabelValue;
+    // A grid that declares no template builds no date formatter for its paint.
+    if (!template) return "";
+    return fillTemplate(template, { date: this.#longDate(date), day: date.getDate() }).trim();
+  }
+
+  /** The long date a `{date}` placeholder stands for, in the calendar locale. */
+  #longDate(date: Date): string {
+    return intlFormatter(
       Intl.DateTimeFormat,
       resolveLocale(this.element, this.localeValue),
       { dateStyle: "long" },
       "en",
-    );
-    announce(fillTemplate(this.announceTextValue, { date: formatter.format(date) }), {
-      afterFocus: true,
-    });
+    ).format(date);
   }
 
   #focusAndNavigateToDate(date: Date): void {

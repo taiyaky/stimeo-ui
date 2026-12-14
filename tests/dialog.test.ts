@@ -13,7 +13,6 @@ import { tick } from "./helpers/timing";
  * Behavioral tests for {@link DialogController}: the APG modal contract — focus
  * moves into the dialog, scroll locks, Escape closes and restores focus.
  */
-
 describe("DialogController", () => {
   let application: Application;
 

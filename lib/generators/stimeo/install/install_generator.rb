@@ -42,7 +42,7 @@ module Stimeo
           staged = Pathname.new(stage).join("javascript")
           staged.mkpath
           copy_browser_javascript(source, staged)
-          # プロジェクト内で動く未パッケージの開発用配置には証明がない。
+          # An unpackaged source checkout may have no installation proof.
           verified = manifest.exist? || proof.exist?
           staged_manifest = Pathname.new(stage).join("manifest.json")
           staged_proof = Pathname.new(stage).join("install-proof.json")
@@ -52,7 +52,7 @@ module Stimeo
             verify_payload(staged, staged_manifest, staged_proof)
           end
 
-          # 新旧が混ざっても証明済みと判定されないよう、証明を先に外して最後に置く。
+          # Remove the proof first and install it last so mixed files cannot appear verified.
           FileUtils.rm_f(inspector.join("install-proof.json"))
           FileUtils.rm_rf(vendor)
           vendor.dirname.mkpath

@@ -134,3 +134,23 @@ describe("getPrompt — rejection paths", () => {
     }
   });
 });
+
+describe("static check handoff", () => {
+  it.each([
+    ["stimeo_build_ui", { request: "delete confirmation" }],
+    ["stimeo_fix_markup", { source: "<%= tag.p(message) %>" }],
+  ] as const)("reports residual warnings and the next checks in %s", (name, args) => {
+    const text = getPrompt(name, args).messages[0]?.content.text ?? "";
+    for (const term of [
+      "warning",
+      "check --json app/views",
+      "layout",
+      "ERB",
+      "browser",
+      "screen reader",
+      "served",
+    ]) {
+      expect(text).toContain(term);
+    }
+  });
+});

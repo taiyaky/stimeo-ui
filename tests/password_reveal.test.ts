@@ -14,7 +14,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * `aria-pressed` sync, focus/caret preservation, optional auto re-mask, and the
  * `toggle` event.
  */
-
 describe("PasswordRevealController", () => {
   let application: Application;
 

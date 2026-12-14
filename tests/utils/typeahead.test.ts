@@ -47,9 +47,7 @@ describe("Typeahead", () => {
   });
 
   it("resumes narrowing after a repeat instead of carrying a dead query", () => {
-    // The whole point of collapsing the stored query: "s","s","e" must search
-    // "se". Deriving a shorter query only at search time would leave "sse" here,
-    // which no label can match.
+    // After two presses of "s", typing "e" narrows the search to "se".
     const typeahead = new Typeahead();
     typeahead.push("s");
     typeahead.push("s");
@@ -173,8 +171,7 @@ describe("typeaheadLabel", () => {
     expect(typeaheadLabel(element('<div aria-label="Zeta">Alpha</div>'))).toBe("zeta");
   });
 
-  it("skips a blank aria-label, matching accname", () => {
-    // A screen reader announces "Alpha" here, so type-ahead must reach it by "a".
+  it("falls back to text when aria-label is blank", () => {
     expect(typeaheadLabel(element('<div aria-label="">Alpha</div>'))).toBe("alpha");
     expect(typeaheadLabel(element('<div aria-label="   ">Alpha</div>'))).toBe("alpha");
   });

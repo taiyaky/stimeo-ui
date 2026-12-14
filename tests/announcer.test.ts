@@ -16,7 +16,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * focus preservation, listener/timer teardown on disconnect, and the messages a page
  * restored from Turbo's cache carries.
  */
-
 describe("AnnouncerController", () => {
   let application: Application;
 

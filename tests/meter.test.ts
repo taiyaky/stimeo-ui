@@ -12,7 +12,6 @@ import { tick } from "./helpers/timing";
  * `--stimeo--meter-ratio`, threshold-based `data-state` segmentation, the
  * `aria-valuetext` template, and the change event.
  */
-
 describe("MeterController", () => {
   let application: Application;
 

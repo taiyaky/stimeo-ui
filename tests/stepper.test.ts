@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link StepperController}: `next`/`prev`/`goto`
+/*
+ * Behavioral tests for `StepperController`: `next`/`prev`/`goto`
  * navigation, derived `data-state`/`aria-current`, out-of-range and `linear`
  * guards, the `change` event, and the `reconcile` event for a current step the
  * page moves.

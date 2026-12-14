@@ -1,4 +1,4 @@
-/**
+/*
  * Captures the state events a controller dispatches while a test drives it.
  *
  * A state event is an assertion about a move, so a test has to be able to say

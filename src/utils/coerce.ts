@@ -1,4 +1,4 @@
-/**
+/*
  * Numeric coercion for controllers that accept a number through a Value, an action
  * param, or an event detail.
  *

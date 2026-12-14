@@ -25,13 +25,11 @@ const DEFAULT_TIMEOUT = 3000;
 const DEFAULT_THROTTLE = 2000;
 
 /**
- * Headless **typing indicator** — a *server-bound* behavior: a controller whose
- * state lives on the server stream, not in client memory. Typing in the composer
- * throttle-broadcasts a `typing` signal over an Action Cable channel; received
- * signals from *other* clients render "X is typing…" into a visible `status` slot
- * and auto-clear after `timeout` ms of silence. The whole behavior is HTML + a
- * broadcast — no app JS, no client store, no reconciler. Ships in the opt-in
- * `stimeo-ui/cable` subpath, which uses the optional peer `@rails/actioncable`.
+ * Headless **typing indicator**. Input in the composer sends throttled
+ * `typing` signals over Action Cable. Each client tracks the names it receives
+ * from other clients, shows them in the `status` slot and expires each name
+ * after `timeout` ms of silence. The opt-in `stimeo-ui/cable` subpath uses
+ * the optional peer `@rails/actioncable`.
  *
  * Markup contract (identifier: `stimeo--typing-indicator`):
  *   <div data-controller="stimeo--typing-indicator"

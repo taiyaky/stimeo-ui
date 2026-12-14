@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link StepIndicatorController}: the read-only progress
+/*
+ * Behavioral tests for `StepIndicatorController`: the read-only progress
  * indicator — derived `data-state`/`aria-current`, the progress-ratio custom
  * property, `setIndex` updates, and the `change` event.
  */

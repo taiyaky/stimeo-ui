@@ -3,7 +3,7 @@ import { FocusTrap } from "../../src/utils/focus_trap";
 import { typeKey } from "./keyboard";
 import { tick } from "./timing";
 
-/**
+/*
  * Helpers for a modal opened over another modal it is not nested in, while the target the
  * modal below traps is replaced.
  */

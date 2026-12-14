@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link ReadingProgressController}: the scroll math
+/*
+ * Behavioral tests for `ReadingProgressController`: the scroll math
  * (stubbed geometry — happy-dom has no layout), the custom property on the
  * element + document root, rAF throttling, change/complete events, the
  * short-article branch, and listener/property teardown.

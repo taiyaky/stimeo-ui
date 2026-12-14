@@ -7,8 +7,8 @@ import { FontEvents, withDocumentFonts } from "./helpers/font_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link TextareaAutosizeController}. happy-dom does not lay
+/*
+ * Behavioral tests for `TextareaAutosizeController`. happy-dom does not lay
  * out, so `scrollHeight` and `getComputedStyle` are mocked to deterministic line
  * metrics; the clamping math, hooks, events, and the re-measure triggers
  * (input / change, width changes, font settling, runtime Value changes) are

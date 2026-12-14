@@ -8,8 +8,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link ThemeController}: applying the resolved theme to the
+/*
+ * Behavioral tests for `ThemeController`: applying the resolved theme to the
  * root, the 3-value radiogroup (aria-checked + roving tabindex + arrow keys), the
  * 2-value toggle (aria-pressed), localStorage persistence/restore, live `system`
  * following via matchMedia, the change event, and listener teardown.

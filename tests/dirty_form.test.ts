@@ -12,7 +12,6 @@ import { tick } from "./helpers/timing";
  * baseline, the data-dirty hook + dirty event, the cancelable guard / native
  * confirm on a Turbo visit, beforeunload wiring, and markClean.
  */
-
 describe("DirtyFormController", () => {
   let application: Application;
 

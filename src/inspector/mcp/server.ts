@@ -10,7 +10,7 @@ import {
   ToolExecutionError,
 } from "./tools";
 
-/**
+/*
  * `stimeo mcp` — a zero-dependency Model Context Protocol server over stdio.
  *
  * Implements the JSON-RPC 2.0 subset an MCP client needs to use the Inspector
@@ -53,13 +53,9 @@ export const JSONRPC_INVALID_REQUEST = -32600;
 export const JSONRPC_METHOD_NOT_FOUND = -32601;
 export const JSONRPC_INVALID_PARAMS = -32602;
 export const JSONRPC_INTERNAL_ERROR = -32603;
-/**
- * MCP server-defined code (-32002). The MCP specification assigns it both to requests sent
- * before `initialize` and to `resources/read` of an unknown URI; the two named
- * constants keep call sites self-documenting.
- */
+/** This server's error code for a request that requires an initialized session. */
 export const JSONRPC_SERVER_NOT_INITIALIZED = -32002;
-/** See {@link JSONRPC_SERVER_NOT_INITIALIZED} — same spec-assigned code. */
+/** MCP's recommended error code for an unknown resource URI. */
 export const JSONRPC_RESOURCE_NOT_FOUND = -32002;
 
 /** URI of the full-manifest resource. */

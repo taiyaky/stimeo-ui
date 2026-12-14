@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tick } from "./helpers/timing";
 
-/**
+/*
  * Unit tests for the opt-in `stimeo-ui/positioning` helper.
  *
  * `@floating-ui/dom` is mocked so the wrapper's contract is asserted
  * deterministically (no real layout, which happy-dom cannot model): which
  * middleware are selected from the options, that the computed coordinates land as
- * inline styles, and that `attachPositioning` wires `autoUpdate` and returns its
- * cleanup. Real-layout flip/shift behavior needs a real browser and is not
- * asserted here.
+ * inline styles, and that `attachPositioning` releases tracking and discards
+ * pending measurements on cleanup. A real browser verifies flip/shift under layout.
  */
 
 const computePosition = vi.fn();
@@ -130,7 +130,7 @@ describe("positioning — attachPositioning()", () => {
     document.body.innerHTML = "";
   });
 
-  it("registers autoUpdate and returns its cleanup function", () => {
+  it("registers autoUpdate and releases the observer on cleanup", () => {
     const cleanup = vi.fn();
     autoUpdate.mockReturnValue(cleanup);
     const anchor = document.getElementById("a") as HTMLElement;
@@ -141,7 +141,25 @@ describe("positioning — attachPositioning()", () => {
     const [updatedAnchor, updatedFloating] = lastAutoUpdateArgs();
     expect(updatedAnchor).toBe(anchor);
     expect(updatedFloating).toBe(floating);
-    expect(stop).toBe(cleanup);
+    expect(cleanup).not.toHaveBeenCalled();
+    stop();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the current styles and skips onComputed when cleanup precedes completion", async () => {
+    const anchor = document.getElementById("a") as HTMLElement;
+    const floating = document.getElementById("f") as HTMLElement;
+    floating.style.left = "42px";
+    computePosition.mockResolvedValueOnce({ x: 5, y: 6, placement: "left" });
+    autoUpdate.mockReturnValueOnce(vi.fn());
+    const onComputed = vi.fn();
+    const stop = attachPositioning(anchor, floating, {}, onComputed);
+    lastAutoUpdateArgs()[2]();
+    expect(computePosition).toHaveBeenCalledTimes(1);
+    stop();
+    await tick();
+    expect(floating.style.left).toBe("42px");
+    expect(onComputed).not.toHaveBeenCalled();
   });
 
   it("repositions on each autoUpdate callback", async () => {
@@ -157,7 +175,9 @@ describe("positioning — attachPositioning()", () => {
     attachPositioning(anchor, floating);
     expect(scheduled).toBeTypeOf("function");
     scheduled?.();
-    await vi.waitFor(() => expect(computePosition).toHaveBeenCalled());
+    await vi.waitFor(() => expect(floating.style.left).toBe("1px"));
+    expect(floating.style.top).toBe("2px");
+    expect(computePosition).toHaveBeenCalledTimes(1);
   });
 
   it("passes the resolved result to onComputed on each update", async () => {

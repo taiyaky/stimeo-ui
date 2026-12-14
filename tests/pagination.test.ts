@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link PaginationController}: current-page state,
+/*
+ * Behavioral tests for `PaginationController`: current-page state,
  * `aria-current` sync, boundary disabling of prev/next (without stranding
  * focus), runtime Value/target changes, and the `change` event.
  */

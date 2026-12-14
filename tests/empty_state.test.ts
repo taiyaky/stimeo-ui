@@ -13,7 +13,6 @@ import { tick } from "./helpers/timing";
  * changes, the boundary-only change event and its ordering against the display,
  * runtime target swaps, announce wiring, and observer teardown.
  */
-
 describe("EmptyStateController", () => {
   let application: Application;
 

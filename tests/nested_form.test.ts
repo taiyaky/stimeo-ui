@@ -19,7 +19,6 @@ import { tick } from "./helpers/timing";
  * external-mutation reconciliation, ownership of the add button's `disabled`,
  * missing-contract diagnostics, the announce bridge, and teardown.
  */
-
 describe("NestedFormController", () => {
   let application: Application;
 

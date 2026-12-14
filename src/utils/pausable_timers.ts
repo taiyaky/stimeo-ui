@@ -13,12 +13,9 @@ interface Entry {
 /**
  * Keeps one self-dismissing timer per key that a person can hold open.
  *
- * A notification that takes itself away has to stop while the pointer is over it
- * or the focus is inside it, and pick up where it left off once both have gone
- * (WCAG 2.2 success criterion 2.2.1, Timing Adjustable). Each reason
- * to hold is tracked on its own, because a pointer leaving while focus stays is
- * not a release: the time left is banked when the first reason arrives, and the
- * timer is armed again with that bank only after the last one is released.
+ * A notification can pause dismissal while the pointer or focus is inside.
+ * Each reason holds the timer independently. The first pause saves the remaining
+ * time, and only the last release resumes the countdown.
  *
  * **Holding never dismisses.** A deadline that passed while the timer sat queued
  * — a throttled tab, a long task — is banked as one millisecond, so the

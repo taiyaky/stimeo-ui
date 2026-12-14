@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link AspectRatioController}: ratio parsing into the
+/*
+ * Behavioral tests for `AspectRatioController`: ratio parsing into the
  * `--stimeo--aspect-ratio` custom property, the default, dynamic re-reflection,
  * and rejection of unparseable values.
  */

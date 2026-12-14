@@ -1,16 +1,16 @@
-/**
+/*
  * Single resolver for layered Escape dismissal.
  *
  * Every Escape-dismissable overlay layer (modal focus traps, disclosure
  * overlays like dropdown/popover/menu, and hover-triggered transient layers)
  * registers here while it is open. One document-level listener per document
  * offers each eligible press to the active layers and invokes the first claimant's
- * {@link EscapeLayerOptions.onDismiss} — controllers never listen for a
+ * `EscapeLayerOptions.onDismiss` — controllers never listen for a
  * dismissing Escape themselves.
  *
  * @remarks
  * Each document owns an activation-ordered stack. The owner of a press is the
- * **topmost layer whose {@link EscapeLayerOptions.claims} passes**; a layer
+ * **topmost layer whose `EscapeLayerOptions.claims` passes**; a layer
  * that declines is transparent, so a background overlay opened behind a modal
  * never blocks it. Because a layer opened from within another is necessarily
  * activated later, LIFO order is also inner-first for nested layers — no DOM

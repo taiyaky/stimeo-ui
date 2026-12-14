@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { matchesNumberBounds, type NumberBounds } from "../../src/utils/number_bounds";
 
-/**
+/*
  * Shared drift guard for the co-located public-API declarations
  * (`static actions` / `static events`) that feed the Inspector manifest.
  *

@@ -18,7 +18,6 @@ import { flushMicrotasks } from "./helpers/timing";
  * The Action Cable consumer is a double injected via {@link setCableConsumer};
  * lifecycle events are driven by calling the captured inner mixin directly.
  */
-
 describe("createConfirmedSubscription", () => {
   let inner: CableSubscriptionMixin | null = null;
   let createCount = 0;

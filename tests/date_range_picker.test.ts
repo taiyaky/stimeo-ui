@@ -1,12 +1,14 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DateRangePickerController } from "../src/controllers/date_range_picker_controller";
+import { AttributeLease } from "../src/utils/attribute_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { captureFieldCommits } from "./helpers/field_commits";
 import { keyEvent, press as pressKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
+import { writeValueAttribute } from "./helpers/value_delivery";
 
 // The month label is formatted in the resolved locale, so a case that declares
 // no language would otherwise read the runner's. Pin one for the whole file and
@@ -2725,5 +2727,518 @@ describe("DateRangePickerController", () => {
       expect(writes).toEqual([]);
       expect(original.getAttribute("aria-multiselectable")).toBe("true");
     });
+  });
+});
+
+describe("DateRangePickerController selected-day label", () => {
+  let application: Application | undefined;
+
+  const cells = (authored: (index: number) => string) => {
+    let rows = "";
+    for (let index = 0; index < 42; index++) {
+      if (index % 7 === 0) rows += '<div role="row">';
+      rows += `<button type="button" role="gridcell" tabindex="-1" ${authored(index)}
+        data-stimeo--date-range-picker-target="cell"
+        data-action="click->stimeo--date-range-picker#selectDate
+                     mouseenter->stimeo--date-range-picker#previewTo
+                     focus->stimeo--date-range-picker#previewTo
+                     keydown->stimeo--date-range-picker#onKeydown"></button>`;
+      if (index % 7 === 6) rows += "</div>";
+    }
+    return rows;
+  };
+
+  const mount = async ({
+    label = "{date}, selected",
+    attributes = "",
+    authored = () => "",
+  }: {
+    label?: string;
+    attributes?: string;
+    authored?: (index: number) => string;
+  } = {}) => {
+    document.body.innerHTML = `
+      <div id="drp" data-controller="stimeo--date-range-picker"
+           ${label === "" ? "" : `data-stimeo--date-range-picker-selected-label-value="${label}"`}
+           ${attributes}>
+        <span id="drp-month" data-stimeo--date-range-picker-target="monthLabel"></span>
+        <div role="grid" aria-labelledby="drp-month"
+             data-stimeo--date-range-picker-target="grid">${cells(authored)}</div>
+        <span role="status" aria-live="polite"
+              data-stimeo--date-range-picker-target="status"></span>
+        <input id="start" type="hidden" value="2026-06-10"
+               data-stimeo--date-range-picker-target="startField" />
+        <input id="end" type="hidden" value="2026-06-20"
+               data-stimeo--date-range-picker-target="endField" />
+      </div>`;
+    application = Application.start();
+    application.register("stimeo--date-range-picker", DateRangePickerController);
+    await tick();
+  };
+
+  const root = () => document.getElementById("drp") as HTMLElement;
+  const controller = () =>
+    application?.getControllerForElementAndIdentifier(
+      root(),
+      "stimeo--date-range-picker",
+    ) as DateRangePickerController;
+  const cellList = () =>
+    Array.from(
+      document.querySelectorAll<HTMLElement>("[data-stimeo--date-range-picker-target='cell']"),
+    );
+  const cell = (date: string) => {
+    const found = cellList().find((candidate) => candidate.getAttribute("data-date") === date);
+    if (!found) throw new Error(`No cell shows ${date}`);
+    return found;
+  };
+  const click = (date: string) =>
+    cell(date).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  /** Every cell that carries an `aria-label`, as its date and that label. */
+  const labelled = () =>
+    cellList()
+      .filter((candidate) => candidate.hasAttribute("aria-label"))
+      .map((candidate) => [
+        candidate.getAttribute("data-date"),
+        candidate.getAttribute("aria-label"),
+      ]);
+  const leaseRecords = () =>
+    document.querySelectorAll("[data-stimeo--date-range-picker-aria-label-lease]").length;
+
+  afterEach(() => {
+    if (application) disconnectAndStopApplication(application);
+    application = undefined;
+    document.body.innerHTML = "";
+    vi.restoreAllMocks();
+  });
+
+  it("names both confirmed endpoints from the template and no other day", async () => {
+    await mount();
+
+    expect(labelled()).toEqual([
+      ["2026-06-10", "June 10, 2026, selected"],
+      ["2026-06-20", "June 20, 2026, selected"],
+    ]);
+  });
+
+  it("fills {day} with the day number the cell shows", async () => {
+    await mount({ label: "{day}, selected" });
+
+    expect(labelled()).toEqual([
+      ["2026-06-10", "10, selected"],
+      ["2026-06-20", "20, selected"],
+    ]);
+  });
+
+  it("leaves every aria-label alone while no template is declared", async () => {
+    await mount({ label: "", authored: (index) => `aria-label="Authored ${index}"` });
+    const authored = Array.from({ length: 42 }, (_, index) => `Authored ${index}`);
+
+    expect(cellList().map((candidate) => candidate.getAttribute("aria-label"))).toEqual(authored);
+    click("2026-06-12");
+    click("2026-06-16");
+    expect(cellList().map((candidate) => candidate.getAttribute("aria-label"))).toEqual(authored);
+    expect(leaseRecords()).toBe(0);
+  });
+
+  it("names no day from a template that fills to nothing but whitespace", async () => {
+    await mount({ label: "   " });
+
+    expect(labelled()).toEqual([]);
+    expect(leaseRecords()).toBe(0);
+  });
+
+  it("builds no long-date formatter while no template is declared", async () => {
+    const NativeDateTimeFormat = Intl.DateTimeFormat;
+    const longDates: unknown[] = [];
+    const RecordingDateTimeFormat = new Proxy(NativeDateTimeFormat, {
+      construct(target, argumentsList, newTarget) {
+        const options = argumentsList[1] as Intl.DateTimeFormatOptions | undefined;
+        if (options?.dateStyle === "long") longDates.push(argumentsList[0]);
+        return Reflect.construct(target, argumentsList, newTarget);
+      },
+    });
+    Object.defineProperty(Intl, "DateTimeFormat", {
+      configurable: true,
+      writable: true,
+      value: RecordingDateTimeFormat,
+    });
+
+    try {
+      await mount({ label: "" });
+      click("2026-06-12");
+      click("2026-06-16");
+      expect(longDates).toEqual([]);
+
+      // The same recorder sees the formatter once a template asks for a date.
+      await writeValueAttribute(
+        root(),
+        "data-stimeo--date-range-picker-selected-label-value",
+        "{date}",
+      );
+      await tick();
+      expect(labelled()).toEqual([
+        ["2026-06-12", "June 12, 2026"],
+        ["2026-06-16", "June 16, 2026"],
+      ]);
+      expect(longDates).toEqual(["en"]);
+    } finally {
+      Object.defineProperty(Intl, "DateTimeFormat", {
+        configurable: true,
+        writable: true,
+        value: NativeDateTimeFormat,
+      });
+    }
+  });
+
+  it("has painted the names by the time a confirmation is reported", async () => {
+    await mount();
+    const seen: (string | null)[][] = [];
+    root().addEventListener("stimeo--date-range-picker:change", (event) => {
+      const { start, end } = (event as CustomEvent<{ start: string; end: string }>).detail;
+      seen.push([cell(start).getAttribute("aria-label"), cell(end).getAttribute("aria-label")]);
+    });
+
+    click("2026-06-12");
+    click("2026-06-16");
+
+    expect(seen).toEqual([["June 12, 2026, selected", "June 16, 2026, selected"]]);
+  });
+
+  it("writes a name again on the next paint after the page wrote over it", async () => {
+    await mount();
+    const start = cell("2026-06-10");
+    start.setAttribute("aria-label", "Page");
+
+    click("2026-06-12");
+
+    expect(start.getAttribute("aria-label")).toBe("June 10, 2026, selected");
+  });
+
+  it("leaves a value the page wrote over a name once the range moves on", async () => {
+    await mount();
+    const start = cell("2026-06-10");
+    start.setAttribute("aria-label", "Page");
+
+    // The first click paints, which would write the name again, so the page
+    // writes after it and before the confirmation.
+    click("2026-06-12");
+    start.setAttribute("aria-label", "Page");
+    click("2026-06-16");
+
+    expect(start.getAttribute("aria-label")).toBe("Page");
+    expect(labelled()).toEqual([
+      ["2026-06-10", "Page"],
+      ["2026-06-12", "June 12, 2026, selected"],
+      ["2026-06-16", "June 16, 2026, selected"],
+    ]);
+  });
+
+  it("keeps the names on the confirmed range until a new one is confirmed", async () => {
+    await mount();
+
+    click("2026-06-12");
+    expect(labelled()).toEqual([
+      ["2026-06-10", "June 10, 2026, selected"],
+      ["2026-06-20", "June 20, 2026, selected"],
+    ]);
+
+    click("2026-06-16");
+    expect(labelled()).toEqual([
+      ["2026-06-12", "June 12, 2026, selected"],
+      ["2026-06-16", "June 16, 2026, selected"],
+    ]);
+  });
+
+  it("names the one day of a single-day range once", async () => {
+    await mount();
+
+    click("2026-06-14");
+    click("2026-06-14");
+
+    expect(labelled()).toEqual([["2026-06-14", "June 14, 2026, selected"]]);
+  });
+
+  it("moves a name with the end a tightened max narrows", async () => {
+    await mount({ attributes: 'data-stimeo--date-range-picker-max-value="2026-06-30"' });
+
+    await writeValueAttribute(root(), "data-stimeo--date-range-picker-max-value", "2026-06-18");
+    await tick();
+
+    expect(labelled()).toEqual([
+      ["2026-06-10", "June 10, 2026, selected"],
+      ["2026-06-18", "June 18, 2026, selected"],
+    ]);
+  });
+
+  it("names an endpoint in whichever cell a month move shows it, or none", async () => {
+    await mount();
+    click("2026-06-29");
+    click("2026-06-30");
+    const june = cell("2026-06-30");
+
+    controller().next();
+    await tick();
+
+    // July's grid still shows 29 and 30 June, in its first row.
+    expect(cell("2026-06-30")).not.toBe(june);
+    expect(labelled()).toEqual([
+      ["2026-06-29", "June 29, 2026, selected"],
+      ["2026-06-30", "June 30, 2026, selected"],
+    ]);
+
+    controller().next();
+    await tick();
+
+    // August's grid shows neither.
+    expect(labelled()).toEqual([]);
+  });
+
+  it("repaints the names when the template changes and takes them back when it is emptied", async () => {
+    await mount();
+
+    await writeValueAttribute(
+      root(),
+      "data-stimeo--date-range-picker-selected-label-value",
+      "{day} (chosen)",
+    );
+    await tick();
+    expect(labelled()).toEqual([
+      ["2026-06-10", "10 (chosen)"],
+      ["2026-06-20", "20 (chosen)"],
+    ]);
+
+    await writeValueAttribute(root(), "data-stimeo--date-range-picker-selected-label-value", "");
+    await tick();
+    expect(labelled()).toEqual([]);
+    expect(leaseRecords()).toBe(0);
+  });
+
+  it("formats {date} in the picker's locale and follows a locale change", async () => {
+    await mount({
+      label: "{date}、選択中",
+      attributes: 'data-stimeo--date-range-picker-locale-value="ja"',
+    });
+    expect(labelled()).toEqual([
+      ["2026-06-10", "2026年6月10日、選択中"],
+      ["2026-06-20", "2026年6月20日、選択中"],
+    ]);
+
+    await writeValueAttribute(root(), "data-stimeo--date-range-picker-locale-value", "en");
+    await tick();
+    expect(labelled()).toEqual([
+      ["2026-06-10", "June 10, 2026、選択中"],
+      ["2026-06-20", "June 20, 2026、選択中"],
+    ]);
+  });
+
+  it("follows a changed ancestor language at the next paint", async () => {
+    await mount();
+    document.documentElement.lang = "ja";
+    expect(labelled()).toEqual([
+      ["2026-06-10", "June 10, 2026, selected"],
+      ["2026-06-20", "June 20, 2026, selected"],
+    ]);
+
+    click("2026-06-12");
+
+    expect(labelled()).toEqual([
+      ["2026-06-10", "2026年6月10日, selected"],
+      ["2026-06-20", "2026年6月20日, selected"],
+    ]);
+  });
+
+  it("covers an authored aria-label only while its day is an endpoint", async () => {
+    await mount({ authored: (index) => `aria-label="Authored ${index}"` });
+    const start = cell("2026-06-10");
+    const authored = (candidate: HTMLElement) => `Authored ${cellList().indexOf(candidate)}`;
+    expect(start.getAttribute("aria-label")).toBe("June 10, 2026, selected");
+
+    click("2026-06-12");
+    click("2026-06-16");
+
+    expect(start.getAttribute("aria-label")).toBe(authored(start));
+    expect(cell("2026-06-12").getAttribute("aria-label")).toBe("June 12, 2026, selected");
+    expect(cell("2026-06-13").getAttribute("aria-label")).toBe(authored(cell("2026-06-13")));
+  });
+
+  it("gives the authored aria-label back when the cell stops being a target", async () => {
+    await mount({ authored: (index) => `aria-label="Authored ${index}"` });
+    const start = cell("2026-06-10");
+    const authored = `Authored ${cellList().indexOf(start)}`;
+
+    start.removeAttribute("data-stimeo--date-range-picker-target");
+    await tick();
+
+    expect(start.getAttribute("aria-label")).toBe(authored);
+    expect(start.hasAttribute("data-stimeo--date-range-picker-aria-label-lease")).toBe(false);
+  });
+
+  it("keeps the name on an endpoint that moves within the picker", async () => {
+    await mount();
+    const start = cell("2026-06-10");
+
+    start.parentElement?.append(start);
+    await tick();
+
+    expect(start.getAttribute("aria-label")).toBe("June 10, 2026, selected");
+    expect(start.hasAttribute("data-stimeo--date-range-picker-aria-label-lease")).toBe(true);
+  });
+
+  it("keeps the names while the picker moves within the page", async () => {
+    await mount();
+    const start = cell("2026-06-10");
+    const returnLease = vi.spyOn(AttributeLease.prototype, "return");
+    const destination = document.createElement("aside");
+    document.body.append(destination);
+
+    destination.append(root());
+    await tick();
+
+    expect(root().isConnected).toBe(true);
+    expect(start.getAttribute("aria-label")).toBe("June 10, 2026, selected");
+    expect(
+      returnLease.mock.calls.some(
+        ([element], call) => element === start && returnLease.mock.results[call]?.value === true,
+      ),
+    ).toBe(false);
+  });
+
+  it("gives the names back when the controller identifier leaves", async () => {
+    await mount();
+    const start = cell("2026-06-10");
+    const end = cell("2026-06-20");
+
+    root().removeAttribute("data-controller");
+    await tick();
+
+    expect(start.hasAttribute("aria-label")).toBe(false);
+    expect(end.hasAttribute("aria-label")).toBe(false);
+    expect(leaseRecords()).toBe(0);
+  });
+
+  it("gives back a name written before the cell target was observed when the identifier leaves", async () => {
+    await mount();
+    const start = cell("2026-06-10");
+    const fresh = document.createElement("button");
+    fresh.type = "button";
+    fresh.setAttribute("role", "gridcell");
+    fresh.setAttribute("tabindex", "-1");
+    fresh.setAttribute("data-stimeo--date-range-picker-target", "cell");
+    fresh.setAttribute("data-action", start.getAttribute("data-action") ?? "");
+
+    // The paint a click runs reaches the new cell in the same turn, before its
+    // target connection has been delivered.
+    start.replaceWith(fresh);
+    click("2026-06-12");
+    expect(fresh.getAttribute("aria-label")).toBe("June 10, 2026, selected");
+    root().removeAttribute("data-controller");
+    await tick();
+
+    expect(fresh.isConnected).toBe(true);
+    expect(fresh.hasAttribute("aria-label")).toBe(false);
+    expect(leaseRecords()).toBe(0);
+  });
+
+  it("reports nothing for a repaint that only changes the names", async () => {
+    await mount();
+    const reports: string[] = [];
+    for (const name of ["change", "reconcile", "monthchange"]) {
+      root().addEventListener(`stimeo--date-range-picker:${name}`, () => reports.push(name));
+    }
+    for (const id of ["start", "end"]) {
+      document.getElementById(id)?.addEventListener("change", () => reports.push(`${id} change`));
+    }
+    const status = root().querySelector("[role=status]")?.textContent;
+
+    await writeValueAttribute(
+      root(),
+      "data-stimeo--date-range-picker-selected-label-value",
+      "{day} picked",
+    );
+    await tick();
+
+    expect(labelled()).toEqual([
+      ["2026-06-10", "10 picked"],
+      ["2026-06-20", "20 picked"],
+    ]);
+    expect(reports).toEqual([]);
+    expect(root().querySelector("[role=status]")?.textContent).toBe(status);
+  });
+
+  it("writes a name back after a morph strips it from an endpoint", async () => {
+    await mount();
+    const start = cell("2026-06-10");
+    start.removeAttribute("aria-label");
+    start.removeAttribute("data-stimeo--date-range-picker-aria-label-lease");
+
+    root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await tick();
+
+    expect(labelled()).toEqual([
+      ["2026-06-10", "June 10, 2026, selected"],
+      ["2026-06-20", "June 20, 2026, selected"],
+    ]);
+  });
+
+  it("keeps the endpoints named on a page restored from the cache, and still takes the names back", async () => {
+    await mount();
+    click("2026-06-12");
+    click("2026-06-16");
+    if (!application) throw new Error("Expected a started application");
+
+    application = await restoreFromCache(application, (restored) =>
+      restored.register("stimeo--date-range-picker", DateRangePickerController),
+    );
+
+    expect(labelled()).toEqual([
+      ["2026-06-12", "June 12, 2026, selected"],
+      ["2026-06-16", "June 16, 2026, selected"],
+    ]);
+    await writeValueAttribute(root(), "data-stimeo--date-range-picker-selected-label-value", "");
+    await tick();
+    expect(labelled()).toEqual([]);
+    expect(leaseRecords()).toBe(0);
+  });
+
+  it("names only the endpoints on a restored page that shows them in other cells", async () => {
+    // The month on screen is not in the markup: a restored copy opens on the
+    // month of the start, so days that July's grid showed sit in other cells.
+    await mount();
+    click("2026-06-29");
+    click("2026-06-30");
+    controller().next();
+    await tick();
+    const positions = () =>
+      ["2026-06-29", "2026-06-30"].map((date) => cellList().indexOf(cell(date)));
+    const earlier = positions();
+    if (!application) throw new Error("Expected a started application");
+
+    application = await restoreFromCache(application, (restored) =>
+      restored.register("stimeo--date-range-picker", DateRangePickerController),
+    );
+
+    expect(positions()).not.toEqual(earlier);
+    expect(labelled()).toEqual([
+      ["2026-06-29", "June 29, 2026, selected"],
+      ["2026-06-30", "June 30, 2026, selected"],
+    ]);
+    expect(leaseRecords()).toBe(2);
+  });
+
+  it("speaks a named endpoint, and an inner day as it was", async () => {
+    await mount();
+
+    expect(await captureSpeech({ container: cell("2026-06-10"), steps: 0 })).toEqual([
+      "gridcell, June 10, 2026, selected, selected",
+    ]);
+    expect(await captureSpeech({ container: cell("2026-06-11"), steps: 0 })).toEqual([
+      "gridcell, 11, not selected",
+    ]);
+  });
+
+  it("has no machine-detectable a11y violations with named endpoints", async () => {
+    await mount();
+
+    await expectNoA11yViolations(root());
   });
 });

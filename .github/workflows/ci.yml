@@ -1,5 +1,5 @@
 # CI for the published library: lint, typecheck, unit tests, build, and an
-# MCP smoke session against the built bin (bun).
+# MCP smoke session against the built CLI on Node.
 name: CI
 
 on:

@@ -23,14 +23,13 @@
  * preserving one coherent collection for the whole operation.
  */
 export class RovingTabindex {
-  /** Returns the current ordered item elements; called on every operation. */
+  /** Returns the current ordered items when the caller supplies no snapshot. */
   readonly #getItems: () => HTMLElement[];
   /** Writes the policy owner's tabindex, or the primitive's default property value. */
   readonly #write: (item: HTMLElement, tabindex: 0 | -1) => void;
 
   /**
-   * @param getItems - Returns the current ordered item elements. Called on every
-   *   operation so the live target list is always used.
+   * @param getItems - Reads the live item order for operations without a snapshot.
    * @param write - Optional attribute writer, such as a controller's ownership lease.
    */
   constructor(

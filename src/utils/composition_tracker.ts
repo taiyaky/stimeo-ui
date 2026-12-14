@@ -244,8 +244,9 @@ const holdsFocus = (element: EventTarget): boolean =>
  *   that leaves the ancestor, or loses focus within its document, ends its
  *   composition quietly; one that stays the document's active element — the window
  *   lost focus — keeps composing.
- * - **No other field composes**: a `compositionstart` ends any composition the
- *   tracker still holds, with `onAbandon`, before the new one starts.
+ * - **One composition at a time**. A new `compositionstart` replaces the active
+ *   composition. The tracker then calls `onAbandon` for the previous composition
+ *   before calling `onStart` for the new one.
  *
  * The tracker checks this before it answers {@link CompositionTracker.isComposing}
  * or {@link CompositionTracker.composingElement}, and at every key, edit, blur,

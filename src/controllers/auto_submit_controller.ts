@@ -31,7 +31,10 @@ const PENDING = new TransientHooks({ attributes: ["data-auto-submit-pending"] })
  *
  *   <!-- Or with the form as a target nested under the controller element: -->
  *   <div data-controller="stimeo--auto-submit">
- *     <form data-stimeo--auto-submit-target="form"> … </form>
+ *     <form data-stimeo--auto-submit-target="form"
+ *           data-action="input->stimeo--auto-submit#submit change->stimeo--auto-submit#submit">
+ *       <input type="search" name="q">
+ *     </form>
  *   </div>
  *
  * `submit` dispatches `{ trigger }`; `done` dispatches `{ message? }`.

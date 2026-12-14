@@ -12,7 +12,7 @@ import { keyEvent, typeKey } from "./keyboard";
 import { disconnectAndStopApplication } from "./stimulus";
 import { tick } from "./timing";
 
-/**
+/*
  * The containers × inner-widgets table for the focus trap's Tab handling.
  *
  * Each container here is a controller that builds a focus trap. It wraps an inner

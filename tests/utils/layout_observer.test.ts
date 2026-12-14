@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LayoutObserver } from "../../src/utils/layout_observer";
 
-/**
- * Unit tests for {@link LayoutObserver}. A fake {@link ResizeObserver} keeps the
+/*
+ * Unit tests for `LayoutObserver`. A fake `ResizeObserver` keeps the
  * element-resize path deterministic (happy-dom does not synthesize real resize
  * notifications), while the viewport path is driven by dispatching `resize`.
  */

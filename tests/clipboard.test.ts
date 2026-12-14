@@ -9,8 +9,8 @@ import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { delay, tick } from "./helpers/timing";
 import { writeValueAttribute } from "./helpers/value_delivery";
 
-/**
- * Behavioral tests for {@link ClipboardController}: copy execution against a
+/*
+ * Behavioral tests for `ClipboardController`: copy execution against a
  * mocked Clipboard API, success/failure `data-state`, the visible completion slot
  * and its auto-clear, the shared-announcer messages, the `copy` event on both
  * paths, transient-state normalisation on connect, retained state through turbo:before-cache,
@@ -581,6 +581,46 @@ describe("ClipboardController", () => {
     expect(controllerEl().getAttribute("data-state")).toBe("copied");
     expect(fb.textContent).toBe("sentinel");
   });
+
+  it.each(["resolve", "reject"] as const)(
+    "ignores a copy from the previous connection when its write settles with %s",
+    async (outcome) => {
+      await start(
+        'data-stimeo--clipboard-feedback-duration-value="0" ' +
+          'data-stimeo--clipboard-announce-copied-text-value="Copied" ' +
+          'data-stimeo--clipboard-announce-error-text-value="Failed"',
+      );
+      let settle!: () => void;
+      writeText.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            settle = outcome === "resolve" ? resolve : () => reject(new Error("denied"));
+          }),
+      );
+      const controller = instance();
+      const element = controllerEl();
+      const copied = vi.fn();
+      element.addEventListener("stimeo--clipboard:copy", copied);
+      const pending = controller.copy();
+      element.remove();
+      await tick();
+      document.body.append(element);
+      await tick();
+      expect(instance()).toBe(controller);
+
+      settle();
+      await pending;
+      expect(element.dataset.state).toBe("idle");
+      expect(feedback().textContent).toBe("");
+      expect(copied).not.toHaveBeenCalled();
+      expect(announcements).toEqual([]);
+
+      await controller.copy();
+      expect(element.dataset.state).toBe("copied");
+      expect(copied).toHaveBeenCalledTimes(1);
+      expect(announcements).toEqual(["Copied"]);
+    },
+  );
 
   it("reports nothing when the copy resolves after disconnect", async () => {
     let resolveWrite!: () => void;

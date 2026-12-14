@@ -8,8 +8,7 @@ export interface TextWrite {
 
 /** Live evidence is tied to this instance and this exact element. */
 export type TextEvidence =
-  | { readonly source?: "dom" }
-  | { readonly source: "live"; readonly allowOriginal?: boolean };
+  { readonly source?: "dom" } | { readonly source: "live"; readonly allowOriginal?: boolean };
 
 /**
  * Records plain text or an input's value as `[channel, original, written]` in

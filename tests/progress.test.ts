@@ -12,7 +12,6 @@ import { tick } from "./helpers/timing";
  * `--stimeo--progress-ratio`, the indeterminate state, and the change/complete
  * events.
  */
-
 describe("ProgressController", () => {
   let application: Application;
 
@@ -77,8 +76,7 @@ describe("ProgressController", () => {
     expect(root().getAttribute("aria-valuenow")).toBe("20");
   });
 
-  // Action params arrive as strings (`data-...-amount-param`); cover the string
-  // form so a fault in the coercion path is caught.
+  // Supply a numeric string directly to exercise the coercion path.
   it("accepts a string action-param amount", async () => {
     await start();
     instance().setValue({ params: { amount: "60" } } as unknown as Event);

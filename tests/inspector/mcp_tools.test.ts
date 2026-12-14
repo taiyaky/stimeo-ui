@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { ExamplesIndex } from "../../src/inspector/examples";
 import { buildManifest } from "../../src/inspector/manifest";
@@ -75,6 +76,56 @@ describe("runCheckTool", () => {
     expect(report.ok).toBe(false);
     expect(report.files[0]?.file).toBe("app/views/users/show.html.erb");
     expect(report.files[0]?.diagnostics.map((d) => d.code)).toContain("missing-required-target");
+  });
+
+  it("inspects only the supplied ERB even when the label names an absent file", () => {
+    const filename = "app/views/projects/_delete_confirmation.html.erb";
+    const source = readFileSync(
+      "tests/inspector/fixtures/app/views/projects/show.html.erb",
+      "utf8",
+    );
+    const result = runCheckTool(manifest, { source, filename });
+    expect(result).toMatchObject({
+      ok: true,
+      checkedFiles: 1,
+      errorCount: 0,
+      warningCount: 1,
+      inspection: {
+        manifest: {
+          packageVersion: manifest.packageVersion,
+          schemaVersion: manifest.schemaVersion,
+          source: "provided",
+        },
+        scope: { kind: "snippet", sources: [filename], announcerCheck: "not-run" },
+        notEvaluated: [
+          "dynamic-erb-output",
+          "rendered-dom",
+          "keyboard-and-focus",
+          "real-screen-reader",
+          "served-js",
+        ],
+      },
+    });
+    expect(result.files[0]?.diagnostics.map((d) => d.code)).toEqual(["unresolved-idref"]);
+    expect(runCheckTool(manifest, { source: source.replace("#open", "#opne") })).toMatchObject({
+      ok: false,
+      errorCount: 1,
+      warningCount: 1,
+      inspection: { scope: { sources: [DEFAULT_CHECK_FILENAME] } },
+      files: [{ diagnostics: [{ code: "unknown-action-method" }, { code: "unresolved-idref" }] }],
+    });
+  });
+
+  it("keeps a dynamic ARIA reference unverified even when the snippet has no diagnostics", () => {
+    const source =
+      '<div data-controller="stimeo--alert-dialog"><button data-stimeo--alert-dialog-target="trigger">Delete</button><div data-stimeo--alert-dialog-target="dialog" role="alertdialog" aria-modal="true" aria-labelledby="<%= dom_id(@project, :absent_title) %>"></div></div>';
+    const dynamic = runCheckTool(manifest, { source });
+    expect(dynamic).toMatchObject({ ok: true, files: [], errorCount: 0, warningCount: 0 });
+    expect(dynamic.inspection?.notEvaluated).toContain("dynamic-erb-output");
+    const literal = runCheckTool(manifest, {
+      source: source.replace("<%= dom_id(@project, :absent_title) %>", "absent_title_project_42"),
+    });
+    expect(literal.files[0]?.diagnostics.map((d) => d.code)).toEqual(["unresolved-idref"]);
   });
 
   it("rejects a missing source argument", () => {

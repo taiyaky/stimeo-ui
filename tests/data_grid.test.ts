@@ -5,11 +5,11 @@ import { expectNoA11yViolations } from "./helpers/a11y";
 import { captureFieldCommits } from "./helpers/field_commits";
 import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
-import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link DataGridController}: the APG Grid contract —
+/*
+ * Behavioral tests for `DataGridController`: the APG Grid contract —
  * `aria-sort` cycling with the `sort` event, single/multiple row selection with
  * `aria-selected` and `selectionchange`, and roving keyboard cell navigation.
  */
@@ -87,6 +87,335 @@ describe("DataGridController", () => {
     const spy = vi.spyOn(root(), "querySelectorAll");
     return () => spy.mock.calls.filter(([selector]) => selector === "[role='row']").length;
   };
+
+  /** Both strings come from the grid's localized markup. */
+  const labels = () => {
+    root().insertAdjacentHTML(
+      "afterbegin",
+      `<caption>
+      <span hidden id="chosen" data-stimeo--data-grid-target="selectedLabel">Row selected</span>
+      <span hidden data-stimeo--data-grid-target="deselectedLabel">Row deselected</span>
+    </caption>`,
+    );
+    const notify = vi.fn<(text: string) => void>();
+    Object.assign(root(), { ariaNotify: notify });
+    return notify;
+  };
+
+  /** Provide an unnamed group dedicated to selection of this grid. */
+  const grouped = async () => {
+    await start("multiple");
+    const group = document.createElement("div");
+    group.setAttribute("role", "group");
+    group.setAttribute("data-stimeo--data-grid-group", "");
+    const grid = root();
+    grid.before(group);
+    group.append(grid);
+    const notify = labels();
+    await tick();
+    cell(0).focus();
+    return { group, notify };
+  };
+
+  it("names only the selection group while the selected cell keeps focus", async () => {
+    const { group, notify } = await grouped();
+    cell(0).setAttribute("aria-label", "Author");
+    press(cell(0), " ");
+    expect(group.getAttribute("aria-label")).toBe("Row selected");
+    expect(notify).not.toHaveBeenCalled();
+    expect(root().getAttribute("aria-label")).toBe("Users");
+    expect(cell(0).getAttribute("aria-label")).toBe("Author");
+    press(cell(0), "ArrowRight");
+    expect(group.hasAttribute("aria-label")).toBe(false);
+    press(cell(1), "ArrowDown");
+    press(cell(3), "Enter");
+    expect(group.getAttribute("aria-label")).toBe("Row selected");
+    press(cell(3), " ");
+    expect(group.hasAttribute("aria-label")).toBe(false);
+    expect(notify.mock.calls).toEqual([["Row deselected"]]);
+    expect(row(0).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("releases the group on a page deselection and when the focused row disappears", async () => {
+    const { group } = await grouped();
+    press(cell(0), " ");
+    expect(group.getAttribute("aria-label")).toBe("Row selected");
+    row(0).setAttribute("aria-selected", "false");
+    await tick();
+    expect(group.hasAttribute("aria-label")).toBe(false);
+    press(cell(0), " ");
+    expect(group.getAttribute("aria-label")).toBe("Row selected");
+    row(0).remove();
+    await tick();
+    expect(group.hasAttribute("aria-label")).toBe(false);
+  });
+
+  it("returns both the original and cached group name without clearing the selected row", async () => {
+    const { group } = await grouped();
+    press(cell(0), " ");
+    expect(group.getAttribute("aria-label")).toBe("Row selected");
+    application = await restoreFromCache(application, (restored) =>
+      restored.register("stimeo--data-grid", DataGridController),
+    );
+    expect(group.hasAttribute("aria-label")).toBe(false);
+    expect(root().parentElement?.hasAttribute("aria-label")).toBe(false);
+    expect(row(0).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("respects existing names, page rewrites and groups outside the selection contract", async () => {
+    const { group } = await grouped();
+    press(cell(0), " ");
+    group.setAttribute("aria-label", "Written by the page");
+    cell(0).blur();
+    expect(group.getAttribute("aria-label")).toBe("Written by the page");
+    cell(2).focus();
+    press(cell(2), " ");
+    expect(group.getAttribute("aria-label")).toBe("Written by the page");
+    press(cell(2), " ");
+    group.removeAttribute("aria-label");
+    group.setAttribute("aria-labelledby", "chosen");
+    press(cell(2), " ");
+    expect(group.hasAttribute("aria-label")).toBe(false);
+    press(cell(2), " ");
+    group.removeAttribute("aria-labelledby");
+    group.removeAttribute("data-stimeo--data-grid-group");
+    press(cell(2), " ");
+    expect(group.hasAttribute("aria-label")).toBe(false);
+  });
+
+  it("reports each committed keyboard toggle once and leaves API and page updates quiet", async () => {
+    await start("multiple");
+    const notify = labels();
+    press(cell(0), " ");
+    press(cell(2), "Enter");
+    press(cell(2), " ");
+    expect(notify.mock.calls).toEqual([["Row selected"], ["Row selected"], ["Row deselected"]]);
+    expect(row(0).getAttribute("aria-selected")).toBe("true");
+    const grid = application.getControllerForElementAndIdentifier(
+      root(),
+      "stimeo--data-grid",
+    ) as DataGridController;
+    grid.toggleSelect(row(0));
+    row(1).setAttribute("aria-selected", "true");
+    await tick();
+    expect(notify).toHaveBeenCalledTimes(3);
+    root().setAttribute("data-stimeo--data-grid-selection-value", "none");
+    await tick();
+    press(cell(0), " ");
+    expect(notify).toHaveBeenCalledTimes(3);
+  });
+
+  it("describes entry into a selected row without replacing names or repeating across it", async () => {
+    await start("single");
+    const notify = labels();
+    const first = cell(0);
+    first.setAttribute("aria-label", "Account");
+    first.setAttribute("aria-description", "Project roster");
+    press(first, " ");
+    expect(first.getAttribute("aria-description")).toBe("Project roster");
+    press(first, "ArrowDown");
+    press(cell(2), "ArrowUp");
+    expect(first.getAttribute("aria-description")).toContain("Project roster");
+    expect(first.getAttribute("aria-description")).toContain("Row selected");
+    expect(first.getAttribute("aria-label")).toBe("Account");
+    expect(first.hasAttribute("aria-selected")).toBe(false);
+    await expectNoA11yViolations(root());
+    press(first, "ArrowRight");
+    expect(cell(1).hasAttribute("aria-description")).toBe(false);
+    expect(first.getAttribute("aria-description")).toBe("Project roster");
+    expect(notify.mock.calls).toEqual([["Row selected"]]);
+    press(cell(1), "ArrowDown");
+    press(cell(3), "ArrowUp");
+    expect(cell(1).getAttribute("aria-description")).toBe("Row selected");
+    press(cell(1), " ");
+    expect(cell(1).hasAttribute("aria-description")).toBe(false);
+    expect(notify.mock.calls).toEqual([["Row selected"], ["Row deselected"]]);
+  });
+
+  it("appends the status reference only while the focused cell still owns its row state", async () => {
+    await start("multiple");
+    labels();
+    document.body.insertAdjacentHTML("beforeend", '<p id="help">Project roster</p>');
+    const first = cell(0);
+    first.setAttribute("aria-describedby", "help");
+    row(0).setAttribute("aria-selected", "true");
+    await tick();
+    first.focus();
+    expect(first.getAttribute("aria-describedby")).toBe("help chosen");
+    row(0).setAttribute("aria-selected", "false");
+    root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await tick();
+    expect(first.getAttribute("aria-describedby")).toBe("help");
+    press(first, " ");
+    press(first, "ArrowDown");
+    press(cell(2), "ArrowUp");
+    expect(first.getAttribute("aria-describedby")).toBe("help chosen");
+    first.setAttribute("aria-describedby", "new-help");
+    first.removeAttribute("data-stimeo--data-grid-target");
+    await tick();
+    expect(first.getAttribute("aria-describedby")).toBe("new-help");
+  });
+
+  it("discards a pending announcement when a synchronous subscriber supersedes the toggle", async () => {
+    await start("single");
+    const notify = labels();
+    const replace = () => {
+      root().removeEventListener("stimeo--data-grid:selectionchange", replace);
+      press(cell(2), " ");
+    };
+    root().addEventListener("stimeo--data-grid:selectionchange", replace);
+    press(cell(0), " ");
+    expect(row(1).getAttribute("aria-selected")).toBe("true");
+    expect(notify.mock.calls).toEqual([["Row selected"]]);
+  });
+
+  it("stays quiet if a synchronous subscriber moves focus away or disables selection", async () => {
+    await start("single");
+    const notify = labels();
+    const outside = document.body.appendChild(document.createElement("button"));
+    const table = root();
+    const change = "stimeo--data-grid:selectionchange";
+    table.addEventListener(change, () => outside.focus(), { once: true });
+    cell(0).focus();
+    press(cell(0), " ");
+    expect(document.activeElement).toBe(outside);
+    expect(notify).not.toHaveBeenCalled();
+    table.addEventListener(
+      change,
+      () => table.setAttribute("data-stimeo--data-grid-selection-value", "none"),
+      { once: true },
+    );
+    cell(2).focus();
+    press(cell(2), " ");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("leaves the author's description alone when the localized label is blank", async () => {
+    await start("single");
+    const notify = labels();
+    const label = document.getElementById("chosen");
+    if (!label) throw new Error("Missing selection label");
+    label.textContent = " ";
+    cell(0).setAttribute("aria-description", "Account number");
+    press(cell(0), " ");
+    press(cell(0), "ArrowDown");
+    press(cell(2), "ArrowUp");
+    expect(cell(0).getAttribute("aria-description")).toBe("Account number");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("uses the shared announcer only as a fallback and skips missing labels", async () => {
+    await start("single");
+    const messages: string[] = [];
+    const receive = (event: Event) =>
+      messages.push((event as CustomEvent<{ message: string }>).detail.message);
+    window.addEventListener("stimeo--announcer:announce", receive);
+    try {
+      press(cell(0), " ");
+      expect(messages).toEqual([]);
+      const notify = labels();
+      press(cell(0), " ");
+      expect(notify.mock.calls).toEqual([["Row deselected"]]);
+      Object.assign(root(), { ariaNotify: undefined });
+      press(cell(0), " ");
+      press(cell(0), "Enter");
+      expect(messages).toEqual(["Row selected", "Row deselected"]);
+    } finally {
+      window.removeEventListener("stimeo--announcer:announce", receive);
+    }
+  });
+
+  it("removes transient descriptions from a cached copy and releases listeners on disconnect", async () => {
+    await start("single");
+    labels();
+    press(cell(0), " ");
+    press(cell(0), "ArrowDown");
+    press(cell(2), "ArrowUp");
+    const old = cell(0);
+    expect(old.getAttribute("aria-description")).toBe("Row selected");
+    application = await restoreFromCache(application, (restored) =>
+      restored.register("stimeo--data-grid", DataGridController),
+    );
+    expect(old.hasAttribute("aria-description")).toBe(false);
+    old.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(old.hasAttribute("aria-description")).toBe(false);
+    expect(cell(0).hasAttribute("aria-description")).toBe(false);
+    cell(0).focus();
+    expect(cell(0).getAttribute("aria-description")).toBe("Row selected");
+    const retained = cell(0);
+    retained.removeAttribute("data-stimeo--data-grid-target");
+    await tick();
+    expect(retained.hasAttribute("aria-description")).toBe(false);
+  });
+
+  it("leaves a removed row and a controller disconnected by a subscriber silent", async () => {
+    await start("single");
+    const notify = labels();
+    root().addEventListener("stimeo--data-grid:selectionchange", () => row(1).remove(), {
+      once: true,
+    });
+    press(cell(2), " ");
+    root().addEventListener("stimeo--data-grid:selectionchange", () =>
+      application.unload("stimeo--data-grid"),
+    );
+    press(cell(0), " ");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("releases a newly focused cell on unload before its target connection is delivered", async () => {
+    await start("single");
+    labels();
+    press(cell(0), " ");
+    press(cell(0), "ArrowDown");
+    const extra = cell(0).cloneNode(true) as HTMLElement;
+    row(0).append(extra);
+    extra.focus();
+    expect(extra.getAttribute("aria-description")).toBe("Row selected");
+    application.unload("stimeo--data-grid");
+    expect(extra.hasAttribute("aria-description")).toBe(false);
+  });
+
+  it("returns the entry description as soon as the cell target disconnects", async () => {
+    await start("single");
+    labels();
+    press(cell(0), " ");
+    press(cell(0), "ArrowDown");
+    press(cell(2), "ArrowUp");
+    const first = cell(0);
+    expect(first.getAttribute("aria-description")).toBe("Row selected");
+    const observed: (string | null)[] = [];
+    const watcher = new MutationObserver(() =>
+      observed.push(first.getAttribute("aria-description")),
+    );
+    watcher.observe(first, { attributeFilter: ["data-stimeo--data-grid-target"] });
+    first.removeAttribute("data-stimeo--data-grid-target");
+    await tick();
+    watcher.disconnect();
+    expect(observed).toEqual([null]);
+  });
+
+  it("uses the authored description once on a focused new copy", async () => {
+    await start("multiple");
+    labels();
+    const first = cell(0);
+    first.setAttribute("aria-description", "Author");
+    press(first, " ");
+    cell(2).focus();
+    first.focus();
+    expect(first.getAttribute("aria-description")).toBe("Author. Row selected");
+    const copy = row(0).cloneNode(true);
+    row(0).after(copy);
+    const copiedCell = cell(2);
+    copiedCell.focus();
+    expect(document.activeElement).toBe(copiedCell);
+    await tick();
+    const actual = copiedCell.getAttribute("aria-description");
+    copiedCell.blur();
+    expect([actual, copiedCell.getAttribute("aria-description")]).toEqual([
+      "Author. Row selected",
+      "Author",
+    ]);
+  });
 
   it("element API selects an interactive descendant while its event remains claimed", async () => {
     await start("multiple");
@@ -175,6 +504,7 @@ describe("DataGridController", () => {
       );
       const foreign = target.cloneNode(true) as HTMLElement;
       instance.toggleSelect(foreign);
+      instance.toggleSelect(header(0));
       document.body.append(foreign);
       instance.toggleSelect(foreign);
       const nested = document.createElement("div");

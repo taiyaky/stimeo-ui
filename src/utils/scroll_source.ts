@@ -1,4 +1,4 @@
-/**
+/*
  * What a scroll-driven component listens to and measures: a scroll container
  * somewhere in the page, or the window when nothing names one.
  *

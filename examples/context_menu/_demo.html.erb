@@ -1,11 +1,8 @@
 <%# Markup for the context_menu demo.
-    A right-click on the region (or the ContextMenu key / Shift+F10) opens a
-    role="menu" at the pointer position. The menu itself follows the APG Menu
-    pattern. The region's role and name are yours: here a named group, which
-    advertises its opening key with aria-keyshortcuts. The click coordinate is
-    reflected on the menu as --stimeo--context-menu-x / -y, and the Playground
-    CSS uses it for top/left placement (works even without the positioning
-    module). %>
+    A right-click opens the menu at the pointer. The ContextMenu key or Shift+F10
+    opens it at the center of the region. The menu follows the APG Menu pattern.
+    The named group advertises its opening shortcut with aria-keyshortcuts. The demo
+    CSS positions the menu using --stimeo--context-menu-x and --stimeo--context-menu-y. %>
 <div class="context-menu" data-controller="stimeo--context-menu">
   <div
     class="context-menu__region"

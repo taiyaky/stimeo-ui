@@ -8,8 +8,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link DirectUploadController}: row creation and naming
+/*
+ * Behavioral tests for `DirectUploadController`: row creation and naming
  * from every event path, progress clamping, terminal-state stickiness across the
  * real error-then-end ActiveStorage order, aggregate lifecycle, shared-announcer
  * messages, native-alert suppression, removeOnDone, scope (all four events plus

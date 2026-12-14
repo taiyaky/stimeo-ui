@@ -1,4 +1,4 @@
-/**
+/*
  * Pure helpers for recognizing `stimeo--*` attributes within parsed markup.
  *
  * These functions know nothing about files or the manifest — they only decode
@@ -129,9 +129,8 @@ export interface ActionDescriptor {
   /** Offset of {@link ActionDescriptor.method} within the attribute value. */
   readonly methodStart: number;
   /**
-   * The event type before `->` with any `@window` / `@document` scope removed
-   * (e.g. `click`), or `""` when the descriptor relies on the element's default
-   * event.
+   * The explicit event without its global scope suffix, or the default event
+   * resolved from the host. Empty when neither is available.
    */
   readonly eventType: string;
   /**

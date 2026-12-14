@@ -19,12 +19,14 @@ import {
   toISOMonthString,
 } from "../utils/dates";
 import { commitField, writeField } from "../utils/field_mirror";
+import { intlFormatter } from "../utils/intl_format";
 import { resolveLocale } from "../utils/locale";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { SafeTimeout } from "../utils/safe_timeout";
 import type { StateReason } from "../utils/state_reason";
 import { parseStringList } from "../utils/string_list";
 import { targetSelector } from "../utils/target_selector";
+import { fillTemplate } from "../utils/template";
 
 /** Number of cells in a six-week month grid (7 × 6). */
 const GRID_SIZE = 42;
@@ -38,18 +40,22 @@ const GRID_SIZE = 42;
  *   <div data-controller="stimeo--date-range-picker"
  *        data-stimeo--date-range-picker-min-value="2026-01-01"
  *        data-stimeo--date-range-picker-max-value="2026-12-31"
- *        data-stimeo--date-range-picker-disabled-dates-value='["2026-06-15"]'>
+ *        data-stimeo--date-range-picker-disabled-dates-value='["2026-06-15"]'
+ *        data-stimeo--date-range-picker-selected-label-value="{day}, selected">
  *     <button data-action="click->stimeo--date-range-picker#prev">Prev</button>
- *     <span data-stimeo--date-range-picker-target="monthLabel" aria-live="polite"></span>
+ *     <span id="range-month" aria-live="polite"
+ *           data-stimeo--date-range-picker-target="monthLabel"></span>
  *     <button data-action="click->stimeo--date-range-picker#next">Next</button>
- *     <div role="grid" data-stimeo--date-range-picker-target="grid">
- *       <!-- exactly 42 cell targets (7 days × 6 rows) -->
- *       <button role="gridcell" tabindex="-1"
- *               data-stimeo--date-range-picker-target="cell"
- *               data-action="click->stimeo--date-range-picker#selectDate
- *                            mouseenter->stimeo--date-range-picker#previewTo
- *                            focus->stimeo--date-range-picker#previewTo
- *                            keydown->stimeo--date-range-picker#onKeydown"></button>
+ *     <div role="grid" aria-labelledby="range-month" data-stimeo--date-range-picker-target="grid">
+ *       <!-- Render six rows, with seven cell buttons in each row. -->
+ *       <div role="row">
+ *         <button type="button" role="gridcell" tabindex="-1"
+ *                 data-stimeo--date-range-picker-target="cell"
+ *                 data-action="click->stimeo--date-range-picker#selectDate
+ *                              mouseenter->stimeo--date-range-picker#previewTo
+ *                              focus->stimeo--date-range-picker#previewTo
+ *                              keydown->stimeo--date-range-picker#onKeydown"></button>
+ *       </div>
  *     </div>
  *     <button data-range="last7" data-action="click->stimeo--date-range-picker#applyPreset">…</button>
  *     <span role="status" aria-live="polite" data-stimeo--date-range-picker-target="status"></span>
@@ -67,6 +73,17 @@ const GRID_SIZE = 42;
  * is told the two confirmed endpoints via `aria-selected`; inner cells use
  * `data-in-range` (visual only) so the announcement stays to the two ends. A
  * confirmed range is also announced in the live `status` region.
+ *
+ * An optional `selectedLabel` template is the accessible name of each confirmed
+ * endpoint, written to that cell's `aria-label` for a screen reader that does not
+ * speak `aria-selected` on a grid cell. `{date}` is the long date in the picker's
+ * locale and `{day}` the number the cell shows. The filled template is the cell's
+ * whole name, in place of its text, so it carries one of the two. The names are
+ * part of the paint, so a confirmed range shows them before anything reports it.
+ * The attribute is borrowed: an `aria-label` the author wrote on that cell comes
+ * back when the cell stops being an endpoint, when the template is emptied, and
+ * when the cell or the controller identifier leaves. No other cell's `aria-label`
+ * is touched.
  *
  * Selection model: the first click/Enter sets a *pending* start and enters
  * "selecting" mode (preview follows the pointer/focus); the second confirms the
@@ -122,6 +139,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     // runs, so one malformed attribute would stop the picker from connecting.
     disabledDates: { type: String, default: "" },
     locale: { type: String, default: "" },
+    selectedLabel: { type: String, default: "" },
   };
   static actions = ["applyPreset", "next", "onKeydown", "prev", "previewTo", "selectDate"] as const;
   static events = ["change", "monthchange", "reconcile"] as const;
@@ -142,6 +160,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   declare maxValue: string;
   declare disabledDatesValue: string;
   declare localeValue: string;
+  declare selectedLabelValue: string;
 
   /** The month currently rendered, as `YYYY-MM`. */
   #viewMonth = "";
@@ -182,6 +201,9 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     this.identifier,
   );
 
+  /** Borrows `aria-label` on a confirmed endpoint, to give back once the cell stops being one. */
+  readonly #cellLabel = new AttributeLease<HTMLElement>("aria-label", this.identifier);
+
   /**
    * Collapses a morph that swaps render inputs into one repaint, and refuses the
    * pass Stimulus delivers before `connect()`.
@@ -213,10 +235,18 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     this.#render();
   }
 
-  /** Cancels any pending deferred focus so it never fires on a detached element. */
+  /**
+   * Cancels any pending deferred focus so it never fires on a detached element, and
+   * gives every borrowed `aria-label` back once the identifier has left the element.
+   */
   override disconnect(): void {
     this.#repaint.disconnect();
     this.#focusTimer.clearAll();
+    if (
+      !(this.element.getAttribute("data-controller") ?? "").split(/\s+/).includes(this.identifier)
+    ) {
+      this.#cellLabel.returnAll();
+    }
   }
 
   /** Repaints the label when application code changes `locale` at runtime. */
@@ -238,6 +268,19 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   disabledDatesValueChanged(): void {
     this.#disabledDates = new Set(parseStringList(this.disabledDatesValue));
     this.#repaint.schedule();
+  }
+
+  /** Repaints when `selectedLabel` changes at runtime, so the endpoints' names follow. */
+  selectedLabelValueChanged(): void {
+    this.#repaint.schedule();
+  }
+
+  /** Gives a cell that no longer resolves as one its own `aria-label` back. */
+  cellTargetDisconnected(cell: HTMLElement): void {
+    queueMicrotask(() => {
+      if (this.cellTargets.includes(cell)) return;
+      this.#cellLabel.return(cell);
+    });
   }
 
   /** Repaints so a grid inserted or replaced at runtime is painted and marked multiselectable. */
@@ -602,13 +645,14 @@ export class DateRangePickerController extends Controller<HTMLElement> {
       // Selection is the confirmed range, never what the pointer is hovering:
       // `aria-selected` marks the two confirmed endpoints only. The preview lives
       // in the `data-*` trio above, which styling reads and AT does not.
-      el.setAttribute(
-        "aria-selected",
-        String(
-          (!!this.#startDate && iso === this.#startDate) ||
-            (!!this.#endDate && iso === this.#endDate),
-        ),
-      );
+      const selected =
+        (!!this.#startDate && iso === this.#startDate) ||
+        (!!this.#endDate && iso === this.#endDate);
+      el.setAttribute("aria-selected", String(selected));
+      // Only a confirmed endpoint borrows `aria-label`; every other cell gets its own back.
+      const name = selected ? this.#selectedDayName(date) : "";
+      if (name) this.#cellLabel.write(el, name);
+      else this.#cellLabel.return(el);
     }
 
     // Every declared cell is part of the roving composite, even when authored
@@ -732,6 +776,24 @@ export class DateRangePickerController extends Controller<HTMLElement> {
       ]);
     }
     return moved;
+  }
+
+  /**
+   * The name `selectedLabel` gives a confirmed endpoint, or `""` when it declares
+   * none: `{date}` filled with the long date in the picker's locale and `{day}` with
+   * the number the cell shows.
+   */
+  #selectedDayName(date: Date): string {
+    const template = this.selectedLabelValue;
+    // A picker that declares no template builds no date formatter for its paint.
+    if (!template) return "";
+    const formatter = intlFormatter(
+      Intl.DateTimeFormat,
+      resolveLocale(this.element, this.localeValue),
+      { dateStyle: "long" },
+      "en",
+    );
+    return fillTemplate(template, { date: formatter.format(date), day: date.getDate() }).trim();
   }
 
   /** Announces the confirmed range in the live status region. */

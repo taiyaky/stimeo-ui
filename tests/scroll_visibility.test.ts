@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { delay, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link ScrollVisibilityController}: offset-threshold and
+/*
+ * Behavioral tests for `ScrollVisibilityController`: offset-threshold and
  * direction modes, the `hidden`/`data-state` reflection, the `change` event,
  * `toTop` (scroll + focus move), and scroll-listener teardown.
  *

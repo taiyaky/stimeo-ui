@@ -10,8 +10,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link RelativeTimeController}, driven by a mocked clock:
+/*
+ * Behavioral tests for `RelativeTimeController`, driven by a mocked clock:
  * relative formatting (past/future), locale selection, adaptive updates, the
  * threshold fallback to absolute text, timer teardown on disconnect, and the fallback
  * across Turbo's cache.

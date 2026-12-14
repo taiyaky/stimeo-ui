@@ -1,4 +1,4 @@
-/**
+/*
  * Tiny DOM lookup helpers for tests.
  *
  * Vitest assertions need concrete (non-null) elements, but the project lint bans

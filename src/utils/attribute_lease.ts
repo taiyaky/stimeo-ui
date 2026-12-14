@@ -245,7 +245,6 @@ export class AttributeLease<T extends Element = Element> {
    * Takes an observed page write as the author's value without rewriting the attribute.
    *
    * An observer may identify a page write even when it repeats this lease's value.
-   * With `ifChanged`, a disconnected consumer adopts only a value no hold carries.
    * Linked holds above inherit the new authored value; this hold no longer returns
    * to a hold beneath it. Returns false when no hold exists or `ifChanged` finds
    * the value still carried by this hold or one above it.

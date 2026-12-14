@@ -1,4 +1,4 @@
-/**
+/*
  * Shared `IntersectionObserver` plumbing for Stimeo's scroll-triggered
  * controllers (`intersection`, `scrollspy`, `sticky-observer`, `lazy-frame`).
  *

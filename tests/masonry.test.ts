@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link MasonryController}: responsive column count derived
+/*
+ * Behavioral tests for `MasonryController`: responsive column count derived
  * from container width, shortest-column assignment exposed via `data-column`, the
  * `--stimeo--masonry-columns` custom property, the `layout` event, and — crucially
  * — that DOM (reading/focus) order is never reordered (WCAG 1.3.2).

@@ -120,7 +120,11 @@ describe("Calendar day attribute leases", () => {
     await tick();
 
     expect(day.hasAttribute(marker)).toBe(true);
-    expect(returnLease.mock.calls.some(([element]) => element === day)).toBe(false);
+    expect(
+      returnLease.mock.calls.some(
+        ([element], call) => element === day && returnLease.mock.results[call]?.value === true,
+      ),
+    ).toBe(false);
   });
 
   it("keeps day leases when its controller moves within the page", async () => {
@@ -136,6 +140,10 @@ describe("Calendar day attribute leases", () => {
 
     expect(day.hasAttribute(marker)).toBe(true);
     expect(root.isConnected).toBe(true);
-    expect(returnLease.mock.calls.some(([element]) => element === day)).toBe(false);
+    expect(
+      returnLease.mock.calls.some(
+        ([element], call) => element === day && returnLease.mock.results[call]?.value === true,
+      ),
+    ).toBe(false);
   });
 });

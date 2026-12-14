@@ -3,7 +3,10 @@
     handles two-point start/end selection, a provisional range preview mid-selection,
     marking in-range cells, auto-swapping when start > end, applying presets, and grid
     keyboard movement (roving). Range ends are shown with aria-selected and the inside
-    with data-in-range; placement and styling live in demo.css.
+    with data-in-range; placement and styling live in demo.css. The optional
+    selected-label template names each confirmed end, for a screen reader that
+    does not speak aria-selected on a grid cell; keep {day} or {date} in it so the
+    visible number stays in the cell's name.
 
     Two unavailable days are declared as data rather than written onto cells. The
     42 cells are reused for a different date every month, so availability has to
@@ -12,7 +15,10 @@
     end on one. %>
 <% blackout = [3.days.from_now, 4.days.from_now].map { |day| day.strftime("%Y-%m-%d") } %>
 <div class="drp demo-card" data-controller="stimeo--date-range-picker"
-     data-stimeo--date-range-picker-disabled-dates-value="<%= blackout.to_json %>">
+     data-stimeo--date-range-picker-disabled-dates-value="<%= blackout.to_json %>"
+     data-stimeo--date-range-picker-selected-label-value="<%= t(
+       "components.date_range_picker.demo.selected_label",
+     ) %>">
   <div class="drp__header">
     <button class="drp__nav" type="button"
             data-action="click->stimeo--date-range-picker#prev"

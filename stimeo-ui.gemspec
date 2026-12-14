@@ -47,7 +47,6 @@ Gem::Specification.new do |spec|
                dist_files + inspector_files + ["LICENSE", "README.md", "CHANGELOG.md"]
   spec.require_paths = ["lib"]
 
-  # Rails 7–8 (the generator API used here is stable across them); widen the
-  # upper bound after testing the gem against a future Rails major.
+  # The install generator supports Rails 7 and 8.
   spec.add_dependency "railties", ">= 7.0", "< 9"
 end

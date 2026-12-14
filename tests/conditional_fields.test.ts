@@ -12,7 +12,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * on declarative input changes, owned-disabled syncing, dynamic DOM reconciliation,
  * reset handling, and safe focus retreat out of a hidden region.
  */
-
 describe("ConditionalFieldsController", () => {
   let application: Application;
 

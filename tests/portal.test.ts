@@ -15,7 +15,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * the scoped-application observed-root cases on both markup forms — and the node
  * following a `to` / `position` declaration that changes while connected.
  */
-
 describe("PortalController", () => {
   let application: Application;
 

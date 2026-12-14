@@ -6,8 +6,8 @@ import { query } from "./helpers/dom";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link TransitionController}: the enter/leave class staging,
+/*
+ * Behavioral tests for `TransitionController`: the enter/leave class staging,
  * completion through the shared TransitionCompletion (per-property terminal events,
  * transitioncancel, pseudo-element exclusion, bounded fallback, synchronous 0ms
  * settle), the timeout-Value override, the hidden sync, the state hook and events,

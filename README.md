@@ -5,7 +5,11 @@
   </picture>
 </h1>
 
-<p align="center"><a href="https://stimeo-labs.com"><strong>Live demo →</strong></a></p>
+<p align="center">
+  <a href="https://stimeo-labs.com"><strong>Live demo →</strong></a>
+  ·
+  <a href="https://stimeo-labs.com/recipes"><strong>Rails recipes →</strong></a>
+</p>
 
 [![CI](https://github.com/taiyaky/stimeo-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/taiyaky/stimeo-ui/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/stimeo-ui)](https://www.npmjs.com/package/stimeo-ui) [![gem](https://img.shields.io/gem/v/stimeo-ui)](https://rubygems.org/gems/stimeo-ui) [![License: MIT](https://img.shields.io/github/license/taiyaky/stimeo-ui)](LICENSE)
 
@@ -50,6 +54,10 @@ for its `@rails/actioncable` peer; positioning also needs a pin for
   <div data-stimeo--dropdown-target="menu" hidden>…</div>
 </div>
 ```
+
+For a complete Rails workflow, see the [task editing recipe](https://stimeo-labs.com/recipes/task-editing/guide):
+edit a row in a dialog, correct validation errors in place, and save with a Turbo
+Stream, without writing app-specific JavaScript.
 
 ### npm (jsbundling or any bundler)
 
@@ -262,7 +270,12 @@ npx stimeo-ui catalog            # list every controller's public API
 ```
 
 Both commands accept `--json` for machine-readable output, so `check` drops
-straight into CI.
+straight into CI. Its `inspection` field records the manifest version and source,
+the scanned inputs, and the limits of static checking. `ok` means zero errors.
+review remaining warnings. After an MCP snippet check, run the same CLI version
+on the relevant views and layouts for the announcer placement hint. Check
+dynamic ERB in the rendered page, keyboard/focus in the browser and speech with
+a screen reader as needed. Verify the JavaScript served by the app separately.
 
 The same engine runs as a **Model Context Protocol** server, so AI coding
 agents (Claude Code, Cursor, …) can discover the catalog, fetch verified

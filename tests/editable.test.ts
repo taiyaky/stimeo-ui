@@ -8,8 +8,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link EditableController}: the display ⇄ edit toggle —
+/*
+ * Behavioral tests for `EditableController`: the display ⇄ edit toggle —
  * entering edit mode (focus + select), `Enter` save / `Escape` cancel, blur
  * behavior under `submitOnBlur`, the `change`/`cancel` events, and `F2`.
  */

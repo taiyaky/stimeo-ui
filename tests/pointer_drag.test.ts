@@ -8,8 +8,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { delay, flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link PointerDragController}: the pointer drag
+/*
+ * Behavioral tests for `PointerDragController`: the pointer drag
  * lifecycle (threshold → start/move/end, pointercancel/Escape → cancel), the
  * keyboard alternative (Space/Enter grab & drop, arrow moves, Escape cancel),
  * axis locking, the `data-dragging`/`data-grabbed` hooks, the handle contract
@@ -1646,8 +1646,7 @@ describe("PointerDragController", () => {
     });
 
     it("resumes accumulating from a previously committed inline offset", async () => {
-      // A Turbo cache restore re-serves the inline translate a past session
-      // committed; connect() re-reads it as the base instead of jumping to 0.
+      // The next gesture uses the restored inline translate as its starting offset.
       await mount(`
         <ul>
           <li data-controller="stimeo--pointer-drag" style="translate: 7px 9px"
@@ -1966,8 +1965,7 @@ describe("PointerDragController", () => {
 
     li.remove(); // the tree dies mid-drag
     await delay(20);
-    // Nothing was committed, so the element must not carry the in-flight offset
-    // into a later reuse (connect() would read it back as a committed base).
+    // A later gesture must not adopt the unfinished offset as its starting point.
     expect(li.style.getPropertyValue("translate")).toBe("");
   });
 

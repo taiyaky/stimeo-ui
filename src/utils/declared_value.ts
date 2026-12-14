@@ -1,4 +1,4 @@
-/**
+/*
  * Readers for the String Values whose text can only be checked by handing it to
  * a parser: a CSS selector, a regular-expression source, a JSON object.
  *

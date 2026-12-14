@@ -1,4 +1,4 @@
-/**
+/*
  * Prompt definitions for the `stimeo mcp` server (`prompts/list` /
  * `prompts/get`).
  *
@@ -90,6 +90,15 @@ function optionalArg(record: Record<string, string>, key: string): string | unde
   return value ? value : undefined;
 }
 
+/** The handoff from a source-string result to application evidence. */
+const CHECK_HANDOFF =
+  "Re-check changes with stimeo_check. Report its manifest version and source, the inputs, " +
+  "what you fixed, remaining warnings and why, and what dynamic ERB leaves unknown. " +
+  "ok means zero static errors. Run the same package's stimeo check --json app/views " +
+  "with the relevant layout and partials for the announcer placement hint. " +
+  "Report outstanding checks of the rendered DOM, browser keyboard/focus and screen reader " +
+  "as appropriate. Verify the JS actually served to the app separately.";
+
 /** Builds the `stimeo_build_ui` messages. */
 function buildUiPrompt(args: Record<string, string>): PromptResult {
   const request = requireArg(args, "request");
@@ -111,9 +120,8 @@ function buildUiPrompt(args: Record<string, string>): PromptResult {
     "structural reference.\n" +
     "4. Write the markup: keep every data-*, role, and aria-* attribute the contract and " +
     "example require; replace demo class attributes with the app's own styling.\n" +
-    "5. Call stimeo_check on the markup you wrote and fix every diagnostic (each one carries " +
-    "a fix suggestion when available). Repeat until ok is true — only then present the " +
-    "result.";
+    "5. Call stimeo_check on the markup. Fix errors and review each warning. " +
+    CHECK_HANDOFF;
   return {
     description: "Build Stimeo UI markup with the discover → contract → example → check workflow.",
     messages: [{ role: "user", content: { type: "text", text } }],
@@ -129,14 +137,14 @@ function fixMarkupPrompt(args: Record<string, string>): PromptResult {
   const text =
     "You are reviewing existing markup that uses Stimeo UI (stimeo--*) controllers.\n\n" +
     `1. Call stimeo_check with the fenced source below${filenameClause}.\n` +
-    "2. For each diagnostic, apply its fix suggestion; when a fix needs context, call " +
+    "2. Fix errors and review warnings using the suggestions; when a fix needs context, call " +
     "stimeo_controller for the affected controller's contract and stimeo_example for verified " +
     "reference markup.\n" +
-    "3. Re-run stimeo_check on the corrected markup until ok is true.\n" +
-    "4. Present the corrected markup and a short list of what changed and why.\n\n" +
+    `3. ${CHECK_HANDOFF} Present the corrected markup with that report.\n\n` +
     `Source:\n\n\`\`\`erb\n${source}\n\`\`\``;
   return {
-    description: "Check the given markup and fix every diagnostic until stimeo_check passes.",
+    description:
+      "Check the given markup, fix errors, and report warnings and outstanding verification.",
     messages: [{ role: "user", content: { type: "text", text } }],
   };
 }
@@ -184,9 +192,8 @@ const PROMPTS: readonly PromptDefinition[] = [
       name: "stimeo_fix_markup",
       title: "Check and fix Stimeo UI markup",
       description:
-        "Check existing HTML/ERB that uses stimeo--* controllers with stimeo_check, fix every " +
-        "diagnostic using the fix suggestions and the controller contracts, and re-check until " +
-        "clean.",
+        "Check existing HTML/ERB that uses stimeo--* controllers with stimeo_check, fix errors " +
+        "using the suggestions and contracts, and report remaining warnings and verification.",
       arguments: [
         {
           name: "source",

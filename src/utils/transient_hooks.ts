@@ -1,4 +1,4 @@
-/**
+/*
  * Drops the transient state hooks a connection inherited, so the cycle it opens
  * starts from a DOM that claims nothing.
  *

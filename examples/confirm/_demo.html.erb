@@ -1,9 +1,8 @@
 <%# Markup for the confirm-bridge demo.
     The controller intercepts the danger button (request action), shows the accessible
     alert dialog with the message, and only continues the form submit when confirmed.
-    The dialog reuses the shared FocusTrap (trap, restore, Escape=cancel). This
-    Playground has no backend, so demo.js cancels the real submit and reports the
-    outcome from the resolve event. %>
+    The dialog reuses the shared FocusTrap (trap, restore, Escape=cancel).
+    demo.js cancels form submission and displays the outcome from the resolve event. %>
 <div class="confirm-demo" data-controller="stimeo--confirm"
      data-stimeo--confirm-confirm-label-value="<%= t("components.confirm.demo.confirm_label") %>"
      data-stimeo--confirm-cancel-label-value="<%= t("components.confirm.demo.cancel_label") %>">

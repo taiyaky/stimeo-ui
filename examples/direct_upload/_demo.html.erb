@@ -1,6 +1,5 @@
-<%# Direct upload demo: there is no server, so demo.js fires the ActiveStorage
-    direct-upload:* events to drive the rows — including one upload that fails
-    (error followed by end, the order ActiveStorage really uses). The library
+<%# demo.js dispatches Active Storage direct-upload:* events locally to simulate
+    uploads, including one that fails with an error event followed by end. The library
     clones the row template per file, updates aria-valuenow / aria-valuetext /
     data-upload-state / the --stimeo--upload-progress var, and hands completion
     and failure announcements to the shared stimeo--announcer your app seats once,

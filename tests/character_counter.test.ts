@@ -1747,7 +1747,7 @@ describe("CharacterCounterController", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(output().textContent).toBe("6");
 
-    // The conversion goes on in a field the counter no longer watches.
+    // Composition continues in a monitored field that does not supply the displayed count.
     moving.value = "abcにほん";
     moving.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
     type("wxyzz", query<HTMLTextAreaElement>("#cc-first"));

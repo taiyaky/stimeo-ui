@@ -40,13 +40,13 @@ const NESTED_INTERACTIVE = INTERACTIVE_HOST_SELECTOR;
  * Headless, accessible single-select tree view.
  *
  * Markup contract (identifier: `stimeo--tree-view`):
- *   <ul data-controller="stimeo--tree-view" role="tree" aria-label="Files">
+ *   <div data-controller="stimeo--tree-view" role="tree" aria-label="Files">
  *     <input type="hidden" name="path" data-stimeo--tree-view-target="field" />
- *     <li role="treeitem" aria-expanded="false" aria-selected="false" tabindex="0"
- *         data-value="src"
- *         data-stimeo--tree-view-target="item"
- *         data-action="keydown->stimeo--tree-view#onKeydown
- *                      click->stimeo--tree-view#select">
+ *     <div role="treeitem" aria-expanded="false" aria-selected="false" tabindex="0"
+ *          data-value="src"
+ *          data-stimeo--tree-view-target="item"
+ *          data-action="keydown->stimeo--tree-view#onKeydown
+ *                       click->stimeo--tree-view#select">
  *       <span>src</span>
  *       <button type="button" tabindex="-1" aria-hidden="true"
  *               data-action="click->stimeo--tree-view#toggle"></button>
@@ -54,8 +54,8 @@ const NESTED_INTERACTIVE = INTERACTIVE_HOST_SELECTOR;
  *         <li role="treeitem" aria-selected="false" tabindex="-1"
  *             data-stimeo--tree-view-target="item" data-action="…">…</li>
  *       </ul>
- *     </li>
- *   </ul>
+ *     </div>
+ *   </div>
  *
  * Implements the WAI-ARIA APG **Tree View** (single-select) pattern. Parent/child
  * structure is read from the DOM nesting (`treeitem` → child `group`). The whole

@@ -6,8 +6,8 @@ import { query } from "./helpers/dom";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link LazyFrameController}, with a mocked IntersectionObserver:
+/*
+ * Behavioral tests for `LazyFrameController`, with a mocked IntersectionObserver:
  * load on intersection (src written from the held url), the focus fallback, once-disconnect,
  * once=false reload, cache-restore idempotence, the no-url guard, and teardown.
  */

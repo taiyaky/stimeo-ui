@@ -8,7 +8,7 @@ import {
   skipTrivia,
 } from "./ruby_scan";
 
-/**
+/*
  * A scanner for the **literal** Ruby hashes Rails helpers take as their `data:`
  * option.
  *
@@ -31,8 +31,8 @@ import {
  * string and symbol keys, string values and decimal number literals, and
  * nothing else; every other construct is treated as opaque rather than
  * approximated. Text that merely *looks* like a hash — a `%q[…]` body, a
- * regexp, a heredoc — is stepped over whole by {@link skipLiteral} and
- * {@link maskHeredocs}, so a spelling inside prose is never read as wiring.
+ * regexp, a heredoc — is stepped over whole by `skipLiteral` and
+ * `maskHeredocs`, so a spelling inside prose is never read as wiring.
  */
 
 /** One decoded `data:` entry, named as the helper will render it. */
@@ -220,7 +220,7 @@ function readHash(code: string, open: number, base: number): HashLiteral {
   return { attrs, partial, end: i };
 }
 
-/** One hash entry: its attribute when both sides are readable, else `null`. */
+/** A recognized key yields an attribute even when its value is unknown. */
 interface HashEntry {
   readonly attr: DataAttribute | null;
   readonly end: number;

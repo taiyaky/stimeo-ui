@@ -1,4 +1,4 @@
-/**
+/*
  * One registry per page for every copy of the library.
  *
  * Each `stimeo-ui/controllers/*` file, and each opt-in entry, is built on its own and carries

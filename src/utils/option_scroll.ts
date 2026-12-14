@@ -1,4 +1,4 @@
-/**
+/*
  * Scroll-follow for virtually-focused listbox options.
  *
  * Listbox-style widgets that track their active option with

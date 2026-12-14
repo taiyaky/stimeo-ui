@@ -9,15 +9,24 @@ import type { ExamplesIndex } from "./examples";
 import { EXAMPLES_SCHEMA_VERSION } from "./examples";
 import { isCheckableFile } from "./files";
 import { readManifestFile } from "./manifest_io";
-import type { CheckReport, ControllerManifest, Diagnostic, FileReport, Manifest } from "./types";
+import {
+  type CheckInspection,
+  type CheckReport,
+  type ControllerManifest,
+  type Diagnostic,
+  type FileReport,
+  type Manifest,
+  type ManifestSource,
+  NOT_EVALUATED,
+} from "./types";
 
-/**
+/*
  * `stimeo check <path...>` / `stimeo catalog` — static checker and catalog
  * for `stimeo--*` markup.
  *
  * The command logic behind the `stimeo` npm bin; `cli_bin.ts` is the executable
  * entry point and dispatches `stimeo mcp`. It is a thin shell around
- * {@link checkSource} and the bundled manifest: discover files, run the engine,
+ * `checkSource` and the bundled manifest: discover files, run the engine,
  * format the report, and return the exit code. All checking logic lives in the
  * engine, so every caller reaches the same verdict from one code path. Both
  * commands accept `--json` to emit machine-readable output for editor tooling
@@ -156,6 +165,29 @@ export function buildCheckReport(
   return { ok: errorCount === 0, checkedFiles, errorCount, warningCount, files };
 }
 
+/** Records the manifest and scope alongside the counts and findings shared by both entry points. */
+export function buildInspectionReport(
+  reports: readonly FileReport[],
+  manifest: Manifest,
+  source: ManifestSource,
+  kind: CheckInspection["scope"]["kind"],
+) {
+  const inspection: CheckInspection = {
+    manifest: {
+      packageVersion: manifest.packageVersion,
+      schemaVersion: manifest.schemaVersion,
+      source,
+    },
+    scope: {
+      kind,
+      sources: reports.map((report) => report.file),
+      announcerCheck: kind === "files" ? "run-scoped-hint" : "not-run",
+    },
+    notEvaluated: NOT_EVALUATED,
+  };
+  return { ...buildCheckReport(reports, reports.length), inspection };
+}
+
 /**
  * Controller entries sorted by identifier — the canonical iteration order for
  * catalog-style output. Shared by the CLI summary below and the MCP
@@ -292,7 +324,12 @@ export function runCli(
     sources.push({ file: path, source });
     reports.push(checkFile(path, source, manifest));
   }
-  const summary = buildCheckReport(withAnnouncerSeating(reports, sources), files.length);
+  const summary = buildInspectionReport(
+    withAnnouncerSeating(reports, sources),
+    manifest,
+    load === loadManifest ? "package-bundled" : "provided",
+    "files",
+  );
 
   if (json) {
     write(JSON.stringify(summary, null, 2));
@@ -309,6 +346,14 @@ export function runCli(
       for (const d of report.diagnostics) write(formatDiagnostic(d));
       write("");
     }
+    const { manifest: used, scope, notEvaluated } = summary.inspection;
+    write(
+      `Static inspection using manifest ${used.packageVersion} (schema ${used.schemaVersion}, ${used.source}).`,
+    );
+    write(`Scanned ${scope.kind}: ${JSON.stringify(scope.sources)}`);
+    write(`Announcer placement: ${scope.announcerCheck} (source text across scanned files).`);
+    write(`Not evaluated: ${notEvaluated.join(", ")}.`);
+    write("");
   }
 
   const total = summary.errorCount + summary.warningCount;

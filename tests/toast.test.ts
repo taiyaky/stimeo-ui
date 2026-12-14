@@ -14,7 +14,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * delegated interaction, timer policy, the `max` limit and the toasts hover or focus
  * keeps out of its reach, public events, and Turbo-safe teardown.
  */
-
 describe("ToastController", () => {
   let application: Application;
 

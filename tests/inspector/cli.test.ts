@@ -213,14 +213,14 @@ describe("runCli", () => {
     });
   });
 
-  it("check prints a one-line success summary and exits 0 when no file has a problem", () => {
+  it("check retains the one-line success summary and exits 0 when no file has a problem", () => {
     withFiles(
       {
         "ok.html": `<div data-controller="stimeo--demo"><span data-stimeo--demo-target="panel"></span></div>`,
       },
       (dir) => {
         const { code, output } = capture(["check", join(dir, "ok.html")], () => fakeManifest);
-        expect(output).toBe("✓ Checked 1 file(s); no problems found.");
+        expect(output.split("\n").at(-1)).toBe("✓ Checked 1 file(s); no problems found.");
         expect(code).toBe(0);
       },
     );
@@ -332,6 +332,53 @@ describe("runCli", () => {
       });
     },
   );
+
+  it("records every scanned source, including a clean layout, and the manifest used", () => {
+    withFiles(
+      { "application.html.erb": "<%= yield %>", "view.html.erb": "<%= tag.p(message) %>" },
+      (dir) => {
+        const paths = ["application.html.erb", "view.html.erb"].map((name) =>
+          relative(process.cwd(), join(dir, name)),
+        );
+        const load = () => fakeManifest;
+        const json = capture(["check", "--json", dir], load);
+        expect(json.code).toBe(0);
+        expect(JSON.parse(json.output)).toEqual({
+          ok: true,
+          checkedFiles: 2,
+          errorCount: 0,
+          warningCount: 0,
+          files: [],
+          inspection: {
+            manifest: { packageVersion: "9.9.9", schemaVersion: 5, source: "provided" },
+            scope: { kind: "files", sources: paths, announcerCheck: "run-scoped-hint" },
+            notEvaluated: [
+              "dynamic-erb-output",
+              "rendered-dom",
+              "keyboard-and-focus",
+              "real-screen-reader",
+              "served-js",
+            ],
+          },
+        });
+        const text = capture(["check", dir], load).output;
+        for (const field of [
+          "9.9.9",
+          "schema 5",
+          "provided",
+          ...paths,
+          "run-scoped-hint",
+          "dynamic-erb-output",
+          "rendered-dom",
+          "keyboard-and-focus",
+          "real-screen-reader",
+          "served-js",
+        ]) {
+          expect(text).toContain(field);
+        }
+      },
+    );
+  });
 
   it("check --github emits workflow-command annotations", () => {
     const dir = mkdtempSync(join(tmpdir(), "stimeo-cli-"));

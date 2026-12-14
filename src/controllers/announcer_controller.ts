@@ -57,17 +57,13 @@ const ANNOUNCED = "announced";
  * Behavior only, with **one deliberate exception**: when a `polite`/`assertive`
  * target is absent the controller *generates* the missing region **on connect**
  * and applies the canonical visually-hidden inline style (see {@link visuallyHide}).
- * A live region must exist and be visually hidden to do its job, and a generated
- * node has no consumer CSS hook to hide it; consumers who want to own styling
- * supply their own targets. Generation happens up front rather than on the first
- * announcement because assistive tech reports changes to a region it already
- * knows about — a region created and written within one task loses that first
- * message. The controller never moves focus — announcements must not steal it
+ * Consumers can supply their own targets to control their appearance. Creating a
+ * region up front gives assistive technology time to register it before its first
+ * update. The controller never moves focus — announcements must not steal it
  * (WCAG 2.2 4.1.3). Listeners, the queues and the clear timers are torn down, and any
  * generated regions removed, once the element is really detached. An in-page move,
  * and a `data-turbo-permanent` announcer Turbo carries to the next page, reconnect
- * the same instance with all of them in place, so what was queued is still read and a
- * message on display is still cleared on time.
+ * the same instance with its queue and clearing timers still active.
  *
  * **Generated regions are marked, so a restore never doubles them.** Each
  * stand-in carries `data-<identifier>-stand-in`. The region set is kept whole until
@@ -77,7 +73,7 @@ const ANNOUNCED = "announced";
  * `connect()` drops it before generating its own, and it never sits as a second
  * region beside the new stand-in or an authored target.
  *
- * **A restored page does not read out an earlier message.** A region holding a
+ * **A restored page clears recorded message text on connect.** A region holding a
  * message this controller wrote carries `["text", original, written]` in
  * `data-<identifier>-announced` until the message
  * is cleared after `clearAfter`. The teardown drops the clearing timers, so a connection
@@ -85,13 +81,11 @@ const ANNOUNCED = "announced";
  * recorded text alone. Authored replacements, element children, and invalid records
  * stay. Nothing is dropped or emptied on `turbo:before-cache`, which Turbo
  * also dispatches on pages that stay (a promoted frame navigation, a state-less
- * `popstate`, a refresh of a cached URL): the messages queued there are still read.
+ * `popstate`, a refresh of a cached URL). Queued messages can still reach their regions.
  *
- * **Messages are queued, one write per task.** Assistive tech announces what it
- * observes changing, so two messages written into one region within a single task
- * are one observed change and the earlier message is never read. Each politeness
- * has its own FIFO — an assertive message never waits behind polite ones — and a
- * message is written only in a task where its region already existed.
+ * **Each politeness level has its own queue.** Assistive technology may combine rapid
+ * updates to a live region. The controller writes one queued message per task to a region
+ * that already exists. Assertive messages can proceed while polite ones are queued.
  *
  * **One region per politeness receives messages.** The controller uses the
  * first authored target when present and a generated stand-in otherwise. It
@@ -323,13 +317,7 @@ export class AnnouncerController extends Controller<HTMLElement> {
     this.#announce(message, assertive, announcesAfterFocus(event));
   }
 
-  /**
-   * Queues `message` for its politeness and arms the drain.
-   *
-   * Queuing is what makes a burst audible: assistive tech announces the changes it
-   * observes, so several messages written into one region within a single task are
-   * one change and only the last is read.
-   */
+  /** Queues the message for its politeness level and schedules the next write. */
   #announce(text: string, assertive: boolean, afterFocus: boolean): void {
     const level: Level = assertive ? "assertive" : "polite";
     const announcement = { text, afterFocus: !assertive && afterFocus };
@@ -391,8 +379,7 @@ export class AnnouncerController extends Controller<HTMLElement> {
     }
 
     queue.shift();
-    // A non-positive `clearAfter` arms nothing below, so the region's pending
-    // timer is released here rather than by the arming that replaces it.
+    // Release the previous message's timer even when this message has no deadline.
     this.#regionTimers.clear(region);
     this.#messageText.write(region, message, undefined, true);
     this.#scheduleClear(region);
@@ -401,7 +388,8 @@ export class AnnouncerController extends Controller<HTMLElement> {
 
   /**
    * Clears the region after `clearAfter` ms if it still shows only the message this
-   * controller recorded there. A newer message re-arms the region's one timer.
+   * controller recorded there. A newer message re-arms the timer. A value of 0
+   * disables timed clearing. Negative values fall back to 1000 ms.
    *
    * @stimeoRuntimeOnly `clearAfter` is the delay of the one clearing timer this call arms.
    */

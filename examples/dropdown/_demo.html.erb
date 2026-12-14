@@ -15,8 +15,7 @@
   <%# The toggled menu. Starts hidden (closed).
       Each placeholder link closes the menu and prevents navigation so the event
       readout stays visible. Real destination links can omit :prevent.
-      (The links are inside the controller element, so an outside click won't close
-      it — wire it explicitly.) %>
+      The links are inside the controller, so clicking one needs an explicit close action. %>
   <ul class="dropdown__menu" data-stimeo--dropdown-target="menu" hidden>
     <li><a class="demo-menuitem" href="#profile"
       data-action="click->stimeo--dropdown#close:prevent"><%= t(

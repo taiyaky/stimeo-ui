@@ -12,7 +12,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * Tab / Shift+Tab cycling, initial focus, restore-on-release, Escape, the optional
  * background `inert`, the no-scroll-lock and no-auto-focus options, and teardown.
  */
-
 describe("FocusController", () => {
   let application: Application;
 

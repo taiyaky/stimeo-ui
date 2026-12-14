@@ -1,6 +1,6 @@
 import { sharedRegistry } from "./shared_registry";
 
-/**
+/*
  * Minimal id primitives for wiring ARIA relationships.
  *
  * Accessible relationships such as `aria-describedby`, `aria-errormessage`,

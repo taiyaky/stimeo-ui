@@ -12,7 +12,6 @@ import { tick } from "./helpers/timing";
  * Behavioral tests for {@link AccordionController}: per-header `aria-expanded`
  * toggling, independent (multiple-open) panels, and header focus navigation.
  */
-
 describe("AccordionController", () => {
   let application: Application;
 

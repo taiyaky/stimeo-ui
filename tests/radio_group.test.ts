@@ -15,7 +15,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * arrow navigation with selection-follows-focus, the hidden-field mirror, and the
  * `change` / `reconcile` notifications.
  */
-
 describe("RadioGroupController", () => {
   let application: Application;
 

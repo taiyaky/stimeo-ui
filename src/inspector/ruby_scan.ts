@@ -1,4 +1,4 @@
-/**
+/*
  * The lexical floor under the two scanners that read Ruby out of a Rails
  * template: the `data:` hash decoder and the ERB block matcher.
  *
@@ -54,12 +54,10 @@ const UNDECODED_ESCAPE = /[uxcCM0-7]/;
 /**
  * Reads the string literal opening at `start`.
  *
- * Interpolation (`#{…}` in a double-quoted string), an unterminated quote, and
- * an escape outside {@link ESCAPES} all make the result non-literal. Escapes
- * that *are* decoded keep the string literal but no longer verbatim, so its
- * source range is withheld rather than reported off-by-a-backslash. Single
- * quotes follow their own rule: only `\\` and `\'` are escapes there, every
- * other pair standing for the two characters it looks like.
+ * An unterminated string is non-literal. In double quotes, interpolation
+ * (`#{…}`) and escapes matched by {@link UNDECODED_ESCAPE} are also non-literal.
+ * Other escapes are decoded and make the result non-verbatim. Single quotes
+ * recognize only `\\` and `\'` and preserve both characters of other pairs.
  */
 export function readString(code: string, start: number): StringLiteral {
   const quote = code[start] as string;

@@ -1,4 +1,4 @@
-/**
+/*
  * Date helpers shared by the calendar-family controllers
  * (`calendar`, `date-range-picker`): local month grids, clamped month/year
  * navigation, bare ISO conversions and month-label formatting.

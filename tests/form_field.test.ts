@@ -12,7 +12,6 @@ import { tick } from "./helpers/timing";
  * substrate — `aria-describedby` composition, `aria-invalid`/`aria-errormessage`
  * toggling, the server-rendered-error reflection, and the `validate` event.
  */
-
 describe("FormFieldController", () => {
   let application: Application;
 

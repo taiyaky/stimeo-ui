@@ -1,7 +1,6 @@
 <%# Stick-to-bottom demo: the scrollable log follows new messages while you're at the
-    bottom, but holds and flags them if you've scrolled up. This catalog has no Action
-    Cable / Turbo Stream, so the Add button appends a <li> — exactly the mutation a Turbo
-    Stream broadcast would make — and the controller reacts. The jump button lives inside
+    bottom, but holds and flags them if you've scrolled up. The Add button appends a
+    list item locally to simulate a streamed message. The jump button lives inside
     the log (a descendant, wired with a plain data-action) and is declared as the hasNew
     target: it carries hidden here, and the controller shows it only while messages have
     arrived that the log did not follow. pin-on-connect starts the log at the bottom so the

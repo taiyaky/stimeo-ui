@@ -8,8 +8,8 @@ import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link ReadMoreController}: the borrowed Disclosure
+/*
+ * Behavioral tests for `ReadMoreController`: the borrowed Disclosure
  * convention (`aria-expanded` + `data-state`) and the overflow-detection that
  * hides the toggle when the text is not actually clamped.
  *

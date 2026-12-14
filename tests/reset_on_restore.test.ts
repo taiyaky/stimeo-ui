@@ -13,7 +13,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * mark that tells such a copy from server markup, the reset event, scope narrowing and
  * idempotency, and a live page that a reconnect, turbo:before-cache or a morph leaves alone.
  */
-
 describe("ResetOnRestoreController", () => {
   let application: Application;
 

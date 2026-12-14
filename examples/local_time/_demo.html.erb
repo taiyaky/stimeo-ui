@@ -3,7 +3,7 @@
     visible text into the viewer's locale and timezone via Intl.DateTimeFormat, leaving
     the datetime attribute (the screen-reader / SEO value) intact. The locale follows the
     page language and the timezone follows the browser, so the server can emit plain UTC
-    and stay cacheable. The last row clears the time style to show a date-only format. %>
+    and stay cacheable. The "starts" row leaves the time style empty to display only the date. %>
 <% rows = [
      { at: Time.utc(2026, 6, 8, 12, 30), key: "published", date: "medium", time: "short" },
      { at: Time.utc(2026, 1, 1, 9, 0), key: "released", date: "full", time: "short" },

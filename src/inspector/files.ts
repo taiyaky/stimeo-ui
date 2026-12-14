@@ -1,6 +1,6 @@
 import { extname } from "node:path";
 
-/**
+/*
  * Single source of truth for which files the Inspector checks. Shared by the
  * CLI's directory walk and the VS Code extension's document filter so a file
  * never gets diagnostics in one surface and a silent pass in the other.

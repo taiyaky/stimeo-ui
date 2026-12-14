@@ -1,9 +1,8 @@
 import type { HostSelector, StructureRules } from "./types";
 
 /**
- * The elements that can submit a form, and therefore own one structured label
- * pair. `input[type=image]` submits too, so it hosts a pair as legitimately as
- * a `<button>` does.
+ * Candidate submit controls. Use a button when the idle and busy labels
+ * are nested elements.
  */
 const SUBMIT_CONTROL_HOSTS: readonly HostSelector[] = [
   { tag: "button" },
@@ -62,11 +61,8 @@ export const structureRules: StructureRules = {
   "stimeo--avatar": {},
   "stimeo--breadcrumb": {
     requiredTargets: ["list"],
-    // Collapsing is opt-in, but incomplete without its whole set: the items go
-    // behind a disclosure, so a trail that marks `collapsible` and omits either
-    // half of it hides them with no control that can bring them back. The
-    // controller degrades safely (it simply never collapses), which is exactly
-    // why the author gets no signal without this rule.
+    // The trail stays expanded if the ellipsis or its trigger is missing.
+    // Report the missing target when the author has marked items as collapsible.
     conditionalTargets: [
       {
         whenPresent: "collapsible",

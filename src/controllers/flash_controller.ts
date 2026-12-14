@@ -455,7 +455,8 @@ export class FlashController extends Controller<HTMLElement> {
   }
 
   /**
-   * Arms a message's auto-dismiss; a non-positive `duration` means it never expires.
+   * Arms a message's auto-dismiss timer. A `duration` of 0 disables the timer.
+   * Negative values fall back to 5000 ms.
    * The timer waits out hover and focus when `pauseOnHover` is on, and runs on
    * regardless when it is off.
    *

@@ -5,8 +5,8 @@ import { expectNoA11yViolations } from "./helpers/a11y";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link ScrollRestoreController}: restore on connect,
+/*
+ * Behavioral tests for `ScrollRestoreController`: restore on connect,
  * rAF-coalesced save on scroll, `key`/`id` namespacing, per-axis tracking,
  * multi-instance isolation, and the synchronous flush + teardown on disconnect.
  *

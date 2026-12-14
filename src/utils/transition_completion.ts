@@ -152,9 +152,9 @@ export class TransitionCompletion {
   /**
    * Handles terminal events from the observed element only.
    *
-   * For explicit property lists, every declared positive-time property must
-   * settle. For `all`, no reliable property set exists, so an event can finish
-   * only after the computed maximum time; the safety timeout owns the usual path.
+   * Track active transitions when available. Otherwise wait for the explicit
+   * positive-time properties, or for the deadline when the list contains `all`.
+   * A fallback timer bounds the wait.
    */
   readonly #onTerminal = (event: Event): void => {
     if (event.target !== this.#element) return;

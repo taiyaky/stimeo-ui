@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildManifest } from "../../src/inspector/manifest";
 import { isCompatibleManifest, readManifestFile } from "../../src/inspector/manifest_io";
 
-/**
+/*
  * Tests for the manifest loader the CLI, the MCP server and the editor extension
  * share. The structural guard answers `false` for any parsed JSON value the
  * bundled engine cannot iterate, and never throws on one; the file reader turns

@@ -61,6 +61,28 @@ describe("CLI filesystem answers", () => {
     expect(loadExamplesIndex()).toEqual(index);
   });
 
+  it("reports the manifest read by the default loader even for zero checkable inputs", async () => {
+    const manifest = { packageVersion: "1.2.3", schemaVersion: 8, controllers: {} };
+    vi.spyOn(fs, "readFileSync").mockImplementation(((
+      ...args: Parameters<typeof fs.readFileSync>
+    ) =>
+      String(args[0]).endsWith(join("inspector", "manifest.json"))
+        ? JSON.stringify(manifest)
+        : realReadFileSync(...args)) as typeof fs.readFileSync);
+    const { runCli } = await freshCli();
+    const lines: string[] = [];
+    expect(runCli(["check", "--json", "package.json"], (line) => lines.push(line))).toBe(0);
+    expect(JSON.parse(lines.join("\n"))).toMatchObject({
+      ok: true,
+      checkedFiles: 0,
+      files: [],
+      inspection: {
+        manifest: { packageVersion: "1.2.3", schemaVersion: 8, source: "package-bundled" },
+        scope: { kind: "files", sources: [], announcerCheck: "run-scoped-hint" },
+      },
+    });
+  });
+
   it("refuses a bundled example index written for another format version", async () => {
     const foreign = EXAMPLES_SCHEMA_VERSION + 1;
     serveBundledIndex(JSON.stringify({ schemaVersion: foreign, examples: {} }));

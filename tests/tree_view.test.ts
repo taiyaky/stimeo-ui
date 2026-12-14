@@ -9,8 +9,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link TreeViewController}: visible-item navigation,
+/*
+ * Behavioral tests for `TreeViewController`: visible-item navigation,
  * expand/collapse and parent/child movement, Home/End, typeahead, single
  * selection, roving tabindex, the `select`/`toggle` events, plus the lifecycle
  * (disconnect teardown / reconnect) and edge contracts — boundaries, nested

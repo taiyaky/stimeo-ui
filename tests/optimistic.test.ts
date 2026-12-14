@@ -11,7 +11,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * optimistic toggle (marker-tracked), commit on success, exact rollback on
  * failure, authored-state respect, cache-restore revert, and teardown.
  */
-
 describe("OptimisticController", () => {
   let application: Application;
 
@@ -538,9 +537,7 @@ describe("OptimisticController", () => {
       const instance = controller() as OptimisticController;
       instance.disconnect();
       instance.connect();
-      // Asserted synchronously: the subject is what `connect()` does on the
-      // reconnect half of a move. Yielding here hands the element to a second
-      // controller instance, which is a first connect and rewinds by contract.
+      // Check the same instance synchronously before any pending tasks run.
       expect(form().getAttribute("data-optimistic")).toBe("true");
       expect(form().getAttribute("aria-busy")).toBe("true");
       expect(on().hidden).toBe(false);

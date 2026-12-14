@@ -11,8 +11,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { delay, flushMicrotasks } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link SortableController} driven through the real
+/*
+ * Behavioral tests for `SortableController` driven through the real
  * composition (`stimeo--pointer-drag` on the items, `stimeo--roving` on the
  * list): keyboard grab → step → drop/cancel with shared-announcer messages,
  * pointer midpoint-crossing reorder (stubbed geometry — the branch logic; the

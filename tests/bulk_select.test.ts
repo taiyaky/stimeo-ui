@@ -14,7 +14,6 @@ import { tick } from "./helpers/timing";
  * Value changes, Turbo-idempotent connect, the announcement hook, focus handling,
  * and teardown.
  */
-
 describe("BulkSelectController", () => {
   let application: Application;
 

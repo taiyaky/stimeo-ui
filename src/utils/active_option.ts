@@ -1,4 +1,4 @@
-/**
+/*
  * Reflects a single **active option** across an option set, writing only where
  * the value actually changes.
  *

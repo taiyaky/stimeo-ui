@@ -54,7 +54,7 @@ describe("NumberValueReader", () => {
     expect(warn).toHaveBeenCalledTimes(4);
   });
 
-  it("keeps a bounded history by Value and preserves it across a same-instance reconnect", () => {
+  it("keeps a bounded warning history per Value while the same reader is reused", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const reader = new NumberValueReader();
     const controller = owner();

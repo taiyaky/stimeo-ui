@@ -33,7 +33,6 @@ afterEach(() => {
  * screen-reader-span sync (including late targets), the `change` event with its
  * `null` clear transition, and `reconcile` for a value the page moved.
  */
-
 describe("CurrencyInputController", () => {
   let application: Application;
 

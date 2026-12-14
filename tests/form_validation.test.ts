@@ -8,8 +8,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link FormValidationController}: the timing layer that
+/*
+ * Behavioral tests for `FormValidationController`: the timing layer that
  * drives native constraint validation and routes each control's
  * `validationMessage` into its `stimeo--form-field` outlet. The per-field ARIA
  * wiring is owned by `stimeo--form-field`, so these tests assert that the

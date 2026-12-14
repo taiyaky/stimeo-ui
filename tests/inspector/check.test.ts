@@ -1789,7 +1789,7 @@ describe("checkSource", () => {
       });
 
       expect(only(menubar, "forbidden-aria")?.message).toBe(
-        'aria-busy on the "menu" target of "stimeo--menubar" contradicts the markup around it.',
+        'aria-busy on the "menu" target of "stimeo--menubar" may conflict with the surrounding markup.',
       );
       expect(
         only(
@@ -1798,7 +1798,7 @@ describe("checkSource", () => {
           onScope,
         )?.message,
       ).toBe(
-        'aria-pressed on the scope element of "stimeo--switch" contradicts the markup around it.',
+        'aria-pressed on the scope element of "stimeo--switch" may conflict with the surrounding markup.',
       );
     });
 
@@ -1921,6 +1921,25 @@ describe("checkSource", () => {
       expect(invalid?.message).toContain('Expected "dialog"');
       // The attribute exists, so the fix points at the value, not "Add …".
       expect(invalid?.suggestion).toBe('Set role to "dialog".');
+    });
+
+    it.each([
+      '"<%= dialog_role %>"',
+      "'alert<%= suffix %>'",
+      "<%= dialog_role %>",
+      "alert<%= suffix %>",
+      "<%= prefix %>panel",
+    ])("preserves the ERB in role=%s and fixes the static aria-modal", (role) => {
+      const source = validDialog
+        .replace('role="dialog"', `role=${role}`)
+        .replace('aria-modal="true"', 'aria-modal="wrong"');
+      const start = source.indexOf("wrong");
+      expect(checkSource(source, manifest)).toEqual([
+        expect.objectContaining({
+          code: "invalid-aria-value",
+          fix: expect.objectContaining({ start, end: start + "wrong".length, text: "true" }),
+        }),
+      ]);
     });
 
     it("flags each tab target missing its role", () => {
@@ -3062,7 +3081,9 @@ describe("checkSource", () => {
         // declaration from a menu still streaming its items in.
         expect(forbidden[0]?.severity).toBe("warning");
         expect(forbidden[0]?.message).toContain("aria-busy");
-        expect(forbidden[0]?.suggestion).toContain("Drop aria-busy");
+        expect(forbidden[0]?.suggestion).toBe(
+          "If the menu has finished loading, remove aria-busy. Keep it while more items are being added.",
+        );
       });
 
       it("stays silent for the value that is not forbidden", () => {

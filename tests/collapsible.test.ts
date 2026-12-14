@@ -18,7 +18,6 @@ import { tick } from "./helpers/timing";
  * synchronously. Transition-specific cases stub the complete computed
  * property/duration/delay tuple.
  */
-
 describe("CollapsibleController", () => {
   let application: Application;
 

@@ -4,11 +4,8 @@
     Completion is handed to the shared stimeo--announcer your app seats once, in its
     layout — aria-valuenow is state a reader can query, not a notification, so reaching
     the end is the one thing read out.
-    The control buttons sit outside the progressbar (a progressbar must not contain
-    interactive children), so they can't drive it through a Stimulus data-action —
-    that only binds inside the controller's own element. Instead they dispatch the
-    progress:set CustomEvent the controller listens for (see demo.js), the same
-    contract a consumer would use to update progress from elsewhere. %>
+    The control buttons sit beside the progressbar. demo.js dispatches progress:set
+    on the progressbar, whose data-action binding calls setValue. %>
 <div class="progress-demo">
   <div
     class="progress"

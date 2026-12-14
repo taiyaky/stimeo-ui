@@ -15,7 +15,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * inert content guard, focus retreat and restore, the min-duration floor, the
  * error safety net, idempotent start, teardown, and a load across Turbo's cache.
  */
-
 describe("FrameLoadingController", () => {
   let application: Application;
 

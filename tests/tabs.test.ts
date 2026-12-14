@@ -12,7 +12,6 @@ import { tick } from "./helpers/timing";
  * Behavioral tests for {@link TabsController}: `aria-selected`, roving
  * `tabindex`, panel visibility, and automatic-activation arrow navigation.
  */
-
 describe("TabsController", () => {
   let application: Application;
 

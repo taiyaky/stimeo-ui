@@ -1,4 +1,4 @@
-/**
+/*
  * Construction of `Intl` formatters for the controllers that take a locale, and
  * the options that go with it, from a declaration.
  *

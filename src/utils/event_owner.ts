@@ -1,4 +1,4 @@
-/**
+/*
  * Resolves which of a controller's elements owns a node.
  *
  * A delegated listener hears events from a whole subtree, so the handler's first
@@ -22,8 +22,8 @@
  * nested instances of itself decides that first (by comparing the closest
  * annotated ancestor) and passes the candidates it owns.
  *
- * Candidates can nest, and then more than one holds the node: {@link ownerIndex}
- * and {@link ownerOf} answer the first one listed, {@link ownersOf} all of them.
+ * Candidates can nest, and then more than one holds the node: `ownerIndex`
+ * and `ownerOf` answer the first one listed, `ownersOf` all of them.
  */
 
 /**

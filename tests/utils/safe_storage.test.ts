@@ -5,7 +5,7 @@ import {
   writeLocalStorage,
 } from "../../src/utils/safe_storage";
 
-/**
+/*
  * Unit tests for guarded localStorage reads, writes, and removals. An unavailable
  * store is distinguishable from an unset key, and no browser exception escapes.
  */

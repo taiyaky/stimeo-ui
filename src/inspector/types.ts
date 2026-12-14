@@ -1,5 +1,5 @@
 import type { NumberBounds } from "../utils/number_bounds";
-/**
+/*
  * Shared types for the Stimeo Inspector CLI (`stimeo check`).
  *
  * The Inspector statically checks HTML/ERB against a *manifest* describing the
@@ -588,25 +588,9 @@ export interface CardinalityRule {
 }
 
 /**
- * An attribute that must **not** be present in a given configuration
- * (stage 3): authoring any of {@link attrs} on the {@link target} element —
- * with one of {@link values}, when given — contradicts the markup around it.
- *
- * Three families speak about an attribute the author might write, and the
- * difference is *why* it should go:
- *
- * - {@link A11yRequirement} — it is missing and the pattern needs it.
- * - {@link ManagedAriaRule} — the **controller** recomputes it, so any authored
- *   value is dead weight in every state.
- * - This rule — the author legitimately owns the attribute, and it is even
- *   required in the *other* configuration; here it simply states something the
- *   surrounding markup contradicts.
- *
- * Reported as a **warning**, not an error, and deliberately so: a static reader
- * sees one file at one instant, and cannot separate a stale declaration from a
- * genuine in-progress one (a menu whose items stream in a chunk at a time is
- * correctly busy *with* items present). The markup may be lying; the page still
- * works either way.
+ * Warns when a target's contents suggest an authored attribute may be stale.
+ * For example, a menu with items can remain busy while more items are loading.
+ * The application knows when the update finishes.
  */
 export interface ForbiddenAriaRule {
   /**
@@ -614,15 +598,11 @@ export interface ForbiddenAriaRule {
    * controller's own scope element.
    */
   readonly target: string;
-  /** Attribute names that must not be present. */
+  /** Attribute names to flag when the rule matches. */
   readonly attrs: readonly string[];
-  /** Restricts the rule to these values; omit to forbid the attribute outright. */
+  /** Restricts the rule to these values. Omit to check for presence alone. */
   readonly values?: readonly string[];
-  /**
-   * Restricts the rule to elements holding a given number of a target. Without
-   * a condition the rule would forbid the attribute unconditionally, which is
-   * {@link ManagedAriaRule}'s job — so in practice every rule here carries one.
-   */
+  /** Restricts the rule to elements holding a given number of a target. */
   readonly whenContains?: ContentCondition;
   /** Human-readable fix suggestion shown by the CLI (stage 4). */
   readonly suggestion: string;
@@ -1055,6 +1035,30 @@ export interface FileReport {
   readonly diagnostics: readonly Diagnostic[];
 }
 
+/** Runtime evidence that a source inspection cannot collect. */
+export const NOT_EVALUATED = [
+  "dynamic-erb-output",
+  "rendered-dom",
+  "keyboard-and-focus",
+  "real-screen-reader",
+  "served-js",
+] as const;
+
+export type ManifestSource = "package-bundled" | "provided";
+
+/** The manifest and actual inputs of a static check, including diagnostic-free sources. */
+export interface CheckInspection {
+  readonly manifest: Pick<Manifest, "packageVersion" | "schemaVersion"> & {
+    readonly source: ManifestSource;
+  };
+  readonly scope: {
+    readonly kind: "files" | "snippet";
+    readonly sources: readonly string[];
+    readonly announcerCheck: "run-scoped-hint" | "not-run";
+  };
+  readonly notEvaluated: readonly (typeof NOT_EVALUATED)[number][];
+}
+
 /**
  * Machine-readable result of `stimeo check --json`: the structured counterpart
  * of the human report, for editor tooling and CI. `files` lists only sources
@@ -1072,4 +1076,6 @@ export interface CheckReport {
   readonly warningCount: number;
   /** Per-file reports, limited to files that produced at least one diagnostic. */
   readonly files: readonly FileReport[];
+  /** Present on CLI/MCP inspections; absent from a diagnostic-only summary or an older report. */
+  readonly inspection?: CheckInspection;
 }

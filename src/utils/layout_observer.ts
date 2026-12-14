@@ -1,14 +1,12 @@
-/**
+/*
  * Unified layout observation for Stimeo controllers.
  *
  * Widgets whose output is measured — an overflow boundary, a masonry column count,
  * an autosized textarea — have three sources that move the layout under them: their
- * *own* box changing — via {@link ResizeObserver} — the *viewport* changing — via the
- * `window` `resize` event — and a descendant *resource settling*, because an image or
- * a frame reports a height of zero until it has loaded. Wiring those three by hand in
- * every controller risks leaked listeners on `disconnect()`. {@link LayoutObserver}
- * owns all three behind one callback and one
- * {@link LayoutObserver.disconnect | disconnect()} that releases everything.
+ * *own* box changing — via `ResizeObserver` — the *viewport* changing — via the
+ * `window` `resize` event — and a descendant *resource settling*. A loading image
+ * or frame can change the measured layout. `LayoutObserver` reports all
+ * three through one callback and releases them with `LayoutObserver.disconnect`.
  *
  * Behavior only: the helper reports *that* layout changed; it never reads or
  * writes styles. Consumers decide what to recompute.
@@ -108,10 +106,8 @@ export class LayoutObserver {
   }
 
   /**
-   * Starts reporting a `load` from anywhere inside `container` — an image or a
-   * frame settling changes the box it sits in, and it measures as zero high until
-   * then. `load` does not bubble, so the subscription is a capture-phase listener
-   * on the container itself and nothing the caller spells.
+   * Reports descendant loads that can change the layout of `container`.
+   * The listener uses capture because `load` does not bubble.
    *
    * **One container at a time.** A further call moves the observation, so a widget
    * whose content element is swapped at runtime releases the element it let go by

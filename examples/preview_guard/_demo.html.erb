@@ -1,8 +1,6 @@
-<%# Preview-guard demo: data-turbo-preview is a Turbo-internal attribute, so this catalog
-    has no real preview to show. demo.js toggles it on <html> for ~1.5s to reproduce a
-    preview window — exactly what Turbo does on a back/restore visit. The balance declares a
-    placeholder, so it swaps to —; the timestamp declares none, so it goes invisible with its
-    box kept. The library only watches the attribute and reflects data-preview-hidden. %>
+<%# demo.js sets data-turbo-preview on <html> for 1.5 seconds to simulate a cached
+    preview during a Turbo application visit. While the preview is visible, the guard
+    replaces the balance with its placeholder (—) and hides the timestamp in place. %>
 <div class="preview-guard-demo">
   <button type="button" class="demo-trigger" data-preview-guard-demo-toggle>
     <%= t("components.preview_guard.demo.toggle") %>

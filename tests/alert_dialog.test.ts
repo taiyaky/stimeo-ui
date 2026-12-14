@@ -14,7 +14,6 @@ import { tick } from "./helpers/timing";
  * contract — initial focus on the least-destructive action, focus trap, no
  * backdrop close, and confirm/cancel events (cancel tagged user vs. escape).
  */
-
 describe("AlertDialogController", () => {
   let application: Application;
 

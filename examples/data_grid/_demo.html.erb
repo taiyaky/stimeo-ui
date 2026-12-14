@@ -3,58 +3,67 @@
     aria-selected, and moves between cells with the arrow keys via roving. Actually
     sorting/rendering the data is the consumer's job (here demo.js), in response to
     stimeo--data-grid:sort. %>
-<table
-  class="data-grid"
-  data-controller="stimeo--data-grid"
-  role="grid"
-  aria-label="<%= t("components.data_grid.demo.label") %>"
-  data-stimeo--data-grid-selection-value="single"
-  data-stimeo--data-grid-name-value="user_id">
-  <%# The container the selected rows' data-value are generated into as hidden
-      inputs; both the container and the values are optional. A caption keeps the
-      container inside the table's content model. %>
-  <caption class="visually-hidden"><div data-stimeo--data-grid-target="fields"></div></caption>
-  <thead>
-    <tr role="row">
-      <% t("components.data_grid.demo.columns").each do |column| %>
-        <th
-          role="columnheader"
-          aria-sort="none"
-          tabindex="-1"
-          scope="col"
-          data-stimeo--data-grid-target="columnHeader"
-          data-action="click->stimeo--data-grid#sort keydown->stimeo--data-grid#onKeydown">
-          <%= column %>
-        </th>
-      <% end %>
-    </tr>
-  </thead>
-  <tbody>
-    <%# data-value is the record id the selection submits — a number, not copy, so
-        it is derived from the row order rather than localized. A row without one
-        submits nothing. %>
-    <% t("components.data_grid.demo.rows").each_with_index do |cells, row_index| %>
-      <tr role="row" aria-selected="false" data-value="<%= row_index + 1 %>"
-          data-stimeo--data-grid-target="row">
-        <% cells.each_with_index do |cell, i| %>
-          <td
-            role="gridcell"
-            tabindex="<%= i.zero? ? 0 : -1 %>"
-            data-stimeo--data-grid-target="cell"
-            data-action="keydown->stimeo--data-grid#onKeydown">
-            <%= cell %>
-          </td>
+<div role="group" data-stimeo--data-grid-group>
+  <table
+    class="data-grid"
+    data-controller="stimeo--data-grid"
+    role="grid"
+    aria-label="<%= t("components.data_grid.demo.label") %>"
+    data-stimeo--data-grid-selection-value="single"
+    data-stimeo--data-grid-name-value="user_id">
+    <%# The container the selected rows' data-value are generated into as hidden
+        inputs; both the container and the values are optional. A caption keeps the
+        container inside the table's content model. %>
+    <caption class="visually-hidden">
+      <div data-stimeo--data-grid-target="fields"></div>
+      <span hidden id="team-row-selected" data-stimeo--data-grid-target="selectedLabel">
+        <%= t("components.data_grid.demo.row_selected") %>
+      </span>
+      <span hidden data-stimeo--data-grid-target="deselectedLabel">
+        <%= t("components.data_grid.demo.row_deselected") %>
+      </span>
+    </caption>
+    <thead>
+      <tr role="row">
+        <% t("components.data_grid.demo.columns").each do |column| %>
+          <th
+            role="columnheader"
+            aria-sort="none"
+            tabindex="-1"
+            scope="col"
+            data-stimeo--data-grid-target="columnHeader"
+            data-action="click->stimeo--data-grid#sort keydown->stimeo--data-grid#onKeydown">
+            <%= column %>
+          </th>
         <% end %>
       </tr>
-    <% end %>
-  </tbody>
-</table>
-<p
-  class="data-grid__status"
-  data-data-grid-status
-  data-selected-template="<%= t("components.data_grid.demo.selected_template") %>"
-  data-empty-text="<%= t("components.data_grid.demo.selected_empty") %>"
-  aria-live="polite"></p>
+    </thead>
+    <tbody>
+      <%# data-value is the record id the selection submits — a number, not copy, so
+          it is derived from the row order rather than localized. A row without one
+          submits nothing. %>
+      <% t("components.data_grid.demo.rows").each_with_index do |cells, row_index| %>
+        <tr role="row" aria-selected="false" data-value="<%= row_index + 1 %>"
+            data-stimeo--data-grid-target="row">
+          <% cells.each_with_index do |cell, i| %>
+            <td
+              role="gridcell"
+              tabindex="<%= i.zero? ? 0 : -1 %>"
+              data-stimeo--data-grid-target="cell"
+              data-action="keydown->stimeo--data-grid#onKeydown">
+              <%= cell %>
+            </td>
+          <% end %>
+        </tr>
+      <% end %>
+    </tbody>
+  </table>
+  <p
+    class="data-grid__status"
+    data-data-grid-status
+    data-selected-template="<%= t("components.data_grid.demo.selected_template") %>"
+    data-empty-text="<%= t("components.data_grid.demo.selected_empty") %>"></p>
+</div>
 
 <%# Readout: what the component just reported. Purely visual — the component
     already announces what a screen reader needs, so this line is aria-hidden to

@@ -1,7 +1,7 @@
 import type { AxeResults, Result, RunOptions } from "axe-core";
 import { axe } from "vitest-axe";
 
-/**
+/*
  * A11y audit helper (machine-detectable violations) for happy-dom tests.
  *
  * Wraps `axe-core` (via `vitest-axe`) so every controller suite can assert the

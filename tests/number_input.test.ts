@@ -20,7 +20,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * Home/End, bound-disabled buttons, focus retention, the `change` event, and the
  * `reconcile` event for a number the page moves.
  */
-
 describe("NumberInputController", () => {
   let application: Application;
 

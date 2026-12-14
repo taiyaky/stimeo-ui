@@ -15,7 +15,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * optional focusable/value-bearing variant — `aria-valuenow` sync and
  * arrow-key adjustment on the axis the orientation selects.
  */
-
 describe("SeparatorController", () => {
   let application: Application;
 

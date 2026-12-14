@@ -32,7 +32,11 @@ if (argv[0] === "mcp") {
       write: (line) => {
         process.stdout.write(`${line}\n`);
       },
-      load: () => ({ manifest: loadManifest(), examples: loadExamplesIndex() }),
+      load: () => ({
+        manifest: loadManifest(),
+        manifestSource: "package-bundled",
+        examples: loadExamplesIndex(),
+      }),
       logError: (message) => {
         process.stderr.write(`stimeo mcp: ${message}\n`);
       },

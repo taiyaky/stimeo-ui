@@ -1,10 +1,9 @@
 <%# Markup for the step-indicator (read-only progress) demo.
     The library holds the current position, sets data-state on each li, sets
     aria-current="step" on the current li, and updates the progress CSS variable
-    (--stimeo--step-indicator-ratio). The steps themselves aren't interactive, so the
-    position is moved from the outside: a stepper sits inside and dispatches
-    stimeo--stepper:change with { index, previous, total, step }, which the indicator
-    receives through setIndex. No consumer JS is involved. %>
+    (--stimeo--step-indicator-ratio). The surrounding stepper dispatches
+    stimeo--stepper:change. The indicator listens on window and passes the event to
+    setIndex to follow the stepper's position. %>
 <div class="step-indicator-demo" data-controller="stimeo--stepper"
      data-stimeo--stepper-index-value="1">
   <%# --steps lets the CSS put the track between the first and last dot centres:

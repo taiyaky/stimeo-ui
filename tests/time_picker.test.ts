@@ -14,7 +14,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
  * entry, 12-hour meridiem handling, the composed `HH:MM[:SS]` field, and the
  * `change` event.
  */
-
 describe("TimePickerController", () => {
   let application: Application;
 

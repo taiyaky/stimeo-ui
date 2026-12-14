@@ -5,8 +5,8 @@ import { query } from "./helpers/dom";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for the opt-in {@link AnchoredController}.
+/*
+ * Behavioral tests for the opt-in `AnchoredController`.
  *
  * `@floating-ui/dom` is mocked (happy-dom cannot model layout), so these assert
  * the controller's *contract* deterministically: it attaches tracking when
@@ -122,8 +122,7 @@ describe("AnchoredController", () => {
   });
 
   it("stays inert (no attach, no throw) when the targets are missing", async () => {
-    // active defaults to true, but with neither anchor nor floating there is nothing
-    // to position — #attach guards on the targets and creates no observer.
+    // Tracking starts only when both targets are present, including when active is true.
     document.body.innerHTML = '<div id="root" data-controller="stimeo--anchored"></div>';
     application = Application.start();
     application.register("stimeo--anchored", AnchoredController);
@@ -250,6 +249,7 @@ describe("AnchoredController", () => {
   });
 
   it.each([
+    ["offset", "8"],
     ["flip", "false"],
     ["padding", "6"],
     ["strategy", "fixed"],
@@ -299,12 +299,18 @@ describe("AnchoredController", () => {
     await mount();
     const root = query("#root");
     const floating = query("#floating");
+    let finish!: (result: PositionDetail) => void;
+    computePosition.mockReturnValueOnce(
+      new Promise<PositionDetail>((resolve) => {
+        finish = resolve;
+      }),
+    );
     const seen: unknown[] = [];
     root.addEventListener("stimeo--anchored:position", (event) => seen.push(event));
-    const call = autoUpdate.mock.calls.at(-1) as unknown[];
-    (call[2] as () => void)();
+    await runUpdate();
     root.remove();
     await tick();
+    finish({ x: 99, y: 88, placement: "left" });
     await tick();
 
     // The cleanup stops future updates but cannot cancel one already computing,
@@ -312,6 +318,9 @@ describe("AnchoredController", () => {
     expect(cleanup).toHaveBeenCalledTimes(1);
     expect(seen).toEqual([]);
     expect(floating.hasAttribute("data-anchored-placement")).toBe(false);
+    expect(floating.style.position).toBe("");
+    expect(floating.style.left).toBe("");
+    expect(floating.style.top).toBe("");
   });
 
   it("drops a pass from an attach that was superseded on the same elements", async () => {
@@ -326,17 +335,23 @@ describe("AnchoredController", () => {
     const call = autoUpdate.mock.calls[0] as unknown[];
     (call[2] as () => void)(); // a pass is now in flight against the first attach
 
-    await setValue("offset", "0"); // re-attaches against the very same pair
+    await setValue("strategy", "fixed"); // re-attaches against the very same pair
 
-    const seen: unknown[] = [];
-    query("#root").addEventListener("stimeo--anchored:position", (event) => seen.push(event));
+    const seen = vi.fn();
+    query("#root").addEventListener("stimeo--anchored:position", seen);
+    await runUpdate();
+    expect(seen).toHaveBeenCalledTimes(1);
     landStale({ x: 99, y: 88, placement: "left", strategy: "absolute" });
     await tick();
 
     // Neither element changed, so only the attach's own identity separates the
     // superseded pass from the live one.
-    expect(seen).toEqual([]);
-    expect(query("#floating").getAttribute("data-anchored-placement")).toBeNull();
+    const floating = query("#floating");
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(floating.getAttribute("data-anchored-placement")).toBe("top-start");
+    expect(floating.style.position).toBe("fixed");
+    expect(floating.style.left).toBe("12px");
+    expect(floating.style.top).toBe("34px");
   });
 
   it("falls back to the default placement when the declaration is not one", async () => {

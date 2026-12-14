@@ -14,7 +14,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * announcement of the ready transition, survival across an in-page move, and
  * teardown on a real detach.
  */
-
 describe("SkeletonController", () => {
   let application: Application;
 

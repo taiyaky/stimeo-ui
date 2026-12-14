@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link BreadcrumbController}: overflow-driven collapsing
+/*
+ * Behavioral tests for `BreadcrumbController`: overflow-driven collapsing
  * of the author-marked middle items, the disclosure toggle (`aria-expanded` +
  * `hidden`), reset-on-fit, focus rescue, DOM-restored state on reconnect, the
  * `toggle` event, and resize/mutation teardown.

@@ -10,9 +10,7 @@ import { TransientHooks } from "../utils/transient_hooks";
 const TRANSIENT = new TransientHooks({ attributes: ["data-dirty"] });
 
 type VisitDecision =
-  | { readonly kind: "block" }
-  | { readonly kind: "confirm"; readonly message: string }
-  | null;
+  { readonly kind: "block" } | { readonly kind: "confirm"; readonly message: string } | null;
 
 interface VisitParticipant {
   readonly form: HTMLFormElement;

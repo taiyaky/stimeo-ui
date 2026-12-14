@@ -9,7 +9,7 @@ import { TARGET_SWAPS } from "./helpers/modal_stack";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
+/*
  * A modal opened over another modal it is not nested in: the page's one confirm bridge
  * at the end of `<body>`, asked by Turbo from inside an open dialog, and the command
  * palette opened with its hotkey over that dialog. The upper modal's content is not

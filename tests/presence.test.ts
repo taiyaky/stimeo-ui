@@ -25,7 +25,6 @@ import { delay } from "./helpers/timing";
  * the subscription lifecycle by calling `connected` / `disconnected` /
  * `rejected`.
  */
-
 describe("PresenceController", () => {
   let application: Application;
   let createdWith: Record<string, unknown> | string | null = null;

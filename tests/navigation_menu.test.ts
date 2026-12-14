@@ -10,8 +10,8 @@ import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link NavigationMenuController}: the APG disclosure
+/*
+ * Behavioral tests for `NavigationMenuController`: the APG disclosure
  * navigation — single-open panels, Escape/outside-click/focus-leave dismissal,
  * arrow movement between triggers (keeping Tab order), opt-in hover open, and
  * the optional `hoverArea` wrapper that widens the hover region (top-level

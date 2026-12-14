@@ -1,16 +1,16 @@
 import { checkSource, didYouMean } from "../check";
-import { buildCheckReport, sortedControllerEntries } from "../cli";
+import { buildInspectionReport, sortedControllerEntries } from "../cli";
 import type { ExamplesIndex } from "../examples";
-import type { CheckReport, ControllerManifest, Manifest } from "../types";
-import { DIAGNOSTIC_CODES } from "../types";
+import type { CheckReport, ControllerManifest, Manifest, ManifestSource } from "../types";
+import { DIAGNOSTIC_CODES, NOT_EVALUATED } from "../types";
 
-/**
+/*
  * Tool definitions and pure handlers for the `stimeo mcp` server.
  *
- * Each MCP tool wraps an existing pure engine function ({@link checkSource},
- * {@link buildCheckReport}, manifest lookups) so the server, the CLI, and the
+ * Each MCP tool wraps an existing pure engine function (`checkSource`,
+ * `buildInspectionReport`, manifest lookups) so the server, the CLI, and the
  * editor integration reach the same verdict from one engine. Each handler takes
- * `args` plus the slice of {@link ToolContext} it needs (the manifest, the
+ * `args` plus the slice of `ToolContext` it needs (the manifest, the
  * example index, or both) and returns a plain JSON-serializable object; the
  * handlers perform no I/O, so they are unit-tested directly without a
  * protocol round-trip.
@@ -29,6 +29,7 @@ export type ToolName = "stimeo_check" | "stimeo_catalog" | "stimeo_controller" |
  */
 export interface ToolContext {
   readonly manifest: Manifest;
+  readonly manifestSource?: ManifestSource;
   readonly examples: ExamplesIndex;
 }
 
@@ -100,6 +101,38 @@ const CHECK_REPORT_SCHEMA: ToolOutputSchema = {
     checkedFiles: { type: "integer" },
     errorCount: { type: "integer" },
     warningCount: { type: "integer" },
+    inspection: {
+      type: "object",
+      properties: {
+        manifest: {
+          type: "object",
+          properties: {
+            packageVersion: { type: "string" },
+            schemaVersion: { type: "integer" },
+            source: { type: "string", enum: ["package-bundled", "provided"] },
+          },
+          required: ["packageVersion", "schemaVersion", "source"],
+        },
+        scope: {
+          type: "object",
+          properties: {
+            kind: { type: "string", const: "snippet" },
+            sources: {
+              ...STRING_ARRAY,
+              description: "Display label for the supplied string; no file was read.",
+            },
+            announcerCheck: { type: "string", const: "not-run" },
+          },
+          required: ["kind", "sources", "announcerCheck"],
+        },
+        notEvaluated: {
+          type: "array",
+          items: { type: "string", enum: NOT_EVALUATED },
+          description: "Outside this static check, even when there are no diagnostics.",
+        },
+      },
+      required: ["manifest", "scope", "notEvaluated"],
+    },
     files: {
       type: "array",
       description: "Only files that produced at least one diagnostic.",
@@ -113,7 +146,7 @@ const CHECK_REPORT_SCHEMA: ToolOutputSchema = {
       },
     },
   },
-  required: ["ok", "checkedFiles", "errorCount", "warningCount", "files"],
+  required: ["ok", "checkedFiles", "errorCount", "warningCount", "files", "inspection"],
 };
 
 /** JSON Schema for the `stimeo_catalog` result (mirrors {@link CatalogResult}). */
@@ -760,7 +793,7 @@ export const TOOL_DESCRIPTORS: readonly ToolDescriptor[] = [
       "keyboard-focusability prerequisites, incompatible interactive hosts, and misaligned " +
       "cross-controller composition values — each with a fix suggestion when available. " +
       "Call this to validate any Rails view, ERB template, or HTML you write or edit with " +
-      "these components, before finalizing it; ok=true means no errors.",
+      "these components. ok=true means zero static errors; inspect remaining warnings, the manifest, and scope. Use the CLI with layouts for the run-wide announcer hint.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -896,11 +929,20 @@ function optionalString(record: Record<string, unknown>, key: string): string | 
  * diagnostics into a {@link CheckReport}, exactly like `stimeo check --json`
  * does for files on disk.
  */
-export function runCheckTool(manifest: Manifest, args: unknown): CheckReport {
+export function runCheckTool(
+  manifest: Manifest,
+  args: unknown,
+  manifestSource: ManifestSource = "provided",
+): CheckReport {
   const record = asArgsRecord(args, ["source", "filename"]);
   const source = requireString(record, "source");
   const filename = optionalString(record, "filename") ?? DEFAULT_CHECK_FILENAME;
-  return buildCheckReport([{ file: filename, diagnostics: checkSource(source, manifest) }], 1);
+  return buildInspectionReport(
+    [{ file: filename, diagnostics: checkSource(source, manifest) }],
+    manifest,
+    manifestSource,
+    "snippet",
+  );
 }
 
 /** `stimeo_catalog`: the API surface of every controller, sorted by identifier. */
@@ -981,7 +1023,7 @@ export function runExampleTool(examples: ExamplesIndex, args: unknown): ExampleR
 export function callTool(context: ToolContext, name: string, args: unknown): unknown {
   switch (name) {
     case "stimeo_check":
-      return runCheckTool(context.manifest, args);
+      return runCheckTool(context.manifest, args, context.manifestSource);
     case "stimeo_catalog":
       asArgsRecord(args, []);
       return runCatalogTool(context.manifest);

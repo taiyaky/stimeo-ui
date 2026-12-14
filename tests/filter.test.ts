@@ -13,7 +13,6 @@ import { tick } from "./helpers/timing";
  * syncing, the change event payload and when it is reported, machine a11y, and
  * disconnect teardown.
  */
-
 describe("FilterController", () => {
   let application: Application;
 

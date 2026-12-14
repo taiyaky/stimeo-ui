@@ -1,7 +1,6 @@
-<%# typing-indicator: the state lives on the server stream, not in client memory.
-    Typing in the composer broadcasts a throttled signal through TypingChannel;
-    every OTHER client shows "X is typing…" in the visible status slot and clears
-    it automatically after silence. Own echoes are suppressed by design, so open
+<%# Typing in the composer broadcasts a throttled signal through TypingChannel.
+    Each client tracks the other active typers and expires their names locally
+    when their signals stop. The controller ignores its own echoes, so open
     this page in a second tab to see the indicator. The guest name is randomized
     per render so each tab is a distinct "user" (a real app passes
     current_user.name). The data-one/data-many templates keep the visible copy

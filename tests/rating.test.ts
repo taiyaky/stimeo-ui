@@ -8,8 +8,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link RatingController}: DOM-ordered ordinal values,
+/*
+ * Behavioral tests for `RatingController`: DOM-ordered ordinal values,
  * APG Radio Group state, roving focus, preview, readonly ownership, dynamic
  * reconciliation, exact events, and Turbo-safe teardown.
  */

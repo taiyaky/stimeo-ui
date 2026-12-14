@@ -1,4 +1,4 @@
-/**
+/*
  * Shared keyboard helpers for tests.
  *
  * The rule they exist to make cheap: a keyboard test focuses the element

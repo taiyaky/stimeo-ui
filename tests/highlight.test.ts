@@ -6,8 +6,8 @@ import { query } from "./helpers/dom";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { installRecyclingTimers, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link HighlightController}, driven by a mocked clock: the
+/*
+ * Behavioral tests for `HighlightController`, driven by a mocked clock: the
  * self-highlight on connect, the timed removal, the start / end events, container
  * mode highlighting added children via a MutationObserver, reduced-motion
  * suppression, and observer / timer teardown.

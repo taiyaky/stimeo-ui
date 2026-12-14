@@ -13,9 +13,9 @@
     <%= t("components.alert_dialog.demo.open_button") %>
   </button>
 
-  <%# A live region that announces the latest response; demo.js reflects confirm / cancel.
-      For bilingual support the copy is resolved with I18n server-side and passed via
-      data-* attributes, which demo.js only reads (never hardcoded in JS). %>
+  <%# demo.js displays the latest confirm or cancel response here using the localized
+      data attributes. For a live announcement, expose the empty status region before
+      updating its text. %>
   <p
     class="alert-dialog__status"
     role="status"

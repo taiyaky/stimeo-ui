@@ -17,9 +17,12 @@
  * exit code 1 on any failure).
  */
 
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import process from "node:process";
+import type { CheckReport } from "../src/inspector/types";
 
 const BIN = join(import.meta.dirname, "..", "dist", "inspector", "cli_bin.js");
 
@@ -88,6 +91,12 @@ function expect(condition: boolean, message: string): void {
   if (!condition) fail(message);
 }
 
+const views = join(import.meta.dirname, "../tests/inspector/fixtures/app/views");
+const view = join(views, "projects/show.html.erb");
+const layout = join(views, "layouts/application.html.erb");
+const source = readFileSync(view, "utf8");
+const label = "app/views/projects/show.html.erb";
+
 const session = await runBin(
   ["mcp"],
   [
@@ -134,12 +143,18 @@ const session = await runBin(
       method: "prompts/get",
       params: { name: "stimeo_build_ui", arguments: { request: "a dropdown menu" } },
     }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "stimeo_check", arguments: { source, filename: label } },
+    }),
   ],
 );
 
 expect(session.exitCode === 0, `mcp session: expected exit 0, got ${session.exitCode}`);
 const lines = session.stdout.split("\n").filter((line) => line !== "");
-expect(lines.length === 9, `mcp session: expected 9 response lines, got ${lines.length}`);
+expect(lines.length === 10, `mcp session: expected 10 response lines, got ${lines.length}`);
 
 const initialize = parseLine(lines[0] ?? "", "initialize");
 const initResult = initialize.result as {
@@ -238,6 +253,54 @@ expect(
   promptText.includes("Task: a dropdown menu") && promptText.includes("stimeo_check"),
   "prompts/get: message must interpolate the request and bake in the check step",
 );
+
+const bundle = JSON.parse(manifestText) as { packageVersion: string; schemaVersion: number };
+const expectedManifest = {
+  packageVersion: bundle.packageVersion,
+  schemaVersion: bundle.schemaVersion,
+  source: "package-bundled",
+};
+const erb = parseLine(lines[9] ?? "", "stimeo_check ERB").result as {
+  structuredContent: CheckReport;
+  content: { text: string }[];
+};
+assert.deepEqual(JSON.parse(erb.content[0]?.text ?? ""), erb.structuredContent);
+const snippet = erb.structuredContent;
+assert.equal(snippet.ok, true);
+assert.equal(snippet.warningCount, 1);
+assert.deepEqual(
+  snippet.files.flatMap((f) => f.diagnostics.map((d) => d.code)),
+  ["unresolved-idref"],
+);
+assert.deepEqual(snippet.inspection?.manifest, expectedManifest);
+assert.deepEqual(snippet.inspection?.scope, {
+  kind: "snippet",
+  sources: [label],
+  announcerCheck: "not-run",
+});
+assert.ok(snippet.inspection?.notEvaluated.includes("dynamic-erb-output"));
+
+for (const [path, inputs, codes] of [
+  [view, [view], ["unresolved-idref", "missing-announcer"]],
+  [views, [layout, view], ["unresolved-idref"]],
+] as const) {
+  const run = await runBin(["check", "--json", path], []);
+  assert.equal(run.exitCode, 0);
+  const report = JSON.parse(run.stdout) as CheckReport;
+  assert.equal(report.checkedFiles, inputs.length);
+  assert.equal(report.ok, true);
+  assert.deepEqual(
+    report.files.flatMap((f) => f.diagnostics.map((d) => d.code)),
+    codes,
+  );
+  assert.deepEqual(report.inspection?.manifest, expectedManifest);
+  assert.deepEqual(report.inspection?.scope, {
+    kind: "files",
+    sources: inputs.map((file) => relative(process.cwd(), file)),
+    announcerCheck: "run-scoped-hint",
+  });
+  assert.deepEqual(report.inspection?.notEvaluated, snippet.inspection?.notEvaluated);
+}
 
 const help = await runBin(["mcp", "--help"], []);
 expect(help.exitCode === 0, `mcp --help: expected exit 0, got ${help.exitCode}`);

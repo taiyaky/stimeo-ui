@@ -1,4 +1,4 @@
-/**
+/*
  * Shared type-ahead (first-letter navigation) primitive for composite widgets.
  *
  * The APG asks list-like widgets to move focus by typed characters: one
@@ -14,7 +14,7 @@
  * candidates, where the search starts, and what happens on a match (real DOM
  * focus, a roving tab stop, or a virtual `aria-activedescendant`) differ per APG
  * pattern, so each controller keeps those decisions and calls
- * {@link findTypeaheadMatch} with a candidate list it assembled itself.
+ * `findTypeaheadMatch` with a candidate list it assembled itself.
  *
  * Three decisions are worth stating up front:
  *

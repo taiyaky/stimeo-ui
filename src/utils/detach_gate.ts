@@ -1,4 +1,4 @@
-/**
+/*
  * Shared "in-page move vs real detach" discriminator for `disconnect()`.
  *
  * A mid-session `disconnect()` whose element is still in the document is
@@ -18,7 +18,7 @@
  * token stays, the reconnect never comes). Deferring teardown one microtask and
  * letting `connect()` cancel it catches the root exit, but leans on Stimulus
  * reconnecting moved elements within the same mutation batch — internal
- * behavior, not a public contract. {@link DetachGate} composes both: the token
+ * behavior, not a public contract. `DetachGate` composes both: the token
  * check is the synchronous fast path (no probe, no reliance on batching), the
  * microtask probe is the fallback for the genuinely ambiguous remainder.
  *
@@ -31,17 +31,17 @@
  *
  * Policy stays with the consumer; this util owns the discrimination only:
  *
- * - **Probe** ({@link disconnected}) when the teardown must eventually happen —
+ * - **Probe** (`disconnected`) when the teardown must eventually happen —
  *   live drag sessions, document listeners, teleported *content*. Call
- *   {@link cancel} from `connect()` (a reconnect means in-page move) and from
+ *   `cancel` from `connect()` (a reconnect means in-page move) and from
  *   the head of any direct teardown path (see below).
- * - **Keep** (bare {@link DetachGate.isDetached}) when undoing the ambiguous
+ * - **Keep** (bare `DetachGate.isDetached`) when undoing the ambiguous
  *   case would fight the controller's own effect: a controller that moves its
  *   OWN element (portal's no-`content` form) exits a scoped observed root as
  *   its normal job — a probe-driven teardown would restore the element into
  *   the root, reconnect, re-teleport, and disconnect again, forever. Such
  *   controllers keep their state on an ambiguous disconnect and tear down only
- *   on {@link DetachGate.isDetached}.
+ *   on `DetachGate.isDetached`.
  *
  * Event convention for probe consumers: teardown into a dead (detached) tree is
  * silent — consumers restore from their own `connect()`; a detach that keeps the

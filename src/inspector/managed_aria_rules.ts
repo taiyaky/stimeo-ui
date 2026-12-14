@@ -115,9 +115,8 @@ export const managedAriaRules: ManagedAriaRules = {
         "Remove aria-selected from the option target — here it marks the active candidate, which the controller overwrites on connect. A palette runs a command and keeps nothing selected.",
     },
   ],
-  // The passcode fields' invalid state is derived from input the controller
-  // itself rejected, and it lends the two attributes only while reporting one.
-  // An authored value is dropped the first time anything is typed.
+  // The controller sets these attributes while reporting rejected input and
+  // restores the field's authored values when the report ends.
   "stimeo--otp": [
     {
       target: "field",

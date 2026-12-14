@@ -677,10 +677,9 @@ export const a11yRules: A11yRules = {
       suggestion:
         'Add aria-orientation="vertical" to the controller element — the toolbar roves with Up/Down but is announced as horizontal without it.',
     },
-    // ARIA recommends a toolbar's name and *requires* it once a page holds more
-    // than one — with two, "toolbar" alone identifies neither. The count is per
-    // file, which under-approximates a page assembled from partials: that only
-    // ever leaves the level at warning, never raises it wrongly.
+    // A second toolbar raises the missing-name diagnostic to an error. The count
+    // is local to this file: another partial can add a toolbar, and mutually
+    // exclusive branches in the same template both contribute to the count.
     {
       target: "",
       attrs: ["aria-labelledby", "aria-label"],

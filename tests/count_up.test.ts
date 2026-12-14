@@ -12,7 +12,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * value, the rAF animation (driven via a stubbed frame queue), the verbatim
  * restore + once guard, reduced-motion skip, and mid-run teardown.
  */
-
 describe("CountUpController", () => {
   let application: Application;
   /**

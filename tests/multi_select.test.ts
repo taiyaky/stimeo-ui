@@ -2068,8 +2068,7 @@ describe("MultiSelectController", () => {
     await tick();
     expect(tags().map((t) => t.dataset.value)).toEqual(["banana"]);
 
-    // A Turbo cache restore / morph re-connects with the chip already present;
-    // connect() must rebuild idempotently rather than append a duplicate.
+    // Reconnecting with a chip already present must leave exactly one copy.
     const controller = application.getControllerForElementAndIdentifier(
       root(),
       "stimeo--multi-select",

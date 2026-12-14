@@ -13,7 +13,6 @@ import { tick } from "./helpers/timing";
  * timeout, activity resetting the clock, the two-stage prompt warning, the
  * `active` recovery event, visibility handling, and listener/timer teardown.
  */
-
 describe("IdleController", () => {
   let application: Application | undefined;
 

@@ -6,8 +6,8 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
-/**
- * Behavioral tests for {@link AvatarController}: source precedence and morph
+/*
+ * Behavioral tests for `AvatarController`: source precedence and morph
  * follow-through, target lifecycle, silent cached-state reconstruction, exact
  * native error events, the four visual phases, and one stable accessible name.
  *

@@ -13,7 +13,6 @@ import { tick } from "./helpers/timing";
  * Behavioral tests for {@link MenuController}: the APG Menu Button contract —
  * `aria-expanded`, roving focus across `role="menuitem"`, Escape/outside-click.
  */
-
 describe("MenuController", () => {
   let application: Application;
 

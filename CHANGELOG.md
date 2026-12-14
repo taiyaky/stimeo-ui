@@ -7,7 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While the version is `0.x`, the public API (the `stimeo--*` data attributes) may
 change between releases.
 
+## [0.19.3] - 2026-12-14
+
+### Added
+
+- calendar and date-range-picker: label selected dates with `selectedLabel`.
+- data-grid: add optional announcements for row selection changes.
+
+### Changed
+
+- Inspector CLI and MCP report the manifest and check scope in `inspection`.
+
+### Fixed
+
+- Inspector preserves dynamic ERB values in ARIA checks.
+- clipboard and anchored discard pending results on disconnect.
+
 ## [0.19.2] - 2026-11-29
+
+### Changed
+
+- VS Code Inspector checks the Rails importmap installation.
+  After a gem update, rerun `bin/rails generate stimeo:install`.
+- Updated VoiceOver and NVDA verification records.
 
 ## [0.19.1] - 2026-11-29
 
@@ -1506,6 +1528,7 @@ Initial public alpha: 101 behavior-only, accessible Stimulus controllers driven
 by `data-*` attributes, shipping no CSS. Published to npm (with provenance) and
 RubyGems.
 
+[0.19.3]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.3
 [0.19.2]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.2
 [0.19.1]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.1
 [0.19.0]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.0

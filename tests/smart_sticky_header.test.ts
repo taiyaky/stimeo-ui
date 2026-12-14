@@ -11,7 +11,6 @@ import { tick } from "./helpers/timing";
  * hide/reveal with the offset and tolerance guards, the focus-reveal a11y
  * path, the change event, cache-restore reset, and teardown.
  */
-
 describe("SmartStickyHeaderController", () => {
   let application: Application;
   let frames: FrameRequestCallback[] = [];

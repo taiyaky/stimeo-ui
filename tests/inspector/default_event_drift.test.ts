@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { actionDescriptors } from "../../src/inspector/extract";
 import { disconnectAndStopApplication } from "../helpers/stimulus";
 
-/**
+/*
  * Pins the Inspector's default-event table against Stimulus itself.
  *
  * The table is a copy, so comparing it to hard-coded strings only restates the

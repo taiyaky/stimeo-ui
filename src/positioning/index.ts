@@ -14,7 +14,7 @@ import { AnchoredController } from "./anchored_controller";
 export type { Placement };
 export { AnchoredController };
 
-/**
+/*
  * Opt-in shared positioning helper for Stimeo's floating components
  * (popover / tooltip / hover-card / context-menu).
  *
@@ -89,6 +89,37 @@ function buildMiddleware(options: PositioningOptions): Middleware[] {
   return middleware;
 }
 
+type MeasuredPosition = PositionResult & { strategy: "absolute" | "fixed" };
+
+/** Measures using the strategy and middleware selected at the start of this pass. */
+async function measurePosition(
+  anchor: Element,
+  floating: HTMLElement,
+  options: PositioningOptions,
+): Promise<MeasuredPosition> {
+  const strategy = options.strategy ?? "absolute";
+  const config: Partial<ComputePositionConfig> = {
+    placement: options.placement ?? "bottom",
+    middleware: buildMiddleware(options),
+    strategy,
+  };
+  const { x, y, placement } = await computePosition(anchor, floating, config);
+  return { x, y, placement, strategy };
+}
+
+/** Writes a completed measurement and returns the public placement result. */
+function applyPosition(
+  floating: HTMLElement,
+  { x, y, placement, strategy }: MeasuredPosition,
+): PositionResult {
+  Object.assign(floating.style, {
+    position: strategy,
+    left: `${x}px`,
+    top: `${y}px`,
+  });
+  return { x, y, placement };
+}
+
 /**
  * Computes a single placement for `floating` relative to `anchor` and writes the
  * resulting coordinates as inline styles on `floating`.
@@ -106,19 +137,7 @@ export async function position(
   floating: HTMLElement,
   options: PositioningOptions = {},
 ): Promise<PositionResult> {
-  const strategy = options.strategy ?? "absolute";
-  const config: Partial<ComputePositionConfig> = {
-    placement: options.placement ?? "bottom",
-    middleware: buildMiddleware(options),
-    strategy,
-  };
-  const { x, y, placement } = await computePosition(anchor, floating, config);
-  Object.assign(floating.style, {
-    position: strategy,
-    left: `${x}px`,
-    top: `${y}px`,
-  });
-  return { x, y, placement };
+  return applyPosition(floating, await measurePosition(anchor, floating, options));
 }
 
 /**
@@ -127,7 +146,8 @@ export async function position(
  *
  * Returns a cleanup function that stops tracking; call it when the floating
  * element closes or the controller disconnects (Turbo navigation included) so no
- * observer outlives the element.
+ * observer outlives the element. Cleanup also discards pending measurements
+ * before they can write coordinates or call `onComputed`.
  *
  * Pass `onComputed` to receive the resolved {@link PositionResult} on every
  * update (initial placement and each scroll/resize re-computation) — used to
@@ -149,9 +169,18 @@ export function attachPositioning(
   options: PositioningOptions = {},
   onComputed?: (result: PositionResult) => void,
 ): () => void {
-  return autoUpdate(anchor, floating, () => {
-    void position(anchor, floating, options).then((result) => onComputed?.(result));
+  let active = true;
+  const stop = autoUpdate(anchor, floating, () => {
+    void measurePosition(anchor, floating, options).then((measurement) => {
+      if (!active) return;
+      const result = applyPosition(floating, measurement);
+      onComputed?.(result);
+    });
   });
+  return () => {
+    active = false;
+    stop();
+  };
 }
 
 /**

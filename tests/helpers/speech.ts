@@ -1,6 +1,6 @@
 import { virtual } from "@guidepup/virtual-screen-reader";
 
-/**
+/*
  * Speech-order check helper, built on `@guidepup/virtual-screen-reader`.
  *
  * The virtual screen reader walks the **accessibility tree** and simulates what
@@ -38,8 +38,7 @@ export interface CaptureSpeechOptions {
  * (e.g. `"document"`); each subsequent entry is one `next()` movement. Assert
  * the whole array to pin the announcement sequence.
  *
- * The reader is always stopped, even if `start()`, a movement, or an assertion
- * throws, so a failed test never leaks a running reader into the next one.
+ * After a successful start, the reader stops even if traversal or log capture throws.
  *
  * Auto-traverse caveat: with no {@link CaptureSpeechOptions.steps} the walk ends
  * as soon as a movement repeats the previous phrase. Adjacent elements that

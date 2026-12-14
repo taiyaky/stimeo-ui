@@ -18,7 +18,7 @@ import { queryOpenDescendants } from "./query_open_descendants";
 import { sharedRegistry } from "./shared_registry";
 import { TabindexLoan } from "./tabindex_loan";
 
-/**
+/*
  * Modal focus-trap primitive shared by the modal-overlay controllers
  * (dialog / alert-dialog / confirm / drawer / command-palette / sidebar); the
  * non-modal focus scope (focus) reuses it with the modal side effects opted out.
@@ -28,7 +28,7 @@ import { TabindexLoan } from "./tabindex_loan";
  * technology and pointer/Tab cannot reach it, honoring `aria-modal="true"`),
  * sends focus inside on open, and restores it to the opener on close — and every
  * one of those side effects must be reverted if the element is torn down while
- * open (a Turbo navigation mid-dialog). {@link FocusTrap} owns that whole modal
+ * open (a Turbo navigation mid-dialog). `FocusTrap` owns that whole modal
  * lifecycle so each controller only decides *when* to open/close and *what*
  * "close" means.
  *
@@ -36,7 +36,7 @@ import { TabindexLoan } from "./tabindex_loan";
  * cancels the engine's move and focuses the next or previous stop, wrapping at the
  * ends, so where focus goes does not depend on the engine's settings (macOS Safari
  * skips buttons and links by default). The order is HTML's sequential navigation order
- * within the container, as {@link sequentialTabStops} computes it: positive `tabindex`
+ * within the container, as `sequentialTabStops` computes it: positive `tabindex`
  * first, ascending, then the rest in tree order; a radio group stops once; open shadow
  * roots are walked in flat-tree order. A move starts where the engine's sequential focus
  * navigation starting point would: at the stop holding focus; at the position a pointer
@@ -108,9 +108,9 @@ import { TabindexLoan } from "./tabindex_loan";
  * active then. So the traps mark what they change: each element they make `inert` carries
  * `data-stimeo-focus-trap-inert`, a locked `body` carries its saved `overflow` in
  * `data-stimeo-focus-trap-overflow`, and a container they lend a `tabindex` carries
- * `data-stimeo-focus-trap-tabindex-loan`. {@link FocusTrap.connect} and
- * {@link FocusTrap.activate} release the marked `inert` and scroll lock no active trap holds,
- * and {@link FocusTrap.connect} takes back every `tabindex` the traps lent that no trap
+ * `data-stimeo-focus-trap-tabindex-loan`. `FocusTrap.connect` and
+ * `FocusTrap.activate` release the marked `inert` and scroll lock no active trap holds,
+ * and `FocusTrap.connect` takes back every `tabindex` the traps lent that no trap
  * holds, unless the element holds focus. Turbo's morph keeps only the attributes the
  * server sent, so it drops the marks with what they mark; an element that has lost its mark
  * is no longer the traps', so the next activation, release or refresh makes it `inert` again
@@ -119,18 +119,18 @@ import { TabindexLoan } from "./tabindex_loan";
  * any morph renders) is followed, before the next task, by one pass that does so and locks
  * the `body` again: the background of an open modal never stays operable after a morph.
  *
- * **Lifecycle.** A controller calls {@link FocusTrap.connect} from its `connect()` and
- * {@link FocusTrap.disconnect} from its `disconnect()`. A disconnect releases an active trap at
+ * **Lifecycle.** A controller calls `FocusTrap.connect` from its `connect()` and
+ * `FocusTrap.disconnect` from its `disconnect()`. A disconnect releases an active trap at
  * once without moving focus. A `tabindex` kept on a container that held focus at a release
  * survives an in-page move (a disconnect the reconnect of the same controller follows in the
- * same mutation batch), and is taken back, once focus is elsewhere, when the controller's
- * element has left the document, its `data-controller` no longer lists the identifier, or no
- * reconnect followed within a microtask.
+ * same mutation batch). Once focus leaves, the trap reclaims the attribute on a
+ * definite detach. An ambiguous move waits a microtask, and a permanent element
+ * in transit has until the next task to reconnect.
  *
  * It is intentionally **policy-free about closing**. Escape semantics differ per
  * widget (a plain dialog just closes; an alert-dialog closes *as a cancel* with a
  * reason; a drawer runs an exit transition), so the trap merely forwards Escape
- * to an {@link FocusTrapOptions.onEscape | onEscape} callback and never decides on
+ * to an onEscape callback and never decides on
  * its own what closing entails.
  *
  * @remarks
@@ -391,10 +391,9 @@ export class FocusTrap {
   /**
    * Call from the controller's `disconnect()`, passing the controller. An active trap is
    * released at once without moving focus, as {@link deactivate} with `restoreFocus: false`
-   * does. Then a `tabindex` kept on a container that no longer holds focus is taken back at
-   * once when the controller's element has left the document or its `data-controller` no
-   * longer lists the identifier, and otherwise a microtask later unless {@link connect} came
-   * first.
+   * does. Once focus leaves the container, a definite detach reclaims its retained
+   * `tabindex` immediately. An ambiguous move waits a microtask, or until the next
+   * task for a permanent element in transit. {@link connect} cancels that wait.
    *
    * @param host - The controller: its `element` and `identifier` tell a detach from an
    *   in-page move.

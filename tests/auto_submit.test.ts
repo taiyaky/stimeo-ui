@@ -16,7 +16,6 @@ import { writeValueAttribute } from "./helpers/value_delivery";
  * `done` detail shape, the optional `stimeo--announcer` bridge (and its opt-in default),
  * the `form` target across runtime replacement/addition/removal, and teardown.
  */
-
 describe("AutoSubmitController", () => {
   let application: Application;
 

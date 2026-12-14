@@ -15,9 +15,8 @@ export {
 export { LiveCounterController, PresenceController, TypingIndicatorController };
 
 /**
- * Opt-in **server-bound** behaviors for Stimeo — controllers whose state lives
- * on an Action Cable / Turbo stream rather than in client memory: presence,
- * typing indicators, live counters.
+ * Opt-in Action Cable behaviors for Stimeo include presence, typing indicators
+ * and live counters. Each controller updates its local state from channel messages.
  *
  * The core entry point requires only `@hotwired/stimulus`. The
  * `stimeo-ui/cable` entry point binds the DOM to a server stream using its
