@@ -2,17 +2,6 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DemoSource } from "../src/inspector/examples";
 
-/**
- * Discovery of the demo sidecars that feed the bundled example index
- * (`dist/inspector/examples.json`).
- *
- * Shared by `scripts/postbuild.ts` (build-time generation) and the
- * integration contract in `tests/inspector/examples.test.ts`, so both walk
- * the tree identically. Two roots exist: the sidecars live under `playground/`
- * when that directory is present and under `examples/` otherwise, and
- * {@link resolveDemosRoot} picks whichever exists.
- */
-
 /** Demo sidecar root under `playground/`, when that directory is present. */
 export const DEV_DEMOS_DIR = join("playground", "app", "views", "components", "demos");
 /** Demo sidecar root used when `playground/` is absent. */

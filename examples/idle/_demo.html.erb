@@ -1,9 +1,5 @@
-<%# Idle / session-timeout demo: the controller watches document-level activity and,
-    after a short demo timeout, fires prompt -> idle; interacting again fires active.
-    Real apps use a ~15-minute timeout; this demo shortens it (6s, warning at 3s) so the
-    transitions are visible. The two notices are declared regions: the controller owns
-    hidden on them and shows each only while its own phase holds, so both are authored
-    hidden and no consumer JS is needed. Status semantics are this markup's to give. %>
+<%# The prompt appears after three seconds of inactivity and the idle notice
+    after six seconds. Activity clears both notices and restores the active state. %>
 <div
   class="idle-demo"
   data-controller="stimeo--idle"

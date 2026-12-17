@@ -1,6 +1,6 @@
 import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
-import { AttributeLease } from "../utils/attribute_lease";
+import { AttributeLease, readAttributeLease } from "../utils/attribute_lease";
 import { BlurDeferral } from "../utils/blur_deferral";
 import { CompositionTracker } from "../utils/composition_tracker";
 import { commitField } from "../utils/field_mirror";
@@ -192,6 +192,12 @@ export class NumberInputController extends Controller<HTMLElement> {
   readonly #ariaValueNow = new AttributeLease<HTMLInputElement>("aria-valuenow", this.identifier);
   readonly #ariaValueMin = new AttributeLease<HTMLInputElement>("aria-valuemin", this.identifier);
   readonly #ariaValueMax = new AttributeLease<HTMLInputElement>("aria-valuemax", this.identifier);
+  readonly #valueText = new AttributeLease<HTMLInputElement>("aria-valuetext", this.identifier, {
+    base: true,
+  });
+  readonly #authoredValueText = new WeakSet<HTMLInputElement>();
+  /** Persists an author's choice of value description, including removal, across cache copies. */
+  readonly #valueTextMarker = `data-${this.identifier}-authored-valuetext`;
   /**
    * The number shown last — reconciled or committed by the user — which the next
    * move is measured from; `null` while the field is blank, and before this
@@ -297,6 +303,8 @@ export class NumberInputController extends Controller<HTMLElement> {
     this.#ariaValueNow.returnAll();
     this.#ariaValueMin.returnAll();
     this.#ariaValueMax.returnAll();
+    for (const input of this.inputTargets) this.#syncValueText(input, null);
+    this.#valueText.returnAll();
   }
 
   /** Reconciles the value against a minimum changed by application code or a Turbo morph. */
@@ -341,6 +349,7 @@ export class NumberInputController extends Controller<HTMLElement> {
       return;
     }
     this.#releaseInputAria(input);
+    this.#syncValueText(input, null);
     this.#stopHold(false);
     this.#repaint.schedule();
   }
@@ -403,6 +412,7 @@ export class NumberInputController extends Controller<HTMLElement> {
       this.#accepted?.input === input && input.value !== this.#accepted.text
         ? { input, text: input.value }
         : null;
+    if (this.#shown?.input === input) this.#syncValueText(input, this.#shown.value);
     if (this.#draft === null) this.#resumeHeldReconcile();
   }
 
@@ -753,8 +763,11 @@ export class NumberInputController extends Controller<HTMLElement> {
 
   /** Reflects `value` in ARIA and the buttons, set for `at`, in `range`. */
   #show(value: number | null, at: number, range = this.#steppedRange): void {
-    this.#shown = { input: this.inputTarget, value, at, range };
-    this.#syncInputAria(this.inputTarget, value, range);
+    const input = this.inputTarget;
+    if (this.#shown && this.#shown.input !== input) this.#syncValueText(this.#shown.input, null);
+    this.#shown = { input, value, at, range };
+    this.#syncInputAria(input, value, range);
+    this.#syncValueText(input, value);
     this.#updateButtons(at, range);
   }
 
@@ -782,6 +795,44 @@ export class NumberInputController extends Controller<HTMLElement> {
     this.#ariaValueNow.return(input);
     this.#ariaValueMin.return(input);
     this.#ariaValueMax.return(input);
+  }
+
+  /**
+   * Describes the settled quantity on a spinbutton while its field still shows that number.
+   * The author keeps an initial description and can take over a generated one by changing
+   * or removing it. A retained morph that drops the lease record and its output together
+   * restores the default on the live field.
+   */
+  #syncValueText(input: HTMLInputElement, value: number | null): void {
+    const attribute = "aria-valuetext";
+    const { allowed } = readAttributeLease(
+      input,
+      attribute,
+      this.identifier,
+      this.#valueText,
+      null,
+    );
+    if (
+      this.#authoredValueText.has(input) ||
+      input.hasAttribute(this.#valueTextMarker) ||
+      (!allowed &&
+        (input.hasAttribute(attribute) ||
+          input.hasAttribute(`data-${this.identifier}-${attribute}-lease`)))
+    ) {
+      this.#authoredValueText.add(input);
+      input.toggleAttribute(this.#valueTextMarker, true);
+      this.#valueText.return(input);
+      return;
+    }
+    if (
+      value !== null &&
+      input.value === String(value) &&
+      (input.type === "number" || input.getAttribute("role") === "spinbutton")
+    ) {
+      this.#valueText.write(input, input.value);
+    } else {
+      this.#valueText.return(input);
+    }
   }
 
   /** Disables each direction in which one step cannot advance the value. */

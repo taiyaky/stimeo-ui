@@ -1,27 +1,10 @@
-<%# Markup for the breadcrumb demo.
-    The APG structure (nav + ol + aria-current="page") lives in the markup; the
-    library only handles the responsive behavior of collapsing middle items into a
-    "…" disclosure button when width runs short. Separators are drawn by demo.css's
-    ::after. aria-controls lists the id of *every* item the button collapses, so the
-    control relationship is complete rather than pointing at the first one only.
-
-    About the href values — this part is demo scaffolding, not a pattern to copy. A real
-    breadcrumb links to real paths and wants Turbo to handle them; replace the hrefs and
-    drop the data-turbo attribute when you copy this.
-
-    A catalog demo has nowhere real to go, and the usual placeholder `href="#"` is worse
-    than useless here: Turbo reads it as a visit to the current page, re-renders the body
-    from the server's HTML, and the trail you just expanded snaps shut (then flashes open
-    from the cached snapshot on the way back). Pointing at a same-page fragment only
-    helps on the first press — once the URL carries that hash, the next press is a
-    same-URL visit again and resets just the same, which is measurable in the browser.
-    So the demo opts out of Turbo for this subtree (data-turbo is inherited, so one
-    attribute covers every link): the browser then treats them as what they are, a scroll
-    to an element in this document, and the controller's state is never torn down. %>
+<%# The trail is an ordered list in a navigation landmark. The current page
+    has aria-current="page". The disclosure button controls the three middle
+    items listed in aria-controls. The links are local fragments with Turbo
+    disabled. For normal Turbo navigation, use destination URLs and remove
+    data-turbo="false". %>
 <div id="breadcrumb-demo" class="breadcrumb-demo" data-turbo="false">
-  <%# The trail collapses only when it does not fit, so the demo needs a width it can
-      lose. Widen it past the full trail and nothing collapses and nothing scrolls;
-      narrow it and the middle items bank behind the "…". %>
+  <%# The width slider controls how much room the trail has before it collapses. %>
   <label class="demo-width-control">
     <span><%= t("components.breadcrumb.demo.width") %></span>
     <input type="range" min="220" max="640" value="352" data-breadcrumb-demo-width>

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While the version is `0.x`, the public API (the `stimeo--*` data attributes) may
 change between releases.
 
+## [0.19.4] - 2026-12-17
+
+### Fixed
+
+- calendar and date-range-picker: keep focus within years 0100–9999.
+- date-range-picker: avoid repeated month announcements.
+- number-input: announce quantities while preserving custom value text.
+- toast: improve screen reader announcements for polite messages.
+
 ## [0.19.3] - 2026-12-14
 
 ### Added
@@ -1528,6 +1537,7 @@ Initial public alpha: 101 behavior-only, accessible Stimulus controllers driven
 by `data-*` attributes, shipping no CSS. Published to npm (with provenance) and
 RubyGems.
 
+[0.19.4]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.4
 [0.19.3]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.3
 [0.19.2]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.2
 [0.19.1]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.1

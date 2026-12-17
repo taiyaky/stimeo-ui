@@ -228,7 +228,7 @@ const holdsFocus = (element: EventTarget): boolean =>
  *   keep the engine's. With the caret in no text node of the element, its descendant text
  *   and node identities in tree order are compared instead.
  * - **The engine edits outside a composition.** A `beforeinput` reporting
- *   `isComposing: false` with an `inputType` outside {@link COMPOSITION_INPUT_TYPES}
+ *   `isComposing: false` and a non-composition `inputType`
  *   is an edit the engine no longer counts as composition — unless the `keydown`
  *   right before it reported `isComposing: true`: a key the IME lets through, such
  *   as Backspace, edits the field while the conversion goes on. This is what shows

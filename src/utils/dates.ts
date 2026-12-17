@@ -11,12 +11,17 @@
 
 import { intlFormatter } from "./intl_format";
 
+/** Checks the shared Calendar and Date Range Picker year bounds. */
+export function isSupportedCalendarYear(year: number): boolean {
+  return year >= 100 && year <= 9999;
+}
+
 /**
- * Formats a {@link Date} as a local-time `YYYY-MM-DD` string. The year is written
- * unpadded, so the four-digit shape holds for the years 1000 through 9999.
+ * Formats a local date with at least four year digits. Callers guard the
+ * supported year before publishing a selection.
  */
 export function toISODateString(date: Date): string {
-  const year = date.getFullYear();
+  const year = String(date.getFullYear()).padStart(4, "0");
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
@@ -53,17 +58,17 @@ export function parseISOMonthString(monthStr: string): { year: number; month: nu
   const match = monthStr.match(/^(\d{4})-(\d{2})$/);
   if (!match) return null;
   const [, y, m] = match;
+  const year = Number(y);
   const month = Number(m);
-  if (month < 1 || month > 12) return null;
-  return { year: Number(y), month };
+  if (!isSupportedCalendarYear(year) || month < 1 || month > 12) return null;
+  return { year, month };
 }
 
 /**
- * Formats a {@link Date} as the local-time `YYYY-MM` string of its month, with the
- * year unpadded as in {@link toISODateString}.
+ * Formats a local month with the same year padding as {@link toISODateString}.
  */
 export function toISOMonthString(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+  return toISODateString(date).slice(0, -3);
 }
 
 /**
@@ -93,14 +98,16 @@ export function monthGridDays(year: number, month: number, weekStart: number): D
  * Places `date`'s day in a specified local month, clamped to that month's end.
  *
  * @param date - Supplies the day only; the input is not mutated.
- * @param year - The local year, interpreted by the numeric Date constructor.
+ * @param year - The literal local year, even when a boundary move crosses below 100.
  * @param month - The 1-based integer local month; Date normalizes month overflow.
- * @returns A new Date with the target month's numeric-constructor time normalization.
+ * @returns A new local Date, clamped to the last day of the target month.
  */
 export function dateInMonthClamped(date: Date, year: number, month: number): Date {
-  const target = new Date(year, month - 1, 1);
-  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
-  target.setDate(Math.min(date.getDate(), lastDay));
+  const target = new Date(2000, 0, 1);
+  target.setFullYear(year, month - 1, 1);
+  const lastDay = new Date(target);
+  lastDay.setMonth(lastDay.getMonth() + 1, 0);
+  target.setDate(Math.min(date.getDate(), lastDay.getDate()));
   return target;
 }
 

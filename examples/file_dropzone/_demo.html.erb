@@ -1,12 +1,7 @@
-<%# Markup for the file-dropzone (file drag & drop / image preview) demo.
-    Click or keyboard launches the native file input, and drag & drop also adds files.
-    It validates accept / maxSize / duplicates / count and shows image thumbnails via
-    objectURL. The library handles the drop bridge, validation, preview create/revoke,
-    focus handoff on removal, mirroring the accepted files back onto the native input,
-    and the announcements read by the shared stimeo--announcer your app seats once,
-    in its layout (additions, rejections, removals, and the drag affordance are the
-    transitions worth reading; the dropzone owns no live region of its own).
-    Drag & drop is only an aid — selection is always possible via click / keyboard. %>
+<%# Choose images with the button or drag them onto the drop zone.
+    The controller accepts up to four distinct images of at most 5 MiB each,
+    syncs them to the file input and manages thumbnail URLs and focus on removal.
+    It sends drag, addition, rejection and removal messages to the shared announcer. %>
 <div class="file-dropzone" data-controller="stimeo--file-dropzone"
      data-stimeo--file-dropzone-max-size-value="5242880"
      data-stimeo--file-dropzone-max-files-value="4"
@@ -59,11 +54,7 @@
     aria-label="<%= t('components.file_dropzone.demo.list_label') %>"
     data-stimeo--file-dropzone-target="list"></ul>
 
-  <%# Demo-only: the library accepts only unique images within the limits (5 MB / 4 files)
-      and fires stimeo--file-dropzone:reject for the rest — accepted images get a thumbnail
-      preview. The reason is already spoken by the shared announcer; this repeats it on
-      screen so a rejected file (e.g. an over-size photo) is not mistaken for a broken
-      preview. demo.js fills this from the reject event; the reason copy is localized here. %>
+  <%# The stimeo--file-dropzone:reject event selects the localized reason shown here. %>
   <p class="file-dropzone__error"
      data-file-dropzone-error
      hidden
@@ -76,10 +67,7 @@
     <li class="file-dropzone__item" data-stimeo--file-dropzone-target="item">
       <img class="file-dropzone__thumb" data-stimeo--file-dropzone-target="thumb" alt="" hidden />
       <span class="file-dropzone__name" data-stimeo--file-dropzone-target="name"></span>
-      <%# Removal is handled by a delegated listener on the list container, so it
-          works instantly without waiting on Stimulus wiring a data-action onto the
-          dynamically-added button. The library keeps this aria-label and only
-          expands {name}, so the accessible name stays in the page's language. %>
+      <%# The list handles removal clicks. The controller replaces {name} in the button label. %>
       <button
         type="button"
         class="file-dropzone__remove"

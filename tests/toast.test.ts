@@ -418,6 +418,196 @@ describe("ToastController", () => {
     expect(dismissButton(toast)).not.toBeNull();
   });
 
+  it("exposes each polite message after its own status region is present", () => {
+    vi.useFakeTimers();
+    disableAutoDismiss();
+    const shown: string[] = [];
+    root().addEventListener("stimeo--toast:show", (event) => {
+      const toast = (event as CustomEvent<{ item: HTMLElement }>).detail.item;
+      shown.push(message(toast)?.textContent ?? "");
+    });
+    const first = showArmed("Saved");
+    const firstText = message(first)?.firstElementChild;
+    expect(firstText?.getAttribute("aria-hidden")).toBe("true");
+    vi.advanceTimersByTime(100);
+    const second = showArmed("Saved");
+    const secondText = message(second)?.firstElementChild;
+    expect(shown).toEqual(["Saved", "Saved"]);
+    expect(list().hasAttribute("aria-live")).toBe(false);
+    vi.advanceTimersByTime(49);
+    expect(firstText?.getAttribute("aria-hidden")).toBe("true");
+    vi.advanceTimersByTime(1);
+    expect(firstText?.getAttribute("aria-hidden")).toBeNull();
+    expect(secondText?.getAttribute("aria-hidden")).toBe("true");
+    vi.advanceTimersByTime(100);
+    expect(secondText?.getAttribute("aria-hidden")).toBeNull();
+    expect(shown).toEqual(["Saved", "Saved"]);
+  });
+
+  it("keeps an alert immediate and preserves a server-rendered status", () => {
+    vi.useFakeTimers();
+    triggerShow("Urgent", "alert");
+    expect(message(item())?.innerHTML).toBe("Urgent");
+    const fromServer = document.createElement("li");
+    fromServer.setAttribute("data-stimeo--toast-target", "item");
+    fromServer.innerHTML =
+      '<span role="status" data-toast-slot="message"><b aria-hidden="true">Icon</b>Done</span>';
+    const authored = fromServer.innerHTML;
+    list().append(fromServer);
+    controller().itemTargetConnected(fromServer);
+    vi.advanceTimersByTime(150);
+    expect(fromServer.innerHTML).toBe(authored);
+  });
+
+  it("keeps a departing polite message out of the live region during its exit transition", () => {
+    vi.useFakeTimers();
+    const toast = showArmed("Closing");
+    const text = message(toast)?.firstElementChild;
+    toast.style.transitionDuration = "500ms";
+    dismissButtonOf(toast).click();
+    expect(toast.dataset.state).toBe("leaving");
+    vi.advanceTimersByTime(150);
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+    expect(toast.isConnected).toBe(true);
+  });
+
+  it("releases a pending message when disconnected and leaves it readable on reconnect", async () => {
+    vi.useFakeTimers();
+    disableAutoDismiss();
+    const toast = showArmed("Interrupted");
+    const text = message(toast)?.firstElementChild;
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+    root().removeAttribute("data-controller");
+    await settle();
+    expect(text?.getAttribute("aria-hidden")).toBeNull();
+    text?.setAttribute("aria-hidden", "true");
+    root().setAttribute("data-controller", "stimeo--toast");
+    await settle();
+    vi.advanceTimersByTime(500);
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("returns pending text when the toast stops being an item", async () => {
+    vi.useFakeTimers();
+    const toast = showArmed("Retained content");
+    await settle();
+    const text = message(toast)?.firstElementChild;
+    toast.removeAttribute("data-stimeo--toast-target");
+    await settle();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(text?.getAttribute("aria-hidden")).toBeNull();
+    text?.setAttribute("aria-hidden", "true");
+    vi.advanceTimersByTime(500);
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("exposes a cached pending message on restore without replaying show or its delay", async () => {
+    vi.useFakeTimers();
+    disableAutoDismiss();
+    const original = showArmed("Cached");
+    expect(message(original)?.firstElementChild?.getAttribute("aria-hidden")).toBe("true");
+    const copy = root().cloneNode(true) as HTMLElement;
+    const shown = vi.fn();
+    copy.addEventListener("stimeo--toast:show", shown);
+    root().replaceWith(copy);
+    await settle();
+    const text = message(item())?.firstElementChild;
+    expect(text?.getAttribute("aria-hidden")).toBeNull();
+    text?.setAttribute("aria-hidden", "true");
+    vi.advanceTimersByTime(500);
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+    expect(shown).not.toHaveBeenCalled();
+  });
+
+  it("leaves replaced content, transferred text and an authored visibility change alone", () => {
+    vi.useFakeTimers();
+    const changed = showArmed("Edited");
+    const changedText = message(changed)?.firstElementChild;
+    changedText?.setAttribute("aria-hidden", "false");
+    const replaced = showArmed("Replaced");
+    const slot = message(replaced);
+    const oldText = slot?.firstElementChild;
+    if (!slot || !oldText) throw new Error("Missing pending text");
+    document.body.append(oldText);
+    slot.innerHTML = '<b aria-hidden="true">Private</b>Current';
+    vi.advanceTimersByTime(150);
+    expect(changedText?.getAttribute("aria-hidden")).toBe("false");
+    expect(slot.innerHTML).toBe('<b aria-hidden="true">Private</b>Current');
+    expect(oldText.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("respects a consumer taking over the pending text's visibility", () => {
+    vi.useFakeTimers();
+    const toast = showArmed("Private");
+    const text = message(toast)?.firstElementChild;
+    text?.removeAttribute("data-stimeo-toast-pending-text");
+    vi.advanceTimersByTime(150);
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("restores pending markup on a retained item whose original message was already exposed", async () => {
+    vi.useFakeTimers();
+    disableAutoDismiss();
+    const toast = showArmed("Retained");
+    const slot = message(toast);
+    const copy = slot?.firstElementChild?.cloneNode(true);
+    if (!slot || !copy) throw new Error("Missing pending text");
+    await vi.advanceTimersByTimeAsync(150);
+    expect(slot.firstElementChild?.hasAttribute("aria-hidden")).toBe(false);
+    root().removeAttribute("data-controller");
+    await settle();
+    slot.replaceChildren(copy);
+    root().setAttribute("data-controller", "stimeo--toast");
+    await settle();
+    expect(slot.firstElementChild?.getAttribute("aria-hidden")).toBeNull();
+  });
+
+  it("cancels an immediate dismissal's reveal before intake and accepts the same item again", async () => {
+    vi.useFakeTimers();
+    const start = vi.getTimerCount();
+    triggerShow("Returned");
+    const toast = item();
+    expect(vi.getTimerCount()).toBe(start + 1);
+    dismissButtonOf(toast).click();
+    expect(toast.isConnected).toBe(false);
+    expect(vi.getTimerCount()).toBe(start);
+    await settle();
+    toast.removeAttribute("data-state");
+    list().append(toast);
+    await settle();
+    expect(message(toast)?.firstElementChild?.getAttribute("aria-hidden")).toBeNull();
+  });
+
+  it("leaves a message slot adopted elsewhere untouched when its deadline arrives", () => {
+    vi.useFakeTimers();
+    const source = showArmed("Moved");
+    const slot = message(source);
+    if (!slot) throw new Error("Missing message slot");
+    document.body.append(slot);
+    vi.advanceTimersByTime(150);
+    expect(slot.firstElementChild?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("keeps the pending deadline with a list during demotion and promotion", async () => {
+    vi.useFakeTimers();
+    disableAutoDismiss();
+    const toast = showArmed("Waiting");
+    const text = message(toast)?.firstElementChild;
+    await settle();
+    vi.advanceTimersByTime(50);
+    const first = list().cloneNode(false) as HTMLElement;
+    list().before(first);
+    await settle();
+    vi.advanceTimersByTime(500);
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+    first.remove();
+    await settle();
+    vi.advanceTimersByTime(99);
+    expect(text?.getAttribute("aria-hidden")).toBe("true");
+    vi.advanceTimersByTime(1);
+    expect(text?.getAttribute("aria-hidden")).toBeNull();
+  });
+
   // The toast is the template's one element, carrying "item" itself: a wrapper
   // around it would be what the list holds and what a dismissal takes back, so
   // it is refused rather than shown under the wrong node.
@@ -2304,6 +2494,9 @@ describe("ToastController", () => {
   it("announces listitem, status message, and dismiss button in order", async () => {
     disableAutoDismiss();
     triggerShow("File saved");
+    await vi.waitFor(() =>
+      expect(message(item())?.querySelector("[aria-hidden='true']")).toBeNull(),
+    );
 
     const phrases = await captureSpeech({ container: list(), steps: 7 });
     expect(phrases).toEqual([

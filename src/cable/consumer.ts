@@ -104,7 +104,7 @@ export function getCableConsumer(): CableConsumer {
  * Action Cable silently drops a `perform()` sent before the subscription is
  * confirmed or while the connection is down — every server-bound controller
  * must therefore gate its sends (and their local side effects: optimistic
- * updates, throttle bookkeeping) on {@link confirmed}.
+ * updates, throttle bookkeeping) on {@link ConfirmedCableSubscription.confirmed}.
  */
 export interface ConfirmedCableSubscription extends CableSubscription {
   /** True while the subscription is confirmed — `perform()` is deliverable. */

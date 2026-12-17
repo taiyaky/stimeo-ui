@@ -1,8 +1,5 @@
-<%# Markup for the theme / color-scheme toggle demo.
-    The controller persists the light/dark/system choice, follows the OS while in
-    system, and writes data-theme + color-scheme onto the target. To avoid theming the
-    whole Playground, this demo targets a local preview element instead of <html>, so
-    the preview box below reacts to the resolved theme while the page is unaffected. %>
+<%# The theme controller persists the selected mode and follows the OS in system mode.
+    Only the preview element receives data-theme and the resolved color-scheme. %>
 <div class="theme-demo">
   <div class="theme-demo__switcher" data-controller="stimeo--theme"
        data-stimeo--theme-target-value="#theme-demo-preview"

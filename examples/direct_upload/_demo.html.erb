@@ -1,11 +1,7 @@
-<%# demo.js dispatches Active Storage direct-upload:* events locally to simulate
-    uploads, including one that fails with an error event followed by end. The library
-    clones the row template per file, updates aria-valuenow / aria-valuetext /
-    data-upload-state / the --stimeo--upload-progress var, and hands completion
-    and failure announcements to the shared stimeo--announcer your app seats once,
-    in its layout (completion and failure are the transitions worth reading;
-    per-tick progress stays on each row's aria-valuenow). This demo styles the
-    bars. %>
+<%# The demo simulates Active Storage events for successful and failed uploads.
+    Each file has its own progress bar with aria-valuenow, aria-valuetext,
+    data-upload-state and --stimeo--upload-progress. The shared announcer
+    receives completion and error messages. %>
 <% done_text = t("components.direct_upload.demo.done") %>
 <% error_text = t("components.direct_upload.demo.error") %>
 <div class="direct-upload-demo">

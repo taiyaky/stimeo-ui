@@ -153,6 +153,11 @@ describe("DateRangePickerController", () => {
     ) as HTMLElement;
   const cell = (iso: string) =>
     document.querySelector<HTMLElement>(`[data-date='${iso}']`) as HTMLElement;
+  // Each grid paint assigns one date to each cell, even if the month stays the same.
+  const countGridPaints = () => {
+    const attributes = vi.spyOn(cell("2026-06-10"), "setAttribute");
+    return () => attributes.mock.calls.filter(([name]) => name === "data-date").length;
+  };
   const preset = (name: string) =>
     document.querySelector<HTMLElement>(`[data-range='${name}']`) as HTMLElement;
   const status = () =>
@@ -167,6 +172,73 @@ describe("DateRangePickerController", () => {
     cell(iso).dispatchEvent(new MouseEvent("click", { bubbles: true }));
   const hover = (iso: string) =>
     cell(iso).dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+
+  it.each([
+    ["0100-01-01", "0099-12-31", "PageUp", "next", "0100-02-01"],
+    ["0100-01-01", "0099-12-31", "prev", "next", "0100-02-01"],
+    ["9999-12-31", "10000-01-01", "PageDown", "prev", "9999-11-30"],
+    ["9999-12-31", "10000-01-01", "next", "prev", "9999-11-30"],
+  ] as const)(
+    "keeps the range at %s with %s as padding and %s as the attempted move",
+    async (date, pad, attempt, inward, expected) => {
+      await mount({ start: date, end: date });
+      expect(cell(pad).hasAttribute("inert")).toBe(true);
+      expect(cell(pad).getAttribute("aria-disabled")).toBe("true");
+      click(pad);
+
+      if (attempt === "prev" || attempt === "next") navButton(attempt).click();
+      else pressKey(cell(date), attempt, { shiftKey: true });
+      expect(cell(date).getAttribute("tabindex")).toBe("0");
+
+      navButton(inward).click();
+      await tick();
+
+      expect(cell(expected).getAttribute("tabindex")).toBe("0");
+      expect(field("start").value).toBe(date);
+      expect(field("end").value).toBe(date);
+    },
+  );
+
+  it("returns inert from a padding target painted before its connection is observed", async () => {
+    const date = "9999-12-31";
+    await mount({ start: date, end: date });
+    const picker = root();
+    const fresh = document.createElement("button");
+    fresh.setAttribute("data-stimeo--date-range-picker-target", "cell");
+    cell("10000-01-01").replaceWith(fresh);
+
+    click("9999-12-29");
+    expect(fresh.hasAttribute("inert")).toBe(true);
+    picker.removeAttribute("data-controller");
+    await tick();
+
+    expect(fresh.isConnected).toBe(true);
+    expect(fresh.hasAttribute("inert")).toBe(false);
+  });
+
+  it("returns leased inert from reused cells, removed targets and a removed identifier", async () => {
+    const date = "9999-12-31";
+    await mount({ start: date, end: date });
+    const reused = cell("10000-01-01");
+    expect(reused.hasAttribute("inert")).toBe(true);
+
+    navButton("prev").click();
+    expect(reused.hasAttribute("inert")).toBe(false);
+
+    navButton("next").click();
+    const removed = cell("10000-01-01");
+    const remaining = cell("10000-01-02");
+    expect(removed.hasAttribute("inert")).toBe(true);
+    expect(remaining.hasAttribute("inert")).toBe(true);
+    removed.removeAttribute("data-stimeo--date-range-picker-target");
+    await tick();
+    expect(removed.hasAttribute("inert")).toBe(false);
+    expect(remaining.hasAttribute("inert")).toBe(true);
+
+    root().removeAttribute("data-controller");
+    await tick();
+    expect(remaining.hasAttribute("inert")).toBe(false);
+  });
 
   it.each(
     (["Home", "End"] as const).flatMap((key) =>
@@ -598,6 +670,39 @@ describe("DateRangePickerController", () => {
     expect(document.getElementById("drp-month")?.textContent).toBe("2026年6月");
   });
 
+  it("keeps the live month label intact when revisiting confirmed endpoints", async () => {
+    await mount();
+    click("2026-06-12");
+    click("2026-06-16");
+    const label = monthLabel();
+    expect(label.textContent).toBe("June 2026");
+    const write = vi.spyOn(label, "textContent", "set");
+
+    for (const date of ["2026-06-12", "2026-06-16"]) {
+      const endpoint = cell(date);
+      endpoint.focus();
+      expect(document.activeElement).toBe(endpoint);
+      expect(endpoint.getAttribute("tabindex")).toBe("0");
+      expect(endpoint.getAttribute("aria-selected")).toBe("true");
+      expect(write).not.toHaveBeenCalled();
+    }
+
+    navButton("next").click();
+    expect(write).toHaveBeenCalledWith("July 2026");
+    expect(label.textContent).toBe("July 2026");
+  });
+
+  it("leaves the live month label quiet during same-month previews", async () => {
+    await mount();
+    const write = vi.spyOn(monthLabel(), "textContent", "set");
+    click("2026-06-10");
+    hover("2026-06-14");
+    expect(cell("2026-06-14").hasAttribute("data-range-end")).toBe(true);
+    pressKey(cell("2026-06-10"), "ArrowRight");
+    expect(cell("2026-06-11").hasAttribute("data-range-end")).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("repaints the label when the declared locale changes at runtime", async () => {
     await mount({ wrapperLang: "en" });
     expect(monthLabel().textContent).toBe("June 2026");
@@ -715,20 +820,7 @@ describe("DateRangePickerController", () => {
       "[data-stimeo--date-range-picker-target='cell']",
     )[42];
     if (!extra) throw new Error("Expected the extra date-range-picker cell");
-    const label = monthLabel();
-    const textContent = Object.getOwnPropertyDescriptor(Element.prototype, "textContent");
-    if (!textContent?.get || !textContent.set) {
-      throw new Error("Expected Element.textContent accessors");
-    }
-    let renders = 0;
-    Object.defineProperty(label, "textContent", {
-      configurable: true,
-      get: () => textContent.get?.call(label),
-      set: (value: string | null) => {
-        renders += 1;
-        textContent.set?.call(label, value);
-      },
-    });
+    const renders = countGridPaints();
     const focus = new FocusEvent("focus");
     Object.defineProperty(focus, "target", { value: extra });
     const keyboard = keyEvent("ArrowRight");
@@ -737,8 +829,10 @@ describe("DateRangePickerController", () => {
     controller().previewTo(focus);
     controller().onKeydown(keyboard);
 
-    expect(renders).toBe(0);
+    expect(renders()).toBe(0);
     expect(monthLabel().textContent).toBe("June 2026");
+    navButton("next").click();
+    expect(renders()).toBe(1);
   });
 
   it("reverses the horizontal arrows under RTL, leaving the week jump alone", async () => {
@@ -1088,26 +1182,12 @@ describe("DateRangePickerController", () => {
 
   it("renders only once for a same-month keyboard preview move", async () => {
     await mount();
-    const label = monthLabel();
-    const textContent = Object.getOwnPropertyDescriptor(Element.prototype, "textContent");
-    if (!textContent?.get || !textContent.set) {
-      throw new Error("Expected Element.textContent accessors");
-    }
-    let renders = 0;
-    Object.defineProperty(label, "textContent", {
-      configurable: true,
-      get: () => textContent.get?.call(label),
-      set: (value: string | null) => {
-        renders += 1;
-        textContent.set?.call(label, value);
-      },
-    });
     click("2026-06-10");
-    renders = 0;
+    const renders = countGridPaints();
 
     pressKey(cell("2026-06-10"), "ArrowRight");
 
-    expect(renders).toBe(1);
+    expect(renders()).toBe(1);
   });
 
   it("confirms a single-day range from the today preset", async () => {

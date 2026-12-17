@@ -1,22 +1,9 @@
-<%# Stick-to-bottom demo: the scrollable log follows new messages while you're at the
-    bottom, but holds and flags them if you've scrolled up. The Add button appends a
-    list item locally to simulate a streamed message. The jump button lives inside
-    the log (a descendant, wired with a plain data-action) and is declared as the hasNew
-    target: it carries hidden here, and the controller shows it only while messages have
-    arrived that the log did not follow. pin-on-connect starts the log at the bottom so the
-    first message is followed rather than flagged — a fresh scroll container renders at the
-    top, and the controller does this on every connect, which a once-per-document page event
-    cannot. The library follows/flags, reflects data-pinned / data-has-new and owns hidden
-    on the jump button; demo.css owns the look.
+<%# The log starts at the bottom and follows new messages while pinned. When the
+    reader scrolls up, new messages reveal the jump button. The controller reflects
+    data-pinned and data-has-new and manages the button's hidden state.
 
-    The log scrolls but its only control — the jump button — is hidden until there is
-    something to jump to, so most of the time a keyboard user cannot reach it at all
-    (WCAG 2.1.1). Rather than hand-write a tab stop, compose stimeo--scroll-area over it:
-    that controller exists for exactly this and gives the viewport tabindex="0" only while
-    it holds no rendered focusable content, so the tab stop appears and disappears in step
-    with the jump button instead of doubling up with it. It goes on a wrapper because
-    stick-to-bottom must sit on the scrolling element itself, and it takes the log as its
-    viewport target. role="region" comes free with the label below. %>
+    The enclosing scroll area uses the log as its labelled viewport. It provides a
+    Tab stop while the jump button is hidden and no other focusable content is visible. %>
 <div class="stb-demo">
   <div class="stb-demo__log-wrap" data-controller="stimeo--scroll-area">
     <div

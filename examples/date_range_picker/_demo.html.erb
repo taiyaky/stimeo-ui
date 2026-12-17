@@ -75,18 +75,15 @@
     <span data-stimeo--date-range-picker-target="status"></span>
   </span>
 
-  <%# Says on screen why two days are struck out. The dates move with today, so
-      without this the exclusion reads as a glitch rather than a demonstration. %>
+  <%# The note describes the two unavailable dates relative to today. %>
   <p class="drp__note"><%= t("components.date_range_picker.demo.blackout_note") %></p>
 
   <input type="hidden" name="start_date" data-stimeo--date-range-picker-target="startField" />
   <input type="hidden" name="end_date" data-stimeo--date-range-picker-target="endField" />
 </div>
 
-<%# Readout: what the component just reported. Purely visual — the component
-    already announces what a screen reader needs, so this line is aria-hidden to
-    keep it from being read twice. The value is a code fragment (API identifiers
-    and values), so only the label is translated. %>
+<%# This visual readout is hidden from assistive technology.
+    The label is translated and API identifiers retain their original spelling. %>
 <p class="demo-readout" aria-hidden="true">
   <span><%= t("catalog.readout.field") %></span>
   <span class="demo-readout__value" data-readout

@@ -488,16 +488,9 @@ export class TreeViewController extends Controller<HTMLElement> {
         event.preventDefault();
         this.#moveBy(item, -1);
         break;
-      // Logical, not physical: APG's Right Arrow opens a node or moves focus to its
-      // first child node, and its Left Arrow closes a node or moves focus to its
-      // parent node. Those are moves along the indentation, so they follow the
-      // writing direction, exactly as horizontal roving does. `isRtl()` is the
-      // shared detector; never introduce a second one.
-      //
-      // Direction comes from the tree, not from `item`: the tree is what lays
-      // the rows out, and a row may carry its own `dir` (an LTR path inside an
-      // RTL browser is ordinary bidi authoring). Probing the focused row instead
-      // would let one row's arrows mean the opposite of its sibling's.
+      // The forward arrow opens a node or enters its first child. The backward
+      // arrow closes it or moves to its parent. isRtl() reads the tree's writing
+      // direction so every row uses the same keys, even when a label has its own dir.
       case "ArrowRight":
         event.preventDefault();
         if (isRtl(this.element)) this.#collapseOrLeave(item);

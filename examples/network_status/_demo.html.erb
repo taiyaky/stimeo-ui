@@ -1,11 +1,6 @@
-<%# Markup for the network-status (offline-detection banner) demo.
-    The library checks navigator.onLine initially and subscribes to the window's
-    online/offline events, toggling the corresponding banner's hidden. The banners are
-    the visual half only: a region revealed at the moment of the change is not reliably
-    read, so the wording goes instead to the shared stimeo--announcer your app seats once,
-    in its layout — losing the connection interrupts (assertive), regaining it waits its
-    turn (polite). Since real online/offline is environment-dependent, the demo's demo.js
-    fakes the window events to reproduce the behavior. %>
+<%# The initial banner reflects navigator.onLine. The buttons simulate online and
+    offline events on window. The shared announcer receives an assertive message
+    when connectivity is lost and a polite message when it returns. %>
 <div class="network-demo">
   <div class="network-demo__controls">
     <button class="demo-trigger" type="button" data-network-demo="offline">

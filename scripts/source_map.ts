@@ -1,12 +1,8 @@
 /**
- * The `mappings` field of a source map (version 3): each line of the generated file is
- * a `;`-separated group of `,`-separated segments, and each segment has one, four or five
- * Base64 VLQ fields — the generated column, then the source index, the original line
- * and the original column, then the name index. Every field is stored relative to the
- * same field of the segment before it; the generated column restarts at each line.
+ * Source map fields used by the build. Other fields pass through unchanged.
+ * Each segment stores deltas from the last recorded value of each field.
+ * The generated column resets at the start of each line.
  */
-
-/** The source map fields the build reads; every other field is carried over as is. */
 export interface RawSourceMap {
   readonly version: number;
   readonly sources: readonly string[];

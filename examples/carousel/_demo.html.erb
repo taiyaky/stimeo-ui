@@ -1,13 +1,7 @@
-<%# Markup for the carousel demo.
-    The library handles slide advance, autoplay, syncing the current slide's
-    data-state / hidden / inert, the pickers' (tabs) aria-selected and roving, the
-    aria-disabled of controls that cannot be reached, and the viewport's aria-live.
-    There is no data-action anywhere: the controller delegates clicks, picker keys,
-    hover, and focus from its own element, so the markup only declares targets.
-    Autoplay deliberately demonstrates WCAG 2.2.2: the play toggle is what stops it for
-    good, while hovering, focusing, or backgrounding the tab only suspends it until that
-    condition ends. This is spelled out in the on-screen note below the carousel.
-    Transitions and layout are the consumer's CSS. %>
+<%# Autoplay starts off. The play toggle controls rotation. Hovering over
+    the carousel, focusing within it or hiding the tab suspends rotation.
+    The controller delegates clicks and picker key events, keeps inactive slides
+    hidden and inert, and updates aria-selected and tabindex on the picker tabs. %>
 <section
   class="carousel"
   data-controller="stimeo--carousel"
@@ -28,8 +22,7 @@
       <span aria-hidden="true" data-stimeo--carousel-target="offLabel">▶</span>
       <span aria-hidden="true" hidden data-stimeo--carousel-target="onLabel">❚❚</span>
     </button>
-    <%# A visual read-out only. The library makes the viewport the live region, so a
-        second one here would make a screen reader announce the change twice. %>
+    <%# The viewport is the live region. This text shows the slide status. %>
     <p
       class="carousel__status"
       data-carousel-status
@@ -79,7 +72,5 @@
   </div>
 </section>
 
-<%# On-screen explanation of the deliberate autoplay accessibility behavior, so the
-    hover and focus suspensions are understood as intentional (WCAG 2.2.2).
-    Kept outside the <section> so reading it doesn't itself pause the carousel. %>
+<%# The note describes when autoplay pauses. %>
 <p class="carousel__hint"><%= t("components.carousel.demo.hint") %></p>

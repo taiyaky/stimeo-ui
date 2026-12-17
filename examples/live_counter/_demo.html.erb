@@ -1,19 +1,7 @@
-<%# live-counter: the count's single source of truth is the DOM text
-    (server-rendered below from the channel's demo counter) plus the
-    LikesChannel stream. Clicking Like bumps the number optimistically and
-    performs increment; the server adds it to its counter and broadcasts the
-    absolute { count }, so every subscribed tab converges — open a second tab
-    and click in either. The trigger target keeps the button disabled while an
-    increment would be dropped (before the subscription confirms, during an
-    outage, after a rejection). The client id is randomized per render, which
-    identifies this tab rather than this user — a real app passes any per-client
-    string (SecureRandom.uuid). Sharing one id across tabs still converges, since
-    an echo only cancels one guess of its own size, but a per-tab id keeps every
-    echo paired with the tab that guessed it. It is printed below so two tabs
-    side by side can be told apart; an app has no reason to show it. The room comes from the
-    channel's allowlisted constant so the subscription params and the
-    server-rendered initial value below can never drift (a real app passes its
-    record id, e.g. post.id). %>
+<%# The initial count and subscription use the same room. Each tab has a random
+    client ID for matching its own updates. The button is disabled until the
+    subscription is confirmed. A click increments the displayed count immediately,
+    and LikesChannel broadcasts the server count to subscribed tabs. %>
 <% room = LikesChannel::ROOM %>
 <% tab = SecureRandom.hex(4) %>
 <div class="live-counter-demo"
@@ -36,9 +24,7 @@
       <%= t("components.live_counter.demo.like") %>
     </button>
     <p class="live-counter-demo__count">
-      <%# Server-rendered initial value: reading the channel's in-memory demo
-          counter keeps the DOM truth aligned with the server (a real app
-          renders the persisted count, e.g. post.likes_count). %>
+      <%# The server renders the room's current count. %>
       <span class="live-counter-demo__value" data-stimeo--live-counter-target="value"><%=
         LikesChannel.count(room) %></span>
       <span class="live-counter-demo__unit"><%= t("components.live_counter.demo.unit") %></span>

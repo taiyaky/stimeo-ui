@@ -1,11 +1,6 @@
-<%# Empty-state demo: add/remove items and the empty placeholder toggles itself. The
-    controller observes the list with a MutationObserver, toggles hidden on the
-    list / empty targets at the 0 <-> 1+ boundary, and reflects data-empty / data-count.
-    demo.js adds/removes <li> (standing in for Turbo Stream rows). This demo only styles
-    it; the empty placeholder's copy is owned here, and the crossing is read out — without
-    moving focus — through the shared stimeo--announcer your app seats once, in its layout
-    (a placeholder that only becomes visible at the moment of the change is not reliably
-    read, so the wording goes to a region that stands in the page independently of it). %>
+<%# The controller observes list items and updates data-count and data-empty.
+    It switches between the list and the placeholder and sends a message to
+    the shared announcer when the list becomes empty or gains its first item. %>
 <div
   class="empty-state-demo"
   data-controller="stimeo--empty-state"

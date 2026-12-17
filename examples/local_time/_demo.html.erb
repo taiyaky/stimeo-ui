@@ -1,9 +1,6 @@
-<%# Markup for the local-time demo.
-    Each <time> carries a machine-readable UTC datetime; the controller reformats the
-    visible text into the viewer's locale and timezone via Intl.DateTimeFormat, leaving
-    the datetime attribute (the screen-reader / SEO value) intact. The locale follows the
-    page language and the timezone follows the browser, so the server can emit plain UTC
-    and stay cacheable. The "starts" row leaves the time style empty to display only the date. %>
+<%# Each time element keeps its UTC datetime. Intl.DateTimeFormat formats
+    the visible text in the page language and the browser's time zone.
+    An empty time style displays only the date. %>
 <% rows = [
      { at: Time.utc(2026, 6, 8, 12, 30), key: "published", date: "medium", time: "short" },
      { at: Time.utc(2026, 1, 1, 9, 0), key: "released", date: "full", time: "short" },

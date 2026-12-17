@@ -408,8 +408,7 @@ describe("LocalTimeController", () => {
   });
 
   it("follows a dateStyle swapped in place by a morph", async () => {
-    // One Value per case: swapping several at once would let the repaint any single
-    // callback triggers cover for the four that were not wired up.
+    // Vary one Value at a time so a repaint from another callback cannot mask a missing one.
     await start(
       'data-stimeo--local-time-locale-value="en-US" ' +
         'data-stimeo--local-time-time-zone-value="UTC"',

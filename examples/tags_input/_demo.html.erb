@@ -8,9 +8,7 @@
 <% announce_added = t("components.tags_input.demo.announce_added") %>
 <% announce_removed = t("components.tags_input.demo.announce_removed") %>
 <% remove_label = t("components.tags_input.demo.remove_label") %>
-<%# Tags the demo starts with, so the list is not empty on arrival and the hidden
-    fields already carry a value. Framework names are product names, not copy, so
-    they are written here rather than in the locales. %>
+<%# The initial tags populate the list and the submitted fields on connect. %>
 <% initial_tags = %w[Rails Hotwire] %>
 <div class="tags-input" data-controller="stimeo--tags-input"
      data-stimeo--tags-input-delimiter-value=","
@@ -70,10 +68,8 @@
   </template>
 </div>
 
-<%# Readout: what the component just reported. Purely visual — the component
-    already announces what a screen reader needs, so this line is aria-hidden to
-    keep it from being read twice. The value is a code fragment (API identifiers
-    and values), so only the label is translated. %>
+<%# This visual readout is hidden from assistive technology.
+    The label is translated and API identifiers retain their original spelling. %>
 <p class="demo-readout" aria-hidden="true">
   <span><%= t("catalog.readout.field") %></span>
   <span class="demo-readout__value" data-readout

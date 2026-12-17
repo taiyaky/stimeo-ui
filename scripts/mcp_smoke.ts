@@ -1,20 +1,9 @@
 /**
- * Post-build smoke gate for the `stimeo mcp` stdio server, run by CI after
- * every build.
+ * Exercises the built CLI on Node. The stdio session checks initialization,
+ * diagnostics, resources, examples, prompts, error replies, and shutdown.
+ * File and directory checks also verify the reported inspection scope.
  *
- * Unit tests drive `McpSession` and the pure tool handlers in-process; this
- * script covers the layer they cannot reach — the **built bin**
- * (`dist/inspector/cli_bin.js`): the `mcp` argv dispatch, loading the bundled
- * manifest from `dist/`, stdout line framing, and a clean exit when the client
- * closes stdin. It runs one real MCP session end to end (initialize →
- * initialized → tools/list → tools/call → unknown method → resources/list →
- * resources/read → stimeo_example → prompts/list → prompts/get) plus the
- * `mcp --help` escape hatch, and fails CI on any deviation.
- *
- * The script is dependency-free (Bun + `node:` APIs).
- *
- * Usage: `bun scripts/mcp_smoke.ts`  (requires a prior `bun run build`;
- * exit code 1 on any failure).
+ * Run `bun scripts/mcp_smoke.ts` after `bun run build`.
  */
 
 import assert from "node:assert/strict";

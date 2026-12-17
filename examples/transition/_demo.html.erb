@@ -1,8 +1,6 @@
-<%# Transition demo: the panel is the controller element; enter/leave class values point
-    at the demo.css classes that define the timing and start/end states. The toggle button
-    lives outside the (hideable) panel, so it invokes the controller's toggle action through
-    the playground's exposed Stimulus app (window.Stimulus) in demo.js. The library only
-    stages the classes and reflects data-transition-state / hidden; demo.css owns the look. %>
+<%# The toggle button sits outside the panel and calls the controller through
+    window.Stimulus. The controller manages the enter and leave classes, data-transition-state,
+    and hidden. The stylesheet defines the timing and the start and end states. %>
 <div class="transition-demo">
   <button
     type="button"

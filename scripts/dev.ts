@@ -10,11 +10,7 @@ import { join } from "node:path";
 import process from "node:process";
 import { startDev } from "./dev_loop";
 
-/**
- * The running watcher. This file only hands it the process it runs in — each adapter
- * one expression — so that what the watcher does is decided, and tested, in
- * `scripts/dev_loop.ts`.
- */
+/** Connects the build loop to file events, process signals, and the console. */
 export const dev = startDev({
   root: join(import.meta.dirname, ".."),
   runtime: process.execPath,

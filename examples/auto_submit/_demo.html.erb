@@ -1,10 +1,6 @@
-<%# Markup for the debounced auto-submit demo.
-    The controller debounces input and then calls form.requestSubmit(). This
-    Playground has no search backend, so demo.js cancels the native submit, filters
-    the list in the browser, completes the Turbo lifecycle with a synthetic
-    turbo:submit-end (so the controller clears aria-busy and emits done), and
-    announces the result count through the shared stimeo--announcer your app seats
-    once, in its layout (the result count is read out without moving focus). %>
+<%# After 400 ms without input, the controller calls form.requestSubmit().
+    The demo cancels navigation, filters the list locally, dispatches
+    turbo:submit-end and sends the result count to the shared announcer. %>
 <%
   items = t("components.auto_submit.demo.items")
   count_template = t("components.auto_submit.demo.count_template")

@@ -1,12 +1,7 @@
-<%# Markup for the number-input (APG Spinbutton) demo.
-    Increment/decrement buttons and the arrow keys step by `step`, clamped to min/max.
-    The input is the only tab stop (buttons are tabindex="-1"); a button is disabled at
-    its boundary.
-
-    The widget owns the stepping, so it reports a step the way the browser reports its
-    own: a bubbling `input` then a bubbling `change` on its own input. That is why the
-    surrounding `stimeo--auto-submit` reacts to a button or an arrow key with nothing
-    wired between them. %>
+<%# The input is the only Tab stop. Arrow keys and buttons change the quantity
+    by one within the 0–10 range. Each button is disabled at its limit.
+    A step that changes the value emits bubbling input and change events.
+    The surrounding form submits on change after the debounce interval. %>
 <form class="number-input-demo__form"
       data-controller="stimeo--auto-submit"
       data-stimeo--auto-submit-debounce-value="400"
@@ -45,9 +40,7 @@
 </div>
 </form>
 
-<%# The readout is aria-hidden: the value is already in the field the screen reader
-    reads, so repeating it here would say it twice. The value is a code fragment
-    (API identifiers and values), so only the label is translated. %>
+<%# The visual readout mirrors the input value and is hidden from assistive technology. %>
 <p class="demo-readout" aria-hidden="true">
   <span><%= t("catalog.readout.field") %></span>
   <span class="demo-readout__value" data-readout

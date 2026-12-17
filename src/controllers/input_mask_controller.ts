@@ -83,7 +83,7 @@ function acceptedForm(regex: RegExp, char: string): string | null {
  * and a typed literal that matches is consumed. A character an IME confirmed in
  * full-width form fills a token — or consumes a literal — when its half-width
  * form is the one the mask asked for, and the half-width form is what the output
- * carries. Pure and exported for direct testing.
+ * carries. The function leaves the token map unchanged.
  */
 export function applyMask(
   value: string,

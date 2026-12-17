@@ -42,10 +42,7 @@ export default defineConfig({
       // `%o`, which throws from happy-dom's interface prototypes.
       "tests/setup/fatal-stimulus-errors.ts",
     ],
-    // The a11y suites run axe-core on the real clock; under a constrained / loaded
-    // runner (CI, Docker) those occasionally brush past Vitest's default 5s, flaking
-    // across many files at once. A wider ceiling absorbs that without masking real
-    // hangs (a genuinely stuck test still fails, just later).
+    // Accessibility checks run axe-core on the real clock within this per-test limit.
     testTimeout: 15_000,
     coverage: {
       provider: "istanbul",
@@ -55,9 +52,7 @@ export default defineConfig({
       reporter: ["text", "html", "lcov", "json-summary"],
       reportsDirectory: "coverage",
       include: ["src/**/*.ts"],
-      // Coverage ratchet: a *floor* below the current totals; `test:coverage` fails when
-      // any total drops under it. Raise these as coverage grows — the floor keeps coverage
-      // from dropping and does not ask for a perfect score.
+      // Each metric has its own minimum across the covered sources.
       thresholds: {
         statements: 89,
         branches: 75,

@@ -1,11 +1,6 @@
-<%# Markup for the scroll-restore (scroll position persistence) demo.
-    The behavior shines when the DOM is torn down and rebuilt — exactly what Turbo
-    does on navigation. To make that observable without leaving the page, the
-    "rebuild" button removes the two scroll regions and re-inserts them (demo.js).
-    The left region uses stimeo--scroll-restore (its offset is saved to
-    sessionStorage and restored on reconnect); the right one has no controller and
-    snaps back to the top, so the difference is obvious. It is behavior only — the
-    library sets no ARIA/CSS and never moves focus; the box look is demo.css's. %>
+<%# Rebuilding the two scroll regions disconnects and reconnects their contents.
+    The first region restores its saved sessionStorage offset. The second starts at the top.
+    Restoring the offset leaves focus unchanged. %>
 <div class="scroll-restore-demo" data-scroll-restore-demo>
   <p><%= t("components.scroll_restore.demo.hint") %></p>
 
@@ -22,9 +17,7 @@
       <p class="scroll-restore-demo__label" id="scroll-restore-with-label"><%= t(
         "components.scroll_restore.demo.with_label"
       ) %></p>
-      <%# Scrolls, but every child is plain <li> text: without a tab stop the list is
-          unreachable by keyboard (WCAG 2.1.1). Named by the label above rather than a new
-          string, so the two boxes stay distinguishable to a screen reader. %>
+      <%# Each scroll region is a Tab stop named by its visible label. %>
       <div
         class="scroll-restore-demo__box"
         tabindex="0"

@@ -1,20 +1,7 @@
-<%# Markup for the form-validation demo.
-    stimeo--form-validation orchestrates WHEN native constraint validation runs
-    (submit / blur / change / input) and routes each control's message into its
-    stimeo--form-field visual error — the ARIA wiring stays in form-field, and
-    the speech goes to the shared stimeo--announcer your app seats once, in its
-    layout (one assertive receiver serves every field, and it is already in the
-    accessibility tree before the first error, which is what makes the message
-    observable).
-    Rules are plain markup attributes (required, type="email", plus the
-    declarative disallow="whitespace"); the wording comes from localized
-    data-stimeo--form-validation-message-* overrides rather than the browser, so
-    the catalog reads the same in both locales. The plan listbox joins through a
-    validatable mirror: <input type="text" hidden required> — the hidden
-    ATTRIBUTE, not type="hidden", which is barred from constraint validation.
-    The authored novalidate keeps the no-JS fallback graceful (the controller
-    preserves it). Valid submissions are kept on the page by demo.js so the
-    catalog can show a success status. %>
+<%# The controller runs constraint validation and uses the localized messages
+    on each input. The name also rejects whitespace-only values. Form-field
+    manages the control's ARIA attributes and visual error. The shared announcer
+    receives error messages. The demo handles valid submissions on this page. %>
 <form class="form-validation-demo" action="#" method="get" novalidate
       data-controller="stimeo--form-validation"
       data-stimeo--form-validation-stimeo--form-field-outlet=".form-validation-demo__field">

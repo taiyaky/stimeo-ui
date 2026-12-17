@@ -1,11 +1,6 @@
-<%# Markup for the clipboard (copy & completion feedback) demo.
-    Copies via navigator.clipboard, shows the result in the visible feedback slot,
-    and hands the announcement to the shared stimeo--announcer your app seats once,
-    in its layout. Keep the feedback slot free of live-region semantics — the
-    announcer already reads the result, so a role="status" here would say it twice.
-    For localization the visible labels come from the copied-label / error-label
-    Values and the spoken ones from the announce-copied-text / announce-error-text
-    Values. The look per data-state (idle / copied / error) lives in demo.css. %>
+<%# The copy button writes the source value to the clipboard. The feedback slot
+    displays the localized result. The shared announcer receives the message
+    from announce-copied-text or announce-error-text. %>
 <div
   class="clipboard"
   data-controller="stimeo--clipboard"
@@ -35,11 +30,8 @@
   <span class="clipboard__feedback" data-stimeo--clipboard-target="feedback"></span>
 </div>
 
-<%# Second form: hand the result straight to a toast. The copy event carries the
-    wording, so `stimeo--clipboard:copy->stimeo--toast#show` is the whole wire — no
-    feedback slot and no consumer JS. The announce-* Values are left empty on
-    purpose: the toast's message slot is a role="status" live region, so wiring the
-    shared announcer as well would read the same result twice. %>
+<%# The copy event passes its message to the toast's role="status" slot.
+    This example leaves the clipboard announcement values unset. %>
 <h3 class="clipboard-toast__heading"><%= t("components.clipboard.demo.toast_heading") %></h3>
 
 <div

@@ -1,9 +1,6 @@
-<%# Lazy-frame demo: in production the controller goes on a <turbo-frame> and writes its
-    held url to src to start the Turbo load. The catalog runs Turbo, so to avoid a real
-    fetch this demo puts the controller on a plain <div> (writing src to a div is inert)
-    and demo.js swaps the placeholder on the load event — demonstrating the lazy *trigger*
-    (it fires only once the frame scrolls into view, thanks to the spacer above it). The
-    library only writes src and reflects data-lazy-loaded. %>
+<%# The controller sets src and data-lazy-loaded when the element enters the viewport.
+    On a turbo-frame the URL starts a fetch. This div makes no request, and the demo
+    replaces the placeholder when the controller emits its load event. %>
 <div class="lazy-frame-demo">
   <p class="lazy-frame-demo__hint"><%= t("components.lazy_frame.demo.hint") %></p>
   <div class="lazy-frame-demo__spacer" aria-hidden="true"></div>

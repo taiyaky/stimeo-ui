@@ -1,10 +1,6 @@
-<%# Markup for the form-field demo.
-    Associates label / description / error with the control via aria-describedby /
-    aria-invalid / aria-errormessage. Showing/clearing the error uses the action
-    parameter (message) and #clearError. The error text is spoken assertively by the
-    shared stimeo--announcer your app seats once, in its layout — a region that stands
-    in the accessibility tree ahead of the first error, which is what makes the message
-    observable. The look switches on data-stimeo--form-field-invalid and aria-invalid. %>
+<%# The label's for attribute identifies the input. The controller manages
+    aria-describedby, aria-invalid and aria-errormessage. The buttons set
+    and clear the error. The shared announcer receives the error message. %>
 <div class="form-field-demo" data-controller="stimeo--form-field"
      data-stimeo--form-field-focus-on-error-value="true">
   <label class="form-field-demo__label" for="ff-email">
@@ -21,8 +17,7 @@
     <%= t("components.form_field.demo.hint") %>
   </p>
 
-  <%# Note clarifying the demo's intent (this part only wires up the error state;
-      it doesn't validate or clear the value). %>
+  <%# The buttons change the error state without validating or clearing the value. %>
   <p class="form-field-demo__note"><%= t("components.form_field.demo.note") %></p>
 
   <%# Visual error region. Starts hidden; speech is delegated to the shared announcer. %>

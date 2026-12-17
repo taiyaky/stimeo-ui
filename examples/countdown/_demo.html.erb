@@ -1,18 +1,7 @@
-<%# Markup for the countdown (timer) demo.
-    Fills the days/hours/minutes/seconds slots with the time remaining until the
-    deadline, updating every interval (default 1000ms). role="timer" + aria-live="off"
-    avoids per-second announcements; the status slot carries the completion text
-    visually and the shared stimeo--announcer your app seats once, in its layout,
-    reads it out, so it is said exactly once (reaching zero is the transition worth
-    reading; the ticking numbers in between are state the reader can query).
-    The deadline is computed in ERB to always be in the future.
-    The pause/resume/reset buttons sit outside the timer. demo.js dispatches their
-    countdown:* events on the timer, where data-action binds each event to its action.
-    This demo behaves as a *duration* timer (a fixed length counted from "now"): the
-    deadline is now + the duration below, and Reset re-anchors it to now + the same
-    duration so the clock returns to the full time. The library only counts down to
-    whatever deadline it is given; demo.js owns that duration→deadline policy and exposes
-    the length via data-countdown-duration-ms. %>
+<%# This timer counts down to a deadline one hour from page render.
+    The external buttons dispatch pause, resume and reset events on the timer.
+    Reset sets a fresh one-hour deadline. The timer has aria-live="off"
+    and sends the completion message to the shared announcer. %>
 <% countdown_duration = 1.hour %>
 <div class="countdown-demo" data-countdown-duration-ms="<%= countdown_duration.to_i * 1000 %>">
   <div
@@ -43,7 +32,7 @@
       <span class="countdown__value" data-stimeo--countdown-target="seconds">00</span>
       <span class="countdown__label"><%= t("components.countdown.demo.seconds") %></span>
     </span>
-    <%# Visual only: the announcer says this once, so a live region here would repeat it. %>
+    <%# The status slot displays the completion message. %>
     <span class="countdown__status" data-stimeo--countdown-target="status"></span>
   </div>
 

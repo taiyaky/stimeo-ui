@@ -16,9 +16,7 @@ Gem::Specification.new do |spec|
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.1"
 
-  # `homepage` points at the demo/docs site (funnels RubyGems visitors there).
-  # The code/issue/changelog/docs links use distinct URIs so every metadata key
-  # stays unique — `gem build` warns on duplicate URIs.
+  # RubyGems lists the source, issues, changelog, and documentation separately.
   repo = "https://github.com/taiyaky/stimeo-ui"
   spec.metadata["source_code_uri"] = repo
   spec.metadata["bug_tracker_uri"] = "#{repo}/issues"
@@ -27,11 +25,7 @@ Gem::Specification.new do |spec|
   spec.metadata["rubygems_mfa_required"] = "true"
 
 
-  # The gem distributes prebuilt browser JS — no .d.ts/.map (those stay
-  # on npm for bundler users) and no dist/inspector/ (the Node CLI; the generator
-  # excludes it from the vendor copy, so keep it out of the payload too). An
-  # empty dist/ would produce a gem whose generator vendors nothing, so fail the
-  # build loudly instead.
+  # The installer vendors browser JavaScript. The gem ships Inspector data separately.
   dist_files = Dir["dist/**/*.js"].select { |f| File.file?(f) }
                                   .reject { |f| f.start_with?("dist/inspector/") }
   if dist_files.empty?

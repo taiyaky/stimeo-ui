@@ -1,13 +1,7 @@
-<%# Markup for the calendar (APG Date Picker Dialog) demo.
-    stimeo--calendar provides the displayed month label via Intl.DateTimeFormat,
-    date navigation via roving focus, month transitions, 42-cell sync, and min/max
-    boundary limits.
-
-    Two optional templates tell a screen reader about the selection in words:
-    announce-text speaks a pick when it is made, and selected-label names the
-    selected day's cell, for a screen reader that does not speak aria-selected on
-    a grid cell. Keep {day} or {date} in the label so the visible number stays in
-    the cell's name. %>
+<%# The inline calendar displays a month in a 42-cell grid with roving focus.
+    The min and max values bound selection. The announce-text template supplies
+    the selection message. The selected-label template names the selected cell.
+    Include {day} or {date} to keep the visible day number in its accessible name. %>
 <div
   class="calendar-demo demo-card"
   data-controller="stimeo--calendar"
@@ -139,10 +133,8 @@
   </table>
 </div>
 
-<%# Readout: what the component just reported. Purely visual — the component
-    already announces what a screen reader needs, so this line is aria-hidden to
-    keep it from being read twice. The value is a code fragment (API identifiers
-    and values), so only the label is translated. %>
+<%# This visual readout is hidden from assistive technology.
+    The label is translated and API identifiers retain their original spelling. %>
 <p class="demo-readout" aria-hidden="true">
   <span><%= t("catalog.readout.field") %></span>
   <span class="demo-readout__value" data-readout

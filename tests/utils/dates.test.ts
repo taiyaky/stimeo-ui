@@ -26,6 +26,18 @@ describe("dates util", () => {
     expect(toISOMonthString(date as Date)).toBe("2026-06");
   });
 
+  it.each(["0100-01-01", "0999-06-01", "9999-12-31"])("round-trips %s", (iso) => {
+    const date = parseISODateString(iso);
+    if (!date) throw new Error("Expected a supported date");
+    expect(toISODateString(date)).toBe(iso);
+    expect(toISOMonthString(date)).toBe(iso.slice(0, 7));
+  });
+
+  it.each(["0099-12", "10000-01"])("rejects unsupported month %s", (month) => {
+    expect(parseISOMonthString(month)).toBeNull();
+    expect(parseISODateString(`${month}-01`)).toBeNull();
+  });
+
   it("rejects a calendar-invalid date instead of rolling over", () => {
     // 2026 is not a leap year, so Feb 29 / Feb 31 must be rejected, not
     // silently shifted to March.
@@ -153,10 +165,10 @@ describe("dateInMonthClamped", () => {
 });
 
 describe("clamped date shifts", () => {
-  it("keeps numeric year construction independent of month overflow", () => {
+  it("uses the same literal year for year shifts and month overflow", () => {
     const source = new Date(100, 1, 28);
-    expect(toISODateString(shiftYearClamped(source, -1))).toBe("1999-02-28");
-    expect(toISODateString(shiftMonthClamped(source, -12))).toBe("99-02-28");
+    expect(toISODateString(shiftYearClamped(source, -1))).toBe("0099-02-28");
+    expect(toISODateString(shiftMonthClamped(source, -12))).toBe("0099-02-28");
     expect(source.getFullYear()).toBe(100);
   });
 

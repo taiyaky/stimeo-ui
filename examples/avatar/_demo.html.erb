@@ -4,9 +4,7 @@
     The library only tracks the source and its load state, exposing empty / loading /
     loaded / error on data-state; shape, color, and size are drawn by demo.css. %>
 <div class="avatar-demo">
-  <%# 1. An avatar that loads successfully. The src is a self-contained data-URI SVG that
-      draws a person silhouette (a picture, not letters) so the "loaded image" state reads
-      clearly different from the initials fallback below. %>
+  <%# 1. The inline SVG displays a silhouette when the image loads. %>
   <figure class="avatar-demo__item">
     <span
       class="avatar"
@@ -30,9 +28,7 @@
     <figcaption><%= t("components.avatar.demo.caption_ok") %></figcaption>
   </figure>
 
-  <%# 2. An avatar that fails to load (nonexistent path → fallback initials). The browser
-      logs an expected 404 for the missing image — that is the point: it triggers the error
-      → fallback path the library handles. %>
+  <%# 2. A missing image triggers the initials fallback. %>
   <figure class="avatar-demo__item">
     <span
       class="avatar"

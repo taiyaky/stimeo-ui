@@ -89,6 +89,130 @@ describe("NumberInputController", () => {
     return seen;
   };
 
+  it("exposes the settled quantity before the first focus and before each step report", () => {
+    const field = input();
+    expect(field.getAttribute("aria-valuetext")).toBe("0");
+    const reported: (string | null)[] = [];
+    field.addEventListener("input", () => reported.push(field.getAttribute("aria-valuetext")));
+    press("ArrowUp");
+    incrementBtn().click();
+    expect(reported).toEqual(["10", "20"]);
+  });
+
+  it("preserves value text removed immediately before a reconnection", async () => {
+    const field = input();
+    field.removeAttribute("aria-valuetext");
+    application.unload("stimeo--number-input");
+    application.register("stimeo--number-input", NumberInputController);
+    await tick();
+    incrementBtn().click();
+    expect(field.value).toBe("10");
+    expect(field.hasAttribute("aria-valuetext")).toBe(false);
+  });
+
+  it("releases value text on a field used and removed before target observation", () => {
+    const transient = document.createElement("input");
+    transient.type = "number";
+    transient.value = "20";
+    transient.setAttribute("data-stimeo--number-input-target", "input");
+    input().before(transient);
+    incrementBtn().click();
+    expect(transient.getAttribute("aria-valuetext")).toBe("30");
+    transient.remove();
+    application.unload("stimeo--number-input");
+    expect(transient.hasAttribute("aria-valuetext")).toBe(false);
+  });
+
+  it("releases value text when the only input leaves a connected controller", async () => {
+    const field = input();
+    expect(field.getAttribute("aria-valuetext")).toBe("0");
+    field.remove();
+    await tick();
+    expect(field.hasAttribute("aria-valuetext")).toBe(false);
+  });
+
+  it("preserves an authored removal when a morph drops the field's ownership attributes", async () => {
+    const field = input();
+    field.removeAttribute("aria-valuetext");
+    incrementBtn().click();
+    expect(field.hasAttribute("aria-valuetext")).toBe(false);
+    field.removeAttribute("data-stimeo--number-input-authored-valuetext");
+    field.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await tick();
+    expect(field.hasAttribute("aria-valuetext")).toBe(false);
+  });
+
+  it("keeps authored value text that later matches a previously generated quantity", () => {
+    const field = input();
+    expect(field.getAttribute("aria-valuetext")).toBe("0");
+    field.setAttribute("aria-valuetext", "Two boxes");
+    incrementBtn().click();
+    expect(field.getAttribute("aria-valuetext")).toBe("Two boxes");
+    field.setAttribute("aria-valuetext", "0");
+    application.unload("stimeo--number-input");
+    expect(field.getAttribute("aria-valuetext")).toBe("0");
+  });
+
+  it("suspends the quantity text for drafts and blanks and restores it on confirmation", async () => {
+    const field = input();
+    field.focus();
+    field.value = "18";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(field.getAttribute("aria-valuetext")).toBeNull();
+    field.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await tick();
+    expect(field.getAttribute("aria-valuetext")).toBeNull();
+    field.value = "0";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(field.getAttribute("aria-valuetext")).toBe("0");
+    field.value = "";
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(field.getAttribute("aria-valuetext")).toBeNull();
+    field.value = "18";
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(field.getAttribute("aria-valuetext")).toBe("20");
+  });
+
+  it.each(["1 box", ""])(
+    "preserves initially authored value text %j and its removal",
+    async (text) => {
+      const previous = input();
+      const replacement = document.createElement("input");
+      replacement.type = "number";
+      replacement.value = "30";
+      replacement.setAttribute("data-stimeo--number-input-target", "input");
+      replacement.setAttribute("aria-valuetext", text);
+      previous.replaceWith(replacement);
+      await tick();
+      expect(previous.hasAttribute("aria-valuetext")).toBe(false);
+      expect(replacement.getAttribute("aria-valuetext")).toBe(text);
+      incrementBtn().click();
+      expect(replacement.getAttribute("aria-valuetext")).toBe(text);
+      replacement.removeAttribute("aria-valuetext");
+      incrementBtn().click();
+      expect(replacement.hasAttribute("aria-valuetext")).toBe(false);
+    },
+  );
+
+  it.each(["2 boxes", "", null])(
+    "yields to a later value description %j, including on restore",
+    async (text) => {
+      const field = input();
+      expect(field.getAttribute("aria-valuetext")).toBe("0");
+      if (text === null) field.removeAttribute("aria-valuetext");
+      else field.setAttribute("aria-valuetext", text);
+      press("ArrowUp");
+      expect(field.getAttribute("aria-valuetext")).toBe(text);
+      application = await restoreFromCache(application, (restored) =>
+        restored.register("stimeo--number-input", NumberInputController),
+      );
+      incrementBtn().click();
+      expect(input().getAttribute("aria-valuetext")).toBe(text);
+      controller().disconnect();
+      expect(input().getAttribute("aria-valuetext")).toBe(text);
+    },
+  );
+
   // A native `<input type="number">` reports arrow and spinner edits as `input`
   // then `change`. This widget owns that stepping, so it owes the same pair on
   // the same element — a form listening for either otherwise never hears the edit.
@@ -1358,11 +1482,11 @@ describe("NumberInputController on a custom spinbutton host", () => {
 
   it("announces the spinbutton role, name, range, and value in order", async () => {
     const before = await captureSpeech({ container: input(), steps: 0 });
-    expect(before).toEqual(["spinbutton, Level, max value 5, min value 1, 3"]);
+    expect(before).toEqual(["spinbutton, Level, max value 5, min value 1, current value 3"]);
 
     keyboardPress(input(), "ArrowUp");
     const after = await captureSpeech({ container: input(), steps: 0 });
-    expect(after).toEqual(["spinbutton, Level, max value 5, min value 1, 4"]);
+    expect(after).toEqual(["spinbutton, Level, max value 5, min value 1, current value 4"]);
   });
 
   it("syncs aria-valuenow/min/max on the spinbutton", () => {
@@ -1395,6 +1519,31 @@ describe("NumberInputController on a custom spinbutton host", () => {
     expect(input().getAttribute("aria-valuenow")).toBe("4");
   });
 
+  it("restores a retained spinbutton's quantity after its generated attributes are morphed away", async () => {
+    const field = input();
+    field.removeAttribute("aria-valuetext");
+    field.removeAttribute("data-stimeo--number-input-aria-valuetext-lease");
+    root().setAttribute("data-stimeo--number-input-max-value", "2");
+    field.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await tick();
+    expect(field.value).toBe("2");
+    expect(field.getAttribute("aria-valuetext")).toBe("2");
+  });
+
+  it("describes only the active spinbutton when a new first input is inserted", async () => {
+    const old = input();
+    const first = old.cloneNode(true) as HTMLInputElement;
+    first.value = "4";
+    old.before(first);
+    await tick();
+    expect(first.getAttribute("aria-valuetext")).toBe("4");
+    expect(old.getAttribute("aria-valuetext")).toBeNull();
+    first.remove();
+    await tick();
+    expect(first.getAttribute("aria-valuetext")).toBeNull();
+    expect(old.getAttribute("aria-valuetext")).toBe("3");
+  });
+
   it("restores authored ARIA when the controller disconnects", () => {
     expect(input().getAttribute("aria-valuenow")).toBe("3");
     controller().disconnect();
@@ -1417,12 +1566,15 @@ describe("NumberInputController on a custom spinbutton host", () => {
       restored.register("stimeo--number-input", NumberInputController),
     );
     expect(input().getAttribute("aria-valuenow")).toBe("3");
+    keyboardPress(input(), "ArrowUp");
+    expect(input().getAttribute("aria-valuetext")).toBe("4");
 
     controller().disconnect();
 
     expect(input().getAttribute("aria-valuenow")).toBe("99");
     expect(input().getAttribute("aria-valuemin")).toBe("-99");
     expect(input().getAttribute("aria-valuemax")).toBe("99");
+    expect(input().hasAttribute("aria-valuetext")).toBe(false);
     expect(
       input()
         .getAttributeNames()

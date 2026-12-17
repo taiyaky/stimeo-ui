@@ -70,6 +70,87 @@ describe("CalendarController", () => {
     await delay(50);
   });
 
+  it.each([
+    ["0100-01-01", "0099-12-31", "PageUp", "btn-prev"],
+    ["9999-12-31", "10000-01-01", "PageDown", "btn-next"],
+  ] as const)(
+    "keeps the tab stop and declaration at year boundary %s",
+    async (date, pad, key, button) => {
+      const calendar = document.querySelector<HTMLElement>("#calendar");
+      if (!calendar) throw new Error("Expected calendar");
+      await writeValueAttribute(calendar, "data-stimeo--calendar-min-value", "");
+      await writeValueAttribute(calendar, "data-stimeo--calendar-max-value", "");
+      await writeValueAttribute(calendar, "data-stimeo--calendar-selected-value", date);
+      const month = date.slice(0, 7);
+      await writeValueAttribute(calendar, "data-stimeo--calendar-month-value", month);
+      const cell = calendar.querySelector<HTMLElement>(`[data-date="${date}"]`);
+      if (!cell) throw new Error("Expected boundary date");
+      const padding = calendar.querySelector<HTMLElement>(`[data-date="${pad}"]`);
+      expect(padding?.hasAttribute("inert")).toBe(true);
+      expect(padding?.getAttribute("aria-disabled")).toBe("true");
+
+      press(cell, key, { shiftKey: true });
+      await tick();
+      expect(calendar.getAttribute("data-stimeo--calendar-month-value")).toBe(month);
+      document.getElementById(button)?.click();
+      await tick();
+
+      expect(calendar.getAttribute("data-stimeo--calendar-month-value")).toBe(month);
+      expect(calendar.querySelector('[tabindex="0"]')?.getAttribute("data-date")).toBe(date);
+    },
+  );
+
+  it("returns leased inert from reused cells, removed targets and a removed identifier", async () => {
+    const root = document.querySelector<HTMLElement>("#calendar");
+    if (!root) throw new Error("Expected calendar");
+    await writeValueAttribute(root, "data-stimeo--calendar-min-value", "");
+    await writeValueAttribute(root, "data-stimeo--calendar-max-value", "");
+    await writeValueAttribute(root, "data-stimeo--calendar-month-value", "9999-12");
+    const padding = () => {
+      const el = root.querySelector<HTMLElement>('[data-date="10000-01-01"]');
+      if (!el) throw new Error("Expected year padding");
+      expect(el.hasAttribute("inert")).toBe(true);
+      return el;
+    };
+    const reused = padding();
+
+    document.getElementById("btn-prev")?.click();
+    await tick();
+    expect(reused.hasAttribute("inert")).toBe(false);
+
+    document.getElementById("btn-next")?.click();
+    await tick();
+    const removed = padding();
+    const remaining = root.querySelector('[data-date="10000-01-02"]');
+    expect(remaining?.hasAttribute("inert")).toBe(true);
+    removed.removeAttribute("data-stimeo--calendar-target");
+    await tick();
+    expect(removed.hasAttribute("inert")).toBe(false);
+    expect(remaining?.hasAttribute("inert")).toBe(true);
+
+    root.removeAttribute("data-controller");
+    await tick();
+    expect(remaining?.hasAttribute("inert")).toBe(false);
+  });
+
+  it.each(["0099-12-31", "10000-01-01", "2026-05-32"])(
+    "does not publish the date of an unpainted invalid day: %s",
+    async (invalid) => {
+      const root = document.querySelector<HTMLElement>("#calendar");
+      if (!root) throw new Error("Expected calendar");
+      await writeValueAttribute(root, "data-stimeo--calendar-min-value", "");
+      await writeValueAttribute(root, "data-stimeo--calendar-max-value", "");
+      const cell = root.querySelector<HTMLElement>('[data-date="2026-05-20"]');
+      if (!cell) throw new Error("Expected day");
+      const select = vi.fn();
+      root.addEventListener("stimeo--calendar:select", select);
+      cell.setAttribute("data-date", invalid);
+      cell.click();
+      expect(root.getAttribute("data-stimeo--calendar-selected-value")).toBe("2026-05-31");
+      expect(select).not.toHaveBeenCalled();
+    },
+  );
+
   it("announces only committed date changes after focus with authored wording", async () => {
     const calendar = document.querySelector<HTMLElement>("#calendar");
     const first = calendar?.querySelector<HTMLElement>("[data-date='2026-05-20']");
@@ -899,9 +980,8 @@ describe("CalendarController", () => {
     expect(disabled?.getAttribute("aria-selected")).not.toBe("true");
   });
   it("keeps exactly one focusable day when selected sits outside the shown month", async () => {
-    // Roving tabindex is the grid's only way in: the paint gives tabindex="0" to
-    // the cell matching focusedDate, so a focusedDate outside the 42 rendered
-    // days leaves every cell at -1 and the grid unreachable by Tab.
+    // When the selection falls outside the grid, the first day of the shown
+    // month provides the single tab stop.
     document.body.innerHTML = `
       <div id="cal2" data-controller="stimeo--calendar"
            data-stimeo--calendar-month-value="2026-05"

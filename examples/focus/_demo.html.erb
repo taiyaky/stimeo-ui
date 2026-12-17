@@ -1,10 +1,6 @@
-<%# stimeo--focus demo: the Activate button sits outside the scope, so it invokes the
-    controller's activate action through the playground's exposed Stimulus app
-    (window.Stimulus) in demo.js. Once active, Tab cycles within the box, focus lands on
-    the initial target, and Escape or the Release button (a descendant, wired with a plain
-    data-action) ends it and restores focus. inert is left off so the soft boundary does
-    not isolate the rest of the catalog page. The library only manages focus and reflects
-    data-focus-trapped; demo.css owns the look. %>
+<%# The external button toggles the focus scope. Activation focuses the input
+    and keeps Tab within the scope. Escape or Release restores focus.
+    The surrounding content remains interactive. %>
 <div class="focus-demo">
   <button
     type="button"

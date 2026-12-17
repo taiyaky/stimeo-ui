@@ -13,9 +13,7 @@
   <div
     class="overflow-demo__bar"
     data-controller="stimeo--overflow-menu"
-    <%# A group, not a toolbar: these buttons stay in the normal Tab order. The
-        single-tab-stop roving an APG Toolbar implies belongs to stimeo--toolbar,
-        which this controller does not provide. %>
+    <%# Each visible button in this group is a separate Tab stop. %>
     role="group"
     aria-label="<%= t("components.overflow_menu.name") %>">
     <div class="overflow-demo__items" data-stimeo--overflow-menu-target="items">
@@ -44,8 +42,7 @@
         data-action="click->stimeo--menu#toggle keydown->stimeo--menu#onTriggerKeydown">
         <%= t("components.overflow_menu.demo.more") %>
       </button>
-      <%# A div, not a ul: the controller appends the items themselves, and a ul may only
-          hold li children. One container shape keeps the markup contract unambiguous. %>
+      <%# The controller moves the buttons directly into this menu. %>
       <div class="overflow-demo__menu" role="menu" aria-labelledby="overflow-menu-trigger"
            data-stimeo--menu-target="menu" hidden></div>
     </div>

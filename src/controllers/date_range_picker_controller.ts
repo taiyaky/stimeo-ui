@@ -9,6 +9,7 @@ import {
 import { AttributeLease } from "../utils/attribute_lease";
 import {
   dateInMonthClamped,
+  isSupportedCalendarYear,
   monthGridDays,
   monthLabelFormatter,
   parseISODateString,
@@ -106,11 +107,9 @@ const GRID_SIZE = 42;
  * range is not sent, and focus stays where the replacing move put it. The seed
  * `connect()` reads out of the hidden fields is written back silently.
  *
- * Availability is declarative on both axes: `min` / `max` bound the selectable
- * interval and `disabledDates` excludes individual dates inside it. Both are
- * render inputs, so a cell's `aria-disabled` is derived during the paint that
- * needs it rather than written back afterwards — selection, preview, and the
- * grid paint all read one predicate and cannot disagree. A painted-month
+ * Within supported years, selection, preview, and grid painting share one
+ * predicate for `min`, `max`, and `disabledDates`. Cells outside those years
+ * are inert and always have `aria-disabled` set to true. A painted-month
  * navigation dispatches `monthchange` with `{ month }` as a notification (for
  * fetching a month's availability, say); the fetched result comes back in
  * through `disabledDates`, which repaints on its own.
@@ -203,6 +202,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
 
   /** Borrows `aria-label` on a confirmed endpoint, to give back once the cell stops being one. */
   readonly #cellLabel = new AttributeLease<HTMLElement>("aria-label", this.identifier);
+  readonly #cellInert = new AttributeLease<HTMLElement>("inert", this.identifier);
 
   /**
    * Collapses a morph that swaps render inputs into one repaint, and refuses the
@@ -246,6 +246,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
       !(this.element.getAttribute("data-controller") ?? "").split(/\s+/).includes(this.identifier)
     ) {
       this.#cellLabel.returnAll();
+      this.#cellInert.returnAll();
     }
   }
 
@@ -280,6 +281,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     queueMicrotask(() => {
       if (this.cellTargets.includes(cell)) return;
       this.#cellLabel.return(cell);
+      this.#cellInert.return(cell);
     });
   }
 
@@ -348,7 +350,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     const cell = this.#cellFrom(origin);
     if (!cell) return;
     const date = cell.getAttribute("data-date");
-    if (!date || !this.#isSelectable(date)) return;
+    if (!date || !parseISODateString(date) || !this.#isSelectable(date)) return;
     this.#choose(date, reason);
   }
 
@@ -359,13 +361,13 @@ export class DateRangePickerController extends Controller<HTMLElement> {
       return;
     const cell = this.#cellFrom(origin);
     if (!cell) return;
-    const date = cell.getAttribute("data-date");
-    if (!date) return;
+    const date = cell.getAttribute("data-date") ?? "";
+    const parsed = parseISODateString(date);
+    if (!parsed) return;
     let shouldRender = false;
     // Focus moves the roving tabindex; hover does not.
     if (event?.type.startsWith("focus")) {
-      const parsed = parseISODateString(date);
-      if (parsed) this.#focusedDate = parsed;
+      this.#focusedDate = parsed;
       shouldRender = cell.getAttribute("tabindex") !== "0";
     }
     // An unavailable day can hold focus (APG keeps disabled cells reachable) but
@@ -531,6 +533,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
 
   /** Moves roving focus to `date`, transitioning the month when needed. */
   #moveFocusTo(date: Date): void {
+    if (!isSupportedCalendarYear(date.getFullYear())) return;
     this.#focusedDate = date;
     const iso = toISODateString(date);
     // Availability is known from the Values, not from the cells, so a target in
@@ -572,6 +575,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     const info = parseISOMonthString(this.#viewMonth);
     if (!info) return;
     const target = dateInMonthClamped(this.#focusedDate, info.year, info.month + delta);
+    if (!isSupportedCalendarYear(target.getFullYear())) return;
     this.#viewMonth = toISOMonthString(target);
     this.#focusedDate = target;
     this.#render();
@@ -611,7 +615,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
 
     if (this.hasMonthLabelTarget) {
       const formatter = monthLabelFormatter(resolveLocale(this.element, this.localeValue));
-      this.monthLabelTarget.textContent = formatter.format(new Date(year, month - 1, 1));
+      setText(this.monthLabelTarget, formatter.format(new Date(year, month - 1, 1)));
     }
 
     const [rangeStart, rangeEnd] = this.#visualRange();
@@ -626,19 +630,21 @@ export class DateRangePickerController extends Controller<HTMLElement> {
       if (!el || !date) continue;
       const iso = toISODateString(date);
 
+      const supported = isSupportedCalendarYear(date.getFullYear());
       el.setAttribute("data-date", iso);
-      const dayText = String(date.getDate());
-      if (el.textContent !== dayText) el.textContent = dayText;
+      setText(el, String(date.getDate()));
       el.setAttribute("data-outside", String(date.getMonth() !== month - 1));
       el.setAttribute("data-today", String(iso === todayStr));
       el.setAttribute("tabindex", iso === focusedStr ? "0" : "-1");
 
-      if (this.#isSelectable(iso)) el.removeAttribute("aria-disabled");
+      if (supported) this.#cellInert.return(el);
+      else this.#cellInert.write(el, "");
+      if (supported && this.#isSelectable(iso)) el.removeAttribute("aria-disabled");
       else el.setAttribute("aria-disabled", "true");
 
       const isStart = !!rangeStart && iso === rangeStart;
       const isEnd = !!rangeEnd && iso === rangeEnd && rangeEnd !== rangeStart;
-      const inside = !!rangeStart && !!rangeEnd && iso > rangeStart && iso < rangeEnd;
+      const inside = supported && !!rangeStart && !!rangeEnd && iso > rangeStart && iso < rangeEnd;
       el.toggleAttribute("data-range-start", isStart);
       el.toggleAttribute("data-range-end", isEnd);
       el.toggleAttribute("data-in-range", inside);
@@ -803,14 +809,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     }
   }
 
-  /**
-   * True when `iso` may be chosen as a range endpoint.
-   *
-   * The single availability question in the controller: the grid paint, the
-   * preview, and both commit paths ask it, so a cell's `aria-disabled` and what
-   * a click on that cell does are the same decision rather than two that have to
-   * be kept in step.
-   */
+  /** Checks the declared bounds and disabled dates for a supported ISO date. */
   #isSelectable(iso: string): boolean {
     return !this.#outOfBounds(iso) && !this.#disabledDates.has(iso);
   }
@@ -857,6 +856,11 @@ export class DateRangePickerController extends Controller<HTMLElement> {
         : null;
     return cell && this.cellTargets.includes(cell) ? cell : null;
   }
+}
+
+/** Preserves unchanged text nodes in the live month heading and focused grid cells. */
+function setText(element: HTMLElement, text: string): void {
+  if (element.textContent !== text) element.textContent = text;
 }
 
 /** Returns a new Date `n` days from `date`. */

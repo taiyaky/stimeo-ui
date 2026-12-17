@@ -1,11 +1,6 @@
-<%# Markup for the progress (progress bar) demo.
-    The library syncs role="progressbar" and aria-value*, and exposes the ratio as
-    --stimeo--progress-ratio (0–1). The bar's width and color live in demo.css.
-    Completion is handed to the shared stimeo--announcer your app seats once, in its
-    layout — aria-valuenow is state a reader can query, not a notification, so reaching
-    the end is the one thing read out.
-    The control buttons sit beside the progressbar. demo.js dispatches progress:set
-    on the progressbar, whose data-action binding calls setValue. %>
+<%# The progress bar exposes aria-valuenow and --stimeo--progress-ratio (0–1).
+    The buttons dispatch progress:set to update the value. The controller sends a
+    completion message to the shared announcer when progress reaches the maximum. %>
 <div class="progress-demo">
   <div
     class="progress"

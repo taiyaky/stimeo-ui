@@ -1,19 +1,12 @@
-<%# Markup for the bulk-select / batch action bar demo.
-    The controller links the select-all box to the rows (with indeterminate), reveals
-    the sticky bar once one or more rows are selected, keeps the count, and hands that
-    count to the shared stimeo--announcer your app seats once, in its layout, using the
-    wording in announce-text-value (the bar is revealed with its count already in place,
-    which a live region of its own could not announce). Row changes are handled by
-    delegation, so the "Add row" button (demo.js) works without per-row wiring, and rows
-    it appends are reconciled on their own. %>
+<%# The select-all checkbox reflects the rows on this page. The controller
+    handles added rows, displays the toolbar when the selection is nonempty
+    and sends the selected count to the shared announcer. %>
 <%# Sample rows come from the locale file so the table reads in the page language. %>
 <%
   rows = t("components.bulk_select.demo.rows")
   announce_text = t("components.bulk_select.demo.announce_text")
 %>
-<%# The two-stage pattern only reads if the page says it is one page of many, so the
-    demo states where total-count-value's 42 comes from. Nothing here is required by
-    the controller — a single-page table simply omits the selectAllPages control. %>
+<%# The selectAllPages button extends the selection to all 42 records. %>
 <div class="bulk-demo" data-controller="stimeo--bulk-select"
      data-stimeo--bulk-select-total-count-value="42"
      data-stimeo--bulk-select-announce-text-value="<%= announce_text %>">

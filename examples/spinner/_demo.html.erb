@@ -1,11 +1,6 @@
-<%# Markup for the spinner (loading indicator) demo.
-    The indicator is the visual half — its text plus a spinner marked aria-hidden="true" —
-    and the controlled region reflects aria-busy. An indicator revealed at the moment of
-    the change is not reliably read, so the loading / ready wording goes to the shared
-    stimeo--announcer your app seats once, in its layout, and is said exactly once
-    (loading ↔ ready is the transition worth reading; aria-busy is state the reader can
-    query, not a notification). A show delay and a minimum display time suppress flicker.
-    The Start/Stop buttons call the controller's methods directly. %>
+<%# Start and Stop update aria-busy on the controlled region. The shared announcer
+    receives the loading and ready messages. The delay and minimum display time
+    control the visibility of the indicator. %>
 <div
   class="spinner-demo"
   data-controller="stimeo--spinner"
@@ -31,7 +26,7 @@
 
   <p class="spinner-demo__hint"><%= t("components.spinner.demo.hint") %></p>
 
-  <%# Visual only: the announcer says this once, so a live region here would repeat it. %>
+  <%# The message has no live region of its own. %>
   <div
     class="spinner"
     hidden

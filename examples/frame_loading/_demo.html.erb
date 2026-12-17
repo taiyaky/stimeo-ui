@@ -1,9 +1,7 @@
-<%# Frame-loading demo: the controller subscribes to a turbo-frame's fetch lifecycle
-    and toggles aria-busy / data-frame-loading, the skeleton, content inert, and focus.
-    The skeleton is revealed at the moment of the change, which is not reliably read, so
-    the loading / ready wording goes to the shared stimeo--announcer your app seats once,
-    in its layout. demo.js simulates a frame fetch by dispatching turbo:before-fetch-request
-    followed by turbo:frame-load. demo.css styles the skeleton bars and the dimmed content. %>
+<%# The reload button simulates a frame request with turbo:before-fetch-request
+    and turbo:frame-load. The controller updates aria-busy and data-frame-loading,
+    shows the skeleton and makes the content inert while loading.
+    Loading and ready messages go to the shared announcer. %>
 <div class="frame-demo">
   <button type="button" class="demo-trigger" data-frame-demo-reload>
     <%= t("components.frame_loading.demo.reload") %>

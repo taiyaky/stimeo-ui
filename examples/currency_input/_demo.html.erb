@@ -1,8 +1,6 @@
-<%# Markup for the currency-input demo.
-    stimeo--currency-input formats thousands separators (while typing / on blur) and
-    rounds decimals, keeping the normalized number in a submit hidden input. It
-    separates the formatted display from the machine-readable value, and has assistive
-    tech announce the normalized actual value (srValue) via aria-describedby. %>
+<%# The display uses localized grouping and precision. The hidden field submits
+    the normalized value. The input's aria-describedby references the unit
+    and a visually hidden copy of the normalized value. %>
 <div
   class="currency-input"
   data-controller="stimeo--currency-input"

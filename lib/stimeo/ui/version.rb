@@ -2,9 +2,7 @@
 
 module Stimeo
   module UI
-    # Kept in lockstep with package.json (stable versions share the same
-    # notation; a prerelease maps npm `-beta.N` ⇔ gem `.pre.beta.N` because
-    # RubyGems forbids dashes). Bump both together.
-    VERSION = "0.19.3"
+    # Stable versions match npm. For prereleases, `-beta.N` maps to `.pre.beta.N`.
+    VERSION = "0.19.4"
   end
 end

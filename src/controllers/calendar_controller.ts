@@ -10,6 +10,7 @@ import {
 import { AttributeLease } from "../utils/attribute_lease";
 import {
   dateInMonthClamped,
+  isSupportedCalendarYear,
   monthGridDays,
   monthLabelFormatter,
   parseISODateString,
@@ -208,6 +209,16 @@ export class CalendarController extends Controller<HTMLElement> {
   readonly #dayOutside = new AttributeLease<HTMLElement>("data-outside", this.identifier);
   readonly #dayToday = new AttributeLease<HTMLElement>("data-today", this.identifier);
   readonly #dayLabel = new AttributeLease<HTMLElement>("aria-label", this.identifier);
+  readonly #dayInert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  readonly #dayLeases = [
+    this.#daySelection,
+    this.#dayTabindex,
+    this.#dayDate,
+    this.#dayOutside,
+    this.#dayToday,
+    this.#dayLabel,
+    this.#dayInert,
+  ];
 
   /** The date currently receiving focus in the grid (local time). */
   focusedDate: Date = new Date();
@@ -610,7 +621,10 @@ export class CalendarController extends Controller<HTMLElement> {
       // min/max limits. Only the value this controller wrote comes back off: a
       // consumer marks holidays and booked days with the same attribute, and
       // clearing it on every paint would silently throw their intent away.
-      const isDisabled = this.#isDateOutOfBounds(dateStr);
+      const supported = isSupportedCalendarYear(date.getFullYear());
+      if (supported) this.#dayInert.return(el);
+      else this.#dayInert.write(el, "");
+      const isDisabled = !supported || this.#isDateOutOfBounds(dateStr);
       if (isDisabled) {
         if (!el.hasAttribute("aria-disabled")) el.setAttribute(this.#ownedDisabled, "");
         el.setAttribute("aria-disabled", "true");
@@ -768,21 +782,11 @@ export class CalendarController extends Controller<HTMLElement> {
   }
 
   #returnDayLeases(day: HTMLElement): void {
-    this.#daySelection.return(day);
-    this.#dayTabindex.return(day);
-    this.#dayDate.return(day);
-    this.#dayOutside.return(day);
-    this.#dayToday.return(day);
-    this.#dayLabel.return(day);
+    for (const lease of this.#dayLeases) lease.return(day);
   }
 
   #returnAllDayLeases(): void {
-    this.#daySelection.returnAll();
-    this.#dayTabindex.returnAll();
-    this.#dayDate.returnAll();
-    this.#dayOutside.returnAll();
-    this.#dayToday.returnAll();
-    this.#dayLabel.returnAll();
+    for (const lease of this.#dayLeases) lease.returnAll();
   }
 
   /**
@@ -821,8 +825,9 @@ export class CalendarController extends Controller<HTMLElement> {
 
     // A day the bounds exclude is refused even before a paint marks its cell,
     // so the pick and the paint that follows give the same answer.
-    const dateStr = dayElement.getAttribute("data-date");
-    if (!dateStr || this.#isDateOutOfBounds(dateStr)) return;
+    const dateStr = dayElement.getAttribute("data-date") ?? "";
+    const selected = parseISODateString(dateStr);
+    if (!selected || this.#isDateOutOfBounds(dateStr)) return;
 
     this.selectedValue = dateStr;
     // Reflect the selection synchronously (move roving focus to the selected day and
@@ -830,8 +835,7 @@ export class CalendarController extends Controller<HTMLElement> {
     // click or Enter updates the grid in the same tick — consistent with how the
     // navigation handler re-renders directly. `selectedValueChanged` covers
     // external (consumer-driven) value changes.
-    const selected = parseISODateString(dateStr);
-    if (selected) this.focusedDate = selected;
+    this.focusedDate = selected;
     this.#ownMove = true;
     const changed = dateStr !== this.#published;
     if (changed) this.#selectionMoves += 1;
@@ -845,7 +849,7 @@ export class CalendarController extends Controller<HTMLElement> {
     // paint that withheld this one, has had the newer selection reported.
     if (!changed || move !== this.#selectionMoves) return;
     this.dispatch("select", { detail: { date: dateStr, reason } });
-    if (selected && move === this.#selectionMoves && this.#selection === dateStr) {
+    if (move === this.#selectionMoves && this.#selection === dateStr) {
       this.#announceSelection(selected);
     }
   }
@@ -883,8 +887,9 @@ export class CalendarController extends Controller<HTMLElement> {
   }
 
   #focusAndNavigateToDate(date: Date): void {
+    if (!isSupportedCalendarYear(date.getFullYear())) return;
     this.focusedDate = date;
-    const targetMonthStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+    const targetMonthStr = toISOMonthString(date);
 
     this.#ownMove = true;
     if (targetMonthStr !== this.#monthRequest) {
@@ -925,9 +930,10 @@ export class CalendarController extends Controller<HTMLElement> {
     const monthInfo = parseISOMonthString(this.#monthRequest);
     if (!monthInfo) return;
 
-    this.#ownMove = true;
     const nextMonthDate = new Date(monthInfo.year, monthInfo.month - 1 + delta, 1);
-    this.monthValue = `${nextMonthDate.getFullYear()}-${String(nextMonthDate.getMonth() + 1).padStart(2, "0")}`;
+    if (!isSupportedCalendarYear(nextMonthDate.getFullYear())) return;
+    this.#ownMove = true;
+    this.monthValue = toISOMonthString(nextMonthDate);
     if (this.monthValue === this.#paintedMonth) {
       this.#syncFocusedDateWithMonth();
       this.#repaintKeepingFocus();

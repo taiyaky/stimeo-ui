@@ -1,7 +1,4 @@
-<%# Markup for the dropdown demo.
-    The single source used for both the live render and the copy-paste code.
-    Connect to stimeo--dropdown via data-controller / data-*-target / data-action.
-    The behavior is the library's; the look (classes) is the Playground's CSS. %>
+<%# The trigger toggles the menu and reflects its state in aria-expanded. %>
 <div class="dropdown" data-controller="stimeo--dropdown">
   <button
     type="button"
@@ -12,10 +9,8 @@
     <%= t("components.dropdown.demo.trigger") %>
   </button>
 
-  <%# The toggled menu. Starts hidden (closed).
-      Each placeholder link closes the menu and prevents navigation so the event
-      readout stays visible. Real destination links can omit :prevent.
-      The links are inside the controller, so clicking one needs an explicit close action. %>
+  <%# Each placeholder link closes the menu and prevents navigation.
+      Omit :prevent on links that navigate to a destination. %>
   <ul class="dropdown__menu" data-stimeo--dropdown-target="menu" hidden>
     <li><a class="demo-menuitem" href="#profile"
       data-action="click->stimeo--dropdown#close:prevent"><%= t(
@@ -32,10 +27,8 @@
   </ul>
 </div>
 
-<%# Readout: what the component just reported. Purely visual — the component
-    already announces what a screen reader needs, so this line is aria-hidden to
-    keep it from being read twice. The value is a code fragment (API identifiers
-    and values), so only the label is translated. %>
+<%# This visual readout is hidden from assistive technology.
+    The label is translated and API identifiers retain their original spelling. %>
 <p class="demo-readout" aria-hidden="true">
   <span><%= t("catalog.readout.events") %></span>
   <span class="demo-readout__value" data-readout>—</span>

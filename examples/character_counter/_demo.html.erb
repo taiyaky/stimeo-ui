@@ -1,9 +1,6 @@
-<%# Markup for the character-counter demo. The visible output updates on every
-    keystroke, while the settled remaining count is debounced into the shared
-    stimeo--announcer your app seats once, in its layout (the settled count is the
-    transition worth reading; the visible output is not itself a live region). This
-    demo's CSS styles the root's near/over hooks and the over-limit aria-invalid;
-    watching the field needs no consumer JavaScript. %>
+<%# The visible count updates as the user types. The controller sends the
+    remaining count to the shared announcer after a pause in input.
+    The field exposes aria-invalid when the count exceeds the limit. %>
 <% announcement = t("components.character_counter.demo.announcement") %>
 <div class="character-counter-demo">
   <label class="character-counter-demo__label" for="cc-message">
