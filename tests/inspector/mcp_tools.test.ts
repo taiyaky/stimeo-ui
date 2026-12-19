@@ -311,15 +311,8 @@ describe("callTool", () => {
   });
 
   it("keeps the discovery keywords every tool description needs to be searchable", () => {
-    // A client routes on the text this server ships, so these words are part
-    // of the contract rather than decoration. The stakes are highest under
-    // deferred loading, where definitions stay out of context until a search
-    // asks for them and a query matching nothing comes back empty rather than
-    // as an error (the tool searches that do this match names, descriptions,
-    // argument names, and argument descriptions). A description that loses the
-    // words a request is phrased in then leaves that tool unused for it — a
-    // silent failure no other test would catch. Pinned per tool (not across
-    // the set) so a query in any one of these words can reach all four.
+    // Each tool must be discoverable by the shared terms even when a client
+    // searches individual descriptions before loading the tool definitions.
     for (const descriptor of TOOL_DESCRIPTORS) {
       const description = descriptor.description.toLowerCase();
       // The exact words the TSDoc on `TOOL_DESCRIPTORS` promises — not stems.
@@ -332,12 +325,8 @@ describe("callTool", () => {
   });
 
   it("keeps the component-name list on stimeo_catalog, the discovery entry point", () => {
-    // The other half of the description contract: the enumeration lives on the tool a
-    // component-name query should land on, instead of being repeated across all
-    // four (clients truncate descriptions — some at 2,048 characters each — so
-    // padding them costs reach elsewhere). This pins the list's presence here
-    // and deliberately does not assert its absence elsewhere — that would fail
-    // the moment another description legitimately names a component.
+    // The catalog lists representative components for name-based searches.
+    // Other descriptions may mention individual components too.
     const catalog = TOOL_DESCRIPTORS.find((descriptor) => descriptor.name === "stimeo_catalog");
     expect(catalog).toBeDefined();
     const description = catalog?.description.toLowerCase() ?? "";
@@ -372,6 +361,19 @@ describe("callTool", () => {
       for (const key of schema.required) expect(actual).toContain(key);
       for (const key of actual) expect(declared).toContain(key);
     }
+  });
+
+  it("describes forbiddenAria as a warning that allows a populated menu to keep loading", () => {
+    const controller = TOOL_DESCRIPTORS.find((tool) => tool.name === "stimeo_controller");
+    expect(controller?.outputSchema).toMatchObject({
+      properties: {
+        forbiddenAria: {
+          description: expect.stringMatching(
+            /warn.*can keep aria-busy="true" while more items are loading/i,
+          ),
+        },
+      },
+    });
   });
 
   it("keeps the a11y item schema aligned with real contract entries", () => {

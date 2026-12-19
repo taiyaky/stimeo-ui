@@ -55,7 +55,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - run: npm install -g npm@11.5.1 # pinned: Trusted Publishing needs npm >= 11.5.1 (Node 22 ships npm 10)
       - run: bun install
-      - run: bun run build # tsup → dist/ (DTS resolves: @floating-ui/dom is a devDep)
+      - run: bun run build # tsup emits JavaScript, postbuild bundles the declarations.
       - name: Publish npm (skip an already-published exact version)
         run: |
           version="$(node -p "require('./package.json').version")"

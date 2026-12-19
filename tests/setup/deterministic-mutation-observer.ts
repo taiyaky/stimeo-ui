@@ -3,10 +3,9 @@
  *
  * happy-dom registers a MutationObserver on every node it watches as a `WeakRef` to the
  * observer's internal listener callback, and the node passes a mutation on only while
- * `callback.deref()` returns that callback (it drops the registration otherwise). In
- * happy-dom 20.14.6 the callback stays strongly reachable for as long as the observer
- * observes: the window lists every observing MutationObserver until its `disconnect()`,
- * the observer holds its listeners, and each listener holds its callback. A collection
+ * `callback.deref()` returns that callback (it drops the registration otherwise).
+ * The window retains each observing MutationObserver until `disconnect()`. The observer
+ * holds its listeners, and each listener holds its callback. A collection
  * therefore does not drop the records of an observer that is still observing, whether
  * or not a test or a Stimulus application keeps a reference to it, and delivery does
  * not need this file. With the swap, `deref()` always returns the callback, so delivery

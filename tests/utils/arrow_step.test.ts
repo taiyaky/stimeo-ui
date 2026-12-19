@@ -9,18 +9,8 @@ import {
 import { keyEvent } from "../helpers/keyboard";
 
 /**
- * Tests for the logical-direction helpers.
- *
- * Two properties carry the weight and neither is observable from a controller
- * suite, because every consumer filters the key with a static `case` label before
- * calling in:
- *
- * - **non-arrow keys are passed through untouched.** Without that guard,
- *   `logicalArrowStep` answers `-1` for `Home`, `End`, `" "`, or a printable
- *   character — a wrong answer no consumer can currently reach, and exactly the
- *   kind of latent edge the next consumer would trip over.
- * - **the vertical pair never reverses.** That is what lets a controller fold
- *   Right/Down into one branch, which several of them do.
+ * Only horizontal arrows reverse in right-to-left layouts. A non-arrow key
+ * yields zero so the caller can handle it separately.
  */
 describe("logicalArrowStep", () => {
   let container: HTMLElement;
@@ -53,8 +43,6 @@ describe("logicalArrowStep", () => {
   });
 
   it("answers 0 for a key that names no direction", () => {
-    // The guard consumers cannot reach: they filter by `case` first, so a wrong
-    // answer here stays invisible until someone calls in without that filter.
     for (const key of ["Home", "End", " ", "a", "Enter", "Tab"]) {
       expect(logicalArrowStep(key, container)).toBe(0);
       expect(logicalArrowStep(key, rtl())).toBe(0);
@@ -63,9 +51,8 @@ describe("logicalArrowStep", () => {
 });
 
 /**
- * The key-rewriting variant, for handlers whose two horizontal branches are not
- * mirror images. Same reason for its own suite: consumers filter by `case` first,
- * so a wrong answer for a non-arrow key never reaches them.
+ * The key-rewriting variant swaps Left and Right in right-to-left layouts
+ * and passes every other key through unchanged.
  */
 describe("logicalArrowKey", () => {
   let container: HTMLElement;

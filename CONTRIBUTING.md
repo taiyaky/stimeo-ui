@@ -22,9 +22,13 @@ bun run test
 bun run build
 ```
 
-Type checks run TypeScript 7 through the `@typescript/native` alias. The separate
-`typescript` dependency stays on TypeScript 6 for the compiler API and declaration
-generation. Use `bun run typecheck` so the compiler is selected explicitly.
+Type checks, declaration generation and the build tools use TypeScript 7.
+Run `bun run typecheck` to use the compiler installed in this package.
+Build and watch use tsup for JavaScript and source maps. The postbuild step
+bundles declarations for the same entries with Rolldown and the `tsgo` generator.
+Comment processing and watch input discovery use the experimental synchronous
+API. Node uses the native compiler process and Bun uses WebAssembly.
+Keep `@typescript/typescript-wasip1-wasm` and `typescript` at the same version.
 
 ### Watching source changes
 

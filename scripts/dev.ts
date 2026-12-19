@@ -2,7 +2,7 @@
  * Builds immutable watch generations under the writer lock held by `bun run dev`.
  * Only successful builds from unchanged inputs replace the watch pointer; ordinary
  * `dist/` outputs and previously selected generations remain available to readers.
- * Declaration-emission failures fail a generation; typecheck reports plain type errors.
+ * Source type errors during declaration generation prevent publication.
  */
 
 import { watch } from "node:fs";

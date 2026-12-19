@@ -911,10 +911,10 @@ describe("FocusTrap", () => {
   });
 
   /**
-   * While active, the trap takes every `Tab` / `Shift+Tab`: it cancels the default move
-   * and focuses the next or previous stop in its own order, wrapping at the ends.
-   * happy-dom performs no default move, so a press the trap leaves alone moves nothing
-   * here; the cases read `defaultPrevented` and where focus is.
+   * The trap that owns Tab skips consumed events, IME composition and Ctrl or Meta
+   * chords. Otherwise it cancels the default move and tries the next stop, or the
+   * previous one with Shift, wrapping at the ends. Since happy-dom performs no default
+   * move, the cases check both `defaultPrevented` and the focused element.
    */
   describe("Tab handling", () => {
     const soft = { lockScroll: false, isolate: false };
@@ -1194,6 +1194,22 @@ describe("FocusTrap", () => {
         byId("region").focus();
         press({ shiftKey: true });
         expect(document.activeElement).toBe(byId("r1"));
+      });
+
+      it("uses the press position when the body itself holds focus", () => {
+        paragraphs();
+        trap(soft).activate();
+        document.body.setAttribute("tabindex", "0");
+        try {
+          document.body.focus();
+          expect(document.activeElement).toBe(document.body);
+
+          pressOn(byId("t1"));
+          press();
+          expect(document.activeElement).toBe(byId("b"));
+        } finally {
+          document.body.removeAttribute("tabindex");
+        }
       });
 
       it("keeps the press position when the press focused the container itself", () => {
@@ -1735,8 +1751,8 @@ describe("FocusTrap", () => {
 
   /**
    * The order the trap moves in: HTML's sequential navigation order within the container,
-   * with the engine's radio-group rule, open shadow roots walked in flat-tree order, and
-   * editable content's links left out.
+   * with the engine's radio-group rule and open shadow roots walked in flat-tree order.
+   * Links in editable content are skipped unless they have a `tabindex` of their own.
    */
   describe("order", () => {
     const soft = { lockScroll: false, isolate: false };
@@ -2512,6 +2528,17 @@ describe("FocusTrap", () => {
         expect(focused()).toBe(openerPresent ? "x" : "fallback");
       },
     );
+
+    it("releases the upper trap when an absent lower trap has no return target", () => {
+      const { a: lower, b: upper } = openTwo();
+      byId("a").remove();
+      byId("x").remove();
+      lower.refreshContainer();
+
+      expect(() => close(upper, "b")).not.toThrow();
+      expect(upper.active).toBe(false);
+      expect(lower.active).toBe(true);
+    });
 
     it("keeps a lower trap active when its shared entry has no return-target provider", () => {
       byId("x").focus();

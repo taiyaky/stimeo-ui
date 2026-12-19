@@ -27,8 +27,8 @@
     
     <%# The palette body container. %>
     <div class="command-palette__panel">
-      <%# Control area (Combobox structure). role/aria-* go on the real input
-          (the controller syncs them). %>
+      <%# The input declares its combobox role and identifies the listbox.
+          The controller updates aria-expanded and aria-activedescendant. %>
       <div class="command-palette__search-wrapper">
         
         <svg class="command-palette__search-icon" viewBox="0 0 24 24" fill="none"

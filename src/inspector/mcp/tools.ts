@@ -642,9 +642,8 @@ const CONTROLLER_CONTRACT_SCHEMA: ToolOutputSchema = {
     forbiddenAria: {
       type: "array",
       description:
-        "ARIA the author owns that the surrounding markup contradicts (e.g. a menu still " +
-        "declaring itself busy once its items are present). Reported as a warning — unlike " +
-        "managedAria, the attribute is the author's and is required in the other configuration.",
+        "Rules that warn when authored ARIA may be stale. A menu with items can keep " +
+        'aria-busy="true" while more items are loading. The application decides when to clear it.',
       items: {
         type: "object",
         properties: {
@@ -752,34 +751,10 @@ export const EXAMPLE_GUIDANCE =
 /**
  * Tool descriptors advertised via `tools/list`.
  *
- * A client can only route on the text a server ships — tool names,
- * descriptions, and argument names/descriptions — and MCP defines no search or
- * routing metadata to declare instead. Word choice is therefore the whole
- * mechanism, whichever way a client selects tools: reading the full list,
- * deferring definitions behind a search, or retrieving semantically. So these
- * descriptions are written for discovery, in two tiers:
- *
- * 1. Every description carries the shared keywords "Rails", "Stimulus",
- *    "accessible", and "component", so a query in any one of them can match
- *    all four tools at once (helped by the shared `stimeo_` name prefix).
- * 2. The enumeration of component names (dialog, drawer, tabs, …) lives in
- *    `stimeo_catalog`, the discovery entry point, rather than being repeated
- *    in all four — that would pad every description, and clients truncate
- *    descriptions at a few kilobytes each. Nothing asserts the absence of
- *    those names elsewhere, so tier 2 is a convention rather than an
- *    invariant.
- *
- * Getting this wrong costs the most under deferred loading, where a client
- * keeps definitions out of context until a search asks for them and matches
- * against tool names, descriptions, argument names, and argument descriptions.
- * A query that matches nothing comes back empty rather than as an error, so a
- * description missing the words the request is phrased in leaves these tools
- * unused for that request, however correct they are.
- *
- * Descriptions are not the only lever — the server `instructions` reach
- * clients that use them, and the `stimeo_` name prefix survives even where
- * descriptions are deferred — but `instructions` is a hint clients MAY ignore
- * per the MCP schema, so word choice here is the layer that carries furthest.
+ * Each description includes "Rails", "Stimulus", "accessible", and "component"
+ * so a client can find an individual tool by any of these terms. The
+ * `stimeo_catalog` description also lists representative component names so
+ * a search for a specific widget can lead to the catalog.
  */
 export const TOOL_DESCRIPTORS: readonly ToolDescriptor[] = [
   {

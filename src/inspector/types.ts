@@ -139,12 +139,9 @@ export interface ControllerManifest {
    */
   readonly cardinality: readonly CardinalityRule[];
   /**
-   * Attributes that must **not** be present in a given configuration
-   * (stage 3). The inverse of {@link a11y}, and distinct from
-   * {@link managedAria}: those attributes are futile because the *controller*
-   * owns them, whereas these stay the author's to write — they are simply
-   * contradicted by the markup around them (a menu declaring itself busy while
-   * its items are right there).
+   * Rules that warn when authored ARIA may be stale given the target's contents.
+   * The application owns these attributes and knows when an update finishes.
+   * The controller owns the attributes listed in {@link managedAria}.
    */
   readonly forbiddenAria: readonly ForbiddenAriaRule[];
 }

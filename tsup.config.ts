@@ -11,11 +11,8 @@ import { coreControllerEntries } from "./scripts/controller_entries";
  */
 const coreEntries = coreControllerEntries(import.meta.dirname);
 
-// Builds standard ESM + .d.ts so the library is consumable BOTH ways:
-//   - importmap-rails: pin the emitted dist/index.js directly
-//   - jsbundling-rails (esbuild/bun): `bun link` + `import "stimeo-ui"`
-// @hotwired/stimulus is kept external; the consuming Rails app provides it.
-export default defineConfig({
+/** JavaScript and declaration builds share entry points and external peers. */
+export const modules = {
   entry: [
     "src/index.ts",
     ...coreEntries,
@@ -24,20 +21,23 @@ export default defineConfig({
     "src/inspector/cli.ts",
     "src/inspector/cli_bin.ts",
   ],
-  format: ["esm"],
-  target: "es2022",
-  dts: true,
-  clean: true,
-  sourcemap: true,
-  splitting: false,
-  treeshake: true,
-  // The emitted JavaScript carries no comments except those a tool reads (bundler
-  // annotations, legal comments, the source-map directive); the `.d.ts` files keep the
-  // TSDoc. Unminified, so the output still reads as code.
-  plugins: [stripCommentsPlugin()],
-  // @floating-ui/dom and @rails/actioncable stay external: each is an OPTIONAL peer
-  // pulled in only by its opt-in subpath (`stimeo-ui/positioning`, `stimeo-ui/cable`),
-  // never by the core.
   external: ["@hotwired/stimulus", "@floating-ui/dom", "@rails/actioncable"],
-  outDir: "dist",
+};
+
+export default defineConfig(() => {
+  return {
+    ...modules,
+    format: ["esm"],
+    target: "es2022",
+    dts: false,
+    clean: true,
+    sourcemap: true,
+    splitting: false,
+    treeshake: true,
+    // The emitted JavaScript carries no comments except those a tool reads (bundler
+    // annotations, legal comments, the source-map directive); the `.d.ts` files keep the
+    // TSDoc. Unminified, so the output still reads as code.
+    plugins: [stripCommentsPlugin()],
+    outDir: "dist",
+  };
 });

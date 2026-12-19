@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
-import ts from "typescript";
+import { ModuleKind } from "typescript/sync";
 import { describe, expect, it } from "vitest";
+import { compiler, ScriptTarget } from "../../scripts/ts_ast";
 import {
   type ElementNode,
   ERB_ELEMENT_TAG,
@@ -16,12 +17,12 @@ import { HANG_GUARD_MS, withinTimeLimit } from "../helpers/time_limit";
 /** Executes the actual dependency-free parser with its scan bounded inside the VM. */
 const boundedParser = new Script(
   `${
-    ts.transpileModule(
+    compiler().transpileModule(
       readFileSync(
         resolve(dirname(fileURLToPath(import.meta.url)), "../..", "src/inspector/html_parser.ts"),
         "utf8",
       ),
-      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+      { compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 } },
     ).outputText
   }
 const tags = [];

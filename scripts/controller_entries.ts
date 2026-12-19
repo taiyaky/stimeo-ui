@@ -22,6 +22,11 @@ export function coreControllerIdentifiers(root: string): string[] {
   });
 }
 
+/** Repository source path as the entry name shared by JavaScript and declarations. */
+export function buildEntryName(sourceEntry: string): string {
+  return sourceEntry.replace(/^src\//, "").replace(/\.ts$/, "");
+}
+
 /**
  * Expected JavaScript and declaration artifacts for one core controller source, in
  * `distDir` (the repository's `dist/` unless another output directory is given).
@@ -31,7 +36,7 @@ export function coreControllerArtifactPaths(
   sourceEntry: string,
   distDir: string = join(root, "dist"),
 ): string[] {
-  const relativeSource = sourceEntry.replace(/^src\//, "").replace(/\.ts$/, "");
+  const relativeSource = buildEntryName(sourceEntry);
   return [join(distDir, `${relativeSource}.js`), join(distDir, `${relativeSource}.d.ts`)];
 }
 

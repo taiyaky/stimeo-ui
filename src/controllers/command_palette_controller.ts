@@ -716,7 +716,7 @@ export class CommandPaletteController extends Controller<HTMLElement> {
     return null;
   }
 
-  /** Resets transient open state so reconnect starts from a predictable closed snapshot. */
+  /** Closes the palette and clears its active option. */
   #resetToClosedState(): void {
     this.#openState = false;
     this.#seedOnDialogArrival = false;

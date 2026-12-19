@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { type Dirent, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
 import { resolveDemosRoot } from "./demo_sources";
 import {
   createWatchStage,
@@ -17,6 +17,7 @@ import {
   type WatchStage,
 } from "./dev_store";
 import { killActiveGroups, runInGroup, type StepHandle, type StepOutcome } from "./process_group";
+import { compiler, isStringLiteralLike } from "./ts_ast";
 
 export {
   type GroupOptions,
@@ -33,12 +34,66 @@ export const BUILD_SCRIPTS: readonly string[] = ["tsup.config.ts", join("scripts
 /** Files whose imports are followed when collecting the build inputs. */
 const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?)$/;
 
+/** Keep the literal prefix when an import computes its extension at run time. */
+function modulePath(argument: ts.Expression): string | undefined {
+  const parts: ts.Expression[] = [];
+  let first = argument;
+  while (ts.isBinaryExpression(first) && first.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    parts.push(first.right);
+    first = first.left;
+  }
+  if (!isStringLiteralLike(first)) {
+    const prefix = argument.getFirstToken();
+    return prefix && isStringLiteralLike(prefix) ? prefix.text : undefined;
+  }
+  let path = first.text;
+  for (const part of parts.reverse()) {
+    if (!isStringLiteralLike(part)) break;
+    path += part.text;
+  }
+  return path;
+}
+
 /** The relative (`./`, `../`) module specifiers a source names, dynamic imports included. */
-export function localImports(source: string): string[] {
-  return ts
-    .preProcessFile(source, true, true)
-    .importedFiles.map((imported) => imported.fileName)
-    .filter((name) => name.startsWith("./") || name.startsWith("../"));
+export function localImports(source: string, fileName = "input.ts"): string[] {
+  // A partial edit must not stop the watcher. Read the recoverable tree even
+  // when the build itself will reject it. JSX needs the original file extension.
+  const lease = compiler().createSourceFile(fileName, source);
+  try {
+    const file = lease.sourceFile;
+    const paths = new Map<number, string>();
+    for (const literal of file.imports) {
+      if (isStringLiteralLike(literal)) paths.set(literal.pos, literal.text);
+    }
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const callee = ts.isPropertyAccessExpression(node.expression)
+          ? node.expression.name
+          : node.expression;
+        const [first, second] = node.arguments;
+        const name = ts.isIdentifier(callee) ? callee.text : undefined;
+        if (first && (callee.kind === ts.SyntaxKind.ImportKeyword || name === "require")) {
+          const path = modulePath(first);
+          if (path !== undefined) paths.set(first.pos, path);
+        } else if (first && name === "define") {
+          const dependencies = isStringLiteralLike(first) ? second : first;
+          if (dependencies && ts.isArrayLiteralExpression(dependencies)) {
+            for (const item of dependencies.elements) {
+              if (isStringLiteralLike(item)) paths.set(item.pos, item.text);
+            }
+          }
+        }
+      }
+      node.forEachChild(visit);
+    };
+    visit(file);
+    return [...paths]
+      .sort(([a], [b]) => a - b)
+      .map(([, path]) => path)
+      .filter((name) => name.startsWith("./") || name.startsWith("../"));
+  } finally {
+    lease.dispose();
+  }
 }
 
 /**
@@ -50,9 +105,9 @@ export function localImports(source: string): string[] {
  */
 export class ImportScanner {
   readonly #cache = new Map<string, { readonly key: string; readonly specifiers: string[] }>();
-  readonly #parse: (source: string) => string[];
+  readonly #parse: (source: string, fileName: string) => string[];
 
-  constructor(parse: (source: string) => string[] = localImports) {
+  constructor(parse: (source: string, fileName: string) => string[] = localImports) {
     this.#parse = parse;
   }
 
@@ -67,7 +122,7 @@ export class ImportScanner {
     }
     const cached = this.#cache.get(file);
     if (cached?.key === key) return cached.specifiers;
-    const specifiers = this.#parse(readFileSync(file, "utf8"));
+    const specifiers = this.#parse(readFileSync(file, "utf8"), file);
     this.#cache.set(file, { key, specifiers });
     return specifiers;
   }
@@ -127,7 +182,7 @@ export function tsconfigChain(root: string, file = "tsconfig.json"): string[] {
       continue;
     }
     // TypeScript gives an object for any text, `{}` for text that is not JSON.
-    const config = ts.parseConfigFileTextToJson(next, text).config as
+    const config = compiler().parseConfigFileTextToJson(next, text).config as
       | { readonly extends?: unknown }
       | undefined;
     const extended = config?.extends;
@@ -169,7 +224,7 @@ function walkFiles(root: string, dir: string): string[] {
  * Every file the build reads from the working tree, repository-relative and sorted:
  * everything under `src/` (the entries are derived from the directory), the
  * `_demo.html.erb` of each demo the example index reads, `package.json`, the
- * `tsconfig.json` chain, and the build scripts with every local module they import,
+ * JavaScript and declaration tsconfig chains, and the build scripts with every local module they import,
  * followed transitively, including a module outside `src/` that a source imports.
  * `node_modules` is not included; changing it needs a restart.
  */
@@ -187,7 +242,9 @@ export function collectBuildInputs(root: string, scanner = new ImportScanner()):
     }
   }
   inputs.add("package.json");
-  for (const config of tsconfigChain(root)) inputs.add(config);
+  for (const file of ["tsconfig.json", "tsconfig.declarations.json"]) {
+    for (const config of tsconfigChain(root, file)) inputs.add(config);
+  }
   const pending = [...BUILD_SCRIPTS, ...[...inputs].filter((path) => SCRIPT_FILE.test(path))];
   for (const script of BUILD_SCRIPTS) inputs.add(script);
   const sources = resolve(root, "src");

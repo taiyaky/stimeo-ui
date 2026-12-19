@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While the version is `0.x`, the public API (the `stimeo--*` data attributes) may
 change between releases.
 
+## [0.19.5] - 2026-12-19
+
+### Changed
+
+- TypeScript declarations are now generated with TypeScript 7.
+
 ## [0.19.4] - 2026-12-17
 
 ### Fixed
@@ -1537,6 +1543,7 @@ Initial public alpha: 101 behavior-only, accessible Stimulus controllers driven
 by `data-*` attributes, shipping no CSS. Published to npm (with provenance) and
 RubyGems.
 
+[0.19.5]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.5
 [0.19.4]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.4
 [0.19.3]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.3
 [0.19.2]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.2

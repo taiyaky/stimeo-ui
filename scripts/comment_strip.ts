@@ -22,8 +22,9 @@
  */
 
 import type { Options } from "tsup";
-import ts from "typescript";
+import * as ts from "typescript/ast";
 import { decodeMappingsLine, encodeVlq, type RawSourceMap } from "./source_map";
+import { parseSource } from "./ts_ast";
 
 export type { RawSourceMap } from "./source_map";
 
@@ -86,25 +87,19 @@ function hasLineTerminator(text: string): boolean {
  * syntax error, where the tokens could not be trusted.
  */
 function readChunk(code: string, label: string): ChunkReading {
-  const file = ts.createSourceFile(
-    "chunk.js",
-    code,
-    { languageVersion: ts.ScriptTarget.Latest, jsDocParsingMode: ts.JSDocParsingMode.ParseNone },
-    false,
-    ts.ScriptKind.JS,
-  );
-  // The parser's syntax errors are not on the public surface; a parser that stops
-  // exposing them fails here rather than letting the check pass unread.
-  const syntaxErrors = (file as ts.SourceFile & { parseDiagnostics?: unknown }).parseDiagnostics;
-  if (!Array.isArray(syntaxErrors)) {
-    throw new Error(`${label}: the TypeScript parser does not expose its syntax errors`);
-  }
-  if (syntaxErrors.length > 0) {
-    throw new Error(`${label}: does not parse as JavaScript, so its comments cannot be found`);
+  let file: ts.SourceFile;
+  try {
+    file = parseSource("chunk.js", code);
+  } catch (cause) {
+    throw new Error(`${label}: does not parse as JavaScript, so its comments cannot be found`, {
+      cause,
+    });
   }
 
   const tokens: TokenSpan[] = [];
   const visit = (node: ts.Node): void => {
+    // JSDoc belongs to the following token's trivia, not the executable token stream.
+    if (ts.isJSDoc(node)) return;
     const children = node.getChildren(file);
     if (children.length === 0) {
       tokens.push({
@@ -119,12 +114,12 @@ function readChunk(code: string, label: string): ChunkReading {
   };
   visit(file);
 
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard);
+  const scanner = ts.createScanner(false, ts.LanguageVariant.Standard);
   const comments: CommentSpan[] = [];
   for (const token of tokens) {
     if (token.start === token.fullStart) continue;
     scanner.setText(code, token.fullStart, token.start - token.fullStart);
-    for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scanner.scan()) {
+    for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFile; kind = scanner.scan()) {
       if (
         kind === ts.SyntaxKind.SingleLineCommentTrivia ||
         kind === ts.SyntaxKind.MultiLineCommentTrivia

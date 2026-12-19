@@ -3063,7 +3063,7 @@ describe("checkSource", () => {
       });
     });
 
-    describe("attributes the surrounding markup contradicts", () => {
+    describe("authored attributes that may be stale", () => {
       const menu = (busy: string) => `
         <div data-controller="stimeo--menubar" role="menubar" aria-label="Main">
           <button id="t-file" role="menuitem" aria-controls="m-file" data-stimeo--menubar-target="top">File</button>

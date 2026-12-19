@@ -3,6 +3,7 @@ import {
   canTakeFocus,
   closestInFlatTree,
   deepActiveElement,
+  elementHoldingPosition,
   firstTabStop,
   flatTreeChildren,
   flatTreeContains,
@@ -408,8 +409,8 @@ describe("sequential Tab stops", () => {
 /**
  * Tests for {@link sequentialTabStops}: the stops a sequential move visits, in turn,
  * from a starting element — HTML's sequential navigation order within the root, with
- * the engine's radio-group rule, open shadow roots in flat-tree order, and links in
- * editable content left out.
+ * the engine's radio-group rule and open shadow roots in flat-tree order. Links in
+ * editable content are skipped unless they have a `tabindex` of their own.
  */
 describe("sequentialTabStops", () => {
   const root = (html: string): HTMLElement => {
@@ -747,6 +748,20 @@ describe("sequentialTabStops", () => {
 
       expect(ids(sequentialTabStops(r, at(middle, 3)))).toEqual(["l2", "b", "a", "l1"]);
       expect(ids(sequentialTabStops(r, at(middle, 3), true))).toEqual(["l1", "a", "b", "l2"]);
+    });
+
+    it("moves backward past text immediately before a button", () => {
+      const r = root('<button id="a">A</button>text<button id="b">B</button>');
+
+      expect(ids(sequentialTabStops(r, at(r, 2), true))).toEqual(["a", "b"]);
+    });
+
+    it("identifies the element that holds a position in plain text", () => {
+      root('<p id="p">Some text</p>');
+      const paragraph = el("p");
+      const text = paragraph.firstChild as Text;
+
+      expect(elementHoldingPosition(text, 2)).toBe(paragraph);
     });
 
     it("moves past the element a range around it marks, both ways", () => {
@@ -1326,6 +1341,15 @@ describe("flat tree", () => {
     const detached = document.createDocumentFragment();
     detached.append(document.createElement("div"));
     expect(flatTreeParent(detached.firstElementChild as Element)).toBeNull();
+  });
+
+  it("identifies the actual slot when a child is assigned to the second slot", () => {
+    document.body.innerHTML = '<div id="host"><button slot="second">Light</button></div>';
+    const host = el("#host");
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = '<slot name="first"></slot><slot name="second"></slot>';
+
+    expect(elementHoldingPosition(host, 0)).toBe(shadow.querySelector('slot[name="second"]'));
   });
 
   it("leaves an element the engine assigns to no slot of an open shadow root outside the flat tree", () => {
