@@ -1,7 +1,9 @@
 <%# Markup for the combobox (APG Combobox / list autocomplete) demo.
     stimeo--combobox provides list filtering on input, Arrow/Enter/Esc, and
     aria-activedescendant. Focus stays on the input and the active option is shown via
-    aria-selected. On selection, data-value (or the text, if absent) is placed in the input. %>
+    aria-selected. On selection, data-value (or the text, if absent) is placed in the input.
+    The input's id lets a Turbo morph tell that this is still the same field, so an open list
+    and a query being typed stay. %>
 <div class="combobox" data-controller="stimeo--combobox">
   <label id="fruit-label" class="combobox__label" for="fruit-input"><%= t(
     "components.combobox.demo.label", default: "Favorite fruit"
@@ -9,7 +11,7 @@
   <input
     id="fruit-input"
     type="text"
-    class="combobox__input"
+    class="demo-input combobox__input"
     role="combobox"
     aria-expanded="false"
     aria-autocomplete="list"

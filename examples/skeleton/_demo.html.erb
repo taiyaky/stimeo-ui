@@ -5,36 +5,49 @@
     The arrival of the content is handed to the shared stimeo--announcer your app seats
     once, in its layout — aria-busy going false is state, not a notification, so it is
     read out from a region that stands in the page independently of the card.
-    The Load / Reset buttons sit outside the busy card (so aria-busy stays scoped to the
-    loading region, not the controls), so they drive it through events the controller
-    listens for (see demo.js): Load fires content:ready — the same signal a consumer
-    dispatches when their real content arrives — and Reset returns it to loading. A
-    Stimulus data-action on the buttons would not bind, since actions only wire up
-    within the controller's own element. %>
-<div class="skeleton-demo">
+    The Load / Reset buttons sit outside the busy card, so aria-busy stays scoped to the
+    loading region, not the controls. Load calls ready() on the card's controller, as your
+    app does when its real content arrives, and Reset returns it to loading.
+    The id lets a Turbo morph tell that this is still the same card, so content that has
+    arrived stays.
+    demos--skeleton is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/skeleton.
+    Save it as app/javascript/controllers/demos/skeleton_controller.js.
+    The buttons start disabled and stay so until that controller has reached the card's.
+    autocomplete="off" keeps Firefox from enabling them early on a reload. %>
+<div class="skeleton-demo" data-controller="demos--skeleton"
+     data-demos--skeleton-stimeo--skeleton-outlet="#skeleton-demo">
   <div class="skeleton-demo__controls">
     <button
       class="demo-trigger"
       type="button"
-      data-skeleton-load>
+      disabled
+      autocomplete="off"
+      data-demos--skeleton-target="button"
+      data-action="click->demos--skeleton#load
+                   turbo:morph-element->demos--skeleton#enableButtons">
       <%= t("components.skeleton.demo.load") %>
     </button>
     <button
       class="demo-trigger"
       type="button"
-      data-skeleton-reset>
+      disabled
+      autocomplete="off"
+      data-demos--skeleton-target="button"
+      data-action="click->demos--skeleton#reset
+                   turbo:morph-element->demos--skeleton#enableButtons">
       <%= t("components.skeleton.demo.reset") %>
     </button>
   </div>
 
   <div
+    id="skeleton-demo"
     class="skeleton-card"
     data-controller="stimeo--skeleton"
     aria-busy="true"
     data-stimeo--skeleton-min-duration-value="400"
     data-stimeo--skeleton-announce-ready-text-value="<%=
-      t("components.skeleton.demo.announce_ready") %>"
-    data-action="content:ready->stimeo--skeleton#ready skeleton:reset->stimeo--skeleton#reset">
+      t("components.skeleton.demo.announce_ready") %>">
     <div
       class="skeleton"
       aria-hidden="true"

@@ -5,6 +5,7 @@ import { ProgressController } from "../../src/controllers/progress_controller";
 import { AttributeLease, readAttributeLease } from "../../src/utils/attribute_lease";
 import { StylePropertyLease } from "../../src/utils/style_property_lease";
 import { TabindexLoan } from "../../src/utils/tabindex_loan";
+import { leaseHost } from "../helpers/lease_host";
 import { separateCopy } from "../helpers/separate_copy";
 import { disconnectAndStopApplication } from "../helpers/stimulus";
 import { tick } from "../helpers/timing";
@@ -34,8 +35,8 @@ describe("ownership restoration within one global", () => {
       const upperName = owner();
       const source = document.createElement("div");
       source.setAttribute("aria-label", "Author");
-      const lower = new Source("aria-label", lowerName);
-      const upper = new Source("aria-label", upperName);
+      const lower = new Source("aria-label", leaseHost(lowerName));
+      const upper = new Source("aria-label", leaseHost(upperName));
       lower.write(source, "Lower");
       upper.write(source, "Cover");
       const copy = transfer(source);
@@ -43,8 +44,11 @@ describe("ownership restoration within one global", () => {
       const { AttributeLease: Reader } = await separateCopy(
         () => import("../../src/utils/attribute_lease"),
       );
-      const first = new Reader("aria-label", upperFirst ? upperName : lowerName);
-      const second = new AttributeLease("aria-label", upperFirst ? lowerName : upperName);
+      const first = new Reader("aria-label", leaseHost(upperFirst ? upperName : lowerName));
+      const second = new AttributeLease(
+        "aria-label",
+        leaseHost(upperFirst ? lowerName : upperName),
+      );
 
       expect(first.return(copy)).toBe(true);
       expect(copy.getAttribute("aria-label")).toBe(upperFirst ? "Lower" : "Cover");
@@ -63,18 +67,21 @@ describe("ownership restoration within one global", () => {
       const upperName = owner();
       const source = document.createElement("div");
       source.style.setProperty("--progress", "0.1", "important");
-      const lower = new Source("--progress", lowerName);
-      const upper = new Source("--progress", upperName);
+      const lower = new Source("--progress", leaseHost(lowerName));
+      const upper = new Source("--progress", leaseHost(upperName));
       lower.write(source, "0.2");
       upper.write(source, "0.3");
       const copy = transfer(source);
-      const first = new StylePropertyLease("--progress", upperFirst ? upperName : lowerName);
+      const first = new StylePropertyLease(
+        "--progress",
+        leaseHost(upperFirst ? upperName : lowerName),
+      );
       first.return(copy);
       expect(copy.style.getPropertyValue("--progress")).toBe(upperFirst ? "0.2" : "0.3");
       const { StylePropertyLease: Reader } = await separateCopy(
         () => import("../../src/utils/style_property_lease"),
       );
-      new Reader("--progress", upperFirst ? lowerName : upperName).return(copy);
+      new Reader("--progress", leaseHost(upperFirst ? lowerName : upperName)).return(copy);
 
       expect(copy.style.getPropertyValue("--progress")).toBe("0.1");
       expect(copy.style.getPropertyPriority("--progress")).toBe("important");
@@ -126,21 +133,21 @@ describe("ownership restoration within one global", () => {
     source.setAttribute("aria-label", "Author label");
     source.setAttribute("aria-valuetext", "Author text");
     source.style.setProperty("--progress", "0.1", "important");
-    const label = new Attribute("aria-label", name);
-    const text = new Attribute("aria-valuetext", name);
-    const style = new Style("--progress", name);
+    const label = new Attribute("aria-label", leaseHost(name));
+    const text = new Attribute("aria-valuetext", leaseHost(name));
+    const style = new Style("--progress", leaseHost(name));
     const loan = new Loan("-1", name);
     label.write(source, "Label");
     text.write(source, "Text");
     style.write(source, "0.5");
     loan.lend(source);
     const copy = transfer(source);
-    new AttributeLease("aria-label", name).return(copy);
+    new AttributeLease("aria-label", leaseHost(name)).return(copy);
     expect(copy.getAttribute("aria-label")).toBe("Author label");
     expect(copy.getAttribute("aria-valuetext")).toBe("Text");
-    new StylePropertyLease("--progress", name).return(copy);
+    new StylePropertyLease("--progress", leaseHost(name)).return(copy);
     expect(copy.style.getPropertyPriority("--progress")).toBe("important");
-    new AttributeLease("aria-valuetext", name).return(copy);
+    new AttributeLease("aria-valuetext", leaseHost(name)).return(copy);
     new TabindexLoan("-1", name).return(copy);
     expect(copy.getAttribute("aria-valuetext")).toBe("Author text");
     expect(copy.hasAttribute("tabindex")).toBe(false);
@@ -164,8 +171,8 @@ describe("ownership restoration within one global", () => {
     const source = document.createElement("div");
     source.setAttribute("aria-label", "Author");
     source.style.setProperty("--progress", "0.1");
-    const attribute = new Attribute("aria-label", name);
-    const style = new Style("--progress", name);
+    const attribute = new Attribute("aria-label", leaseHost(name));
+    const style = new Style("--progress", leaseHost(name));
     const loan = new Loan("-1", name);
     attribute.write(source, "Cover");
     style.write(source, "0.5");
@@ -175,8 +182,8 @@ describe("ownership restoration within one global", () => {
     copy.style.setProperty("--progress", "0.9", "important");
     copy.setAttribute("tabindex", "0");
 
-    new AttributeLease("aria-label", name).return(copy);
-    new StylePropertyLease("--progress", name).return(copy);
+    new AttributeLease("aria-label", leaseHost(name)).return(copy);
+    new StylePropertyLease("--progress", leaseHost(name)).return(copy);
     new TabindexLoan("-1", name).return(copy);
 
     expect(copy.getAttribute("aria-label")).toBe("Page");
@@ -199,12 +206,12 @@ describe("ownership restoration within one global", () => {
     const name = owner();
     const source = document.createElement("div");
     source.setAttribute("aria-label", "Author");
-    const lease = new Source("aria-label", name);
+    const lease = new Source("aria-label", leaseHost(name));
     lease.write(source, "Cover");
     for (const attribute of source.attributes)
       element.setAttribute(attribute.name, attribute.value);
 
-    expect(new AttributeLease("aria-label", name).return(element)).toBe(false);
+    expect(new AttributeLease("aria-label", leaseHost(name)).return(element)).toBe(false);
     expect(element.getAttribute("aria-label")).toBe("Cover");
     lease.returnAll();
   });
@@ -216,10 +223,10 @@ describe("ownership restoration within one global", () => {
     const malformed = '["Author"]';
     element.setAttribute("aria-label", "Cover");
     element.setAttribute(record, malformed);
-    new AttributeLease("aria-label", name);
+    new AttributeLease("aria-label", leaseHost(name));
     readAttributeLease(element, "aria-label", owner(), {}, "Cover");
 
-    expect(new AttributeLease("aria-label", name).return(element)).toBe(false);
+    expect(new AttributeLease("aria-label", leaseHost(name)).return(element)).toBe(false);
     expect(element.getAttribute("aria-label")).toBe("Cover");
   });
 
@@ -227,12 +234,12 @@ describe("ownership restoration within one global", () => {
     const name = owner();
     const source = document.createElement("div");
     source.setAttribute("aria-label", "Author");
-    const writer = new AttributeLease("aria-label", name);
+    const writer = new AttributeLease("aria-label", leaseHost(name));
     writer.write(source, "Cover");
-    new AttributeLease("label", `${name}-aria`);
+    new AttributeLease("label", leaseHost(`${name}-aria`));
     const copy = transfer(source);
 
-    expect(new AttributeLease("aria-label", name).return(copy)).toBe(true);
+    expect(new AttributeLease("aria-label", leaseHost(name)).return(copy)).toBe(true);
     expect(copy.getAttribute("aria-label")).toBe("Author");
     writer.returnAll();
   });
@@ -254,7 +261,7 @@ describe("ownership restoration within one global", () => {
       source.setAttribute("aria-valuetext", "Author");
       source.setAttribute(`data-${identifier}-value-value`, "40");
       source.setAttribute(`data-${identifier}-value-text-value`, "{value}%");
-      const covering = new Source("aria-valuetext", coverOwner);
+      const covering = new Source("aria-valuetext", leaseHost(coverOwner));
       covering.write(source, "Cover");
       const copy = transfer(source);
       document.body.append(copy);
@@ -263,7 +270,7 @@ describe("ownership restoration within one global", () => {
       try {
         await tick();
         expect(copy.getAttribute("aria-valuetext")).toBe("Cover");
-        expect(new AttributeLease("aria-valuetext", coverOwner).return(copy)).toBe(true);
+        expect(new AttributeLease("aria-valuetext", leaseHost(coverOwner)).return(copy)).toBe(true);
         expect(copy.getAttribute("aria-valuetext")).toBe("40%");
         application.getControllerForElementAndIdentifier(copy, identifier)?.disconnect();
         expect(copy.getAttribute("aria-valuetext")).toBe("Author");
@@ -280,8 +287,8 @@ describe("ownership record reflection", () => {
   it("settles broad attribute observation when several resources repaint together", async () => {
     const element = document.createElement("div");
     document.body.append(element);
-    const attribute = new AttributeLease("aria-label", owner());
-    const style = new StylePropertyLease("--progress", owner());
+    const attribute = new AttributeLease("aria-label", leaseHost(owner()));
+    const style = new StylePropertyLease("--progress", leaseHost(owner()));
     const loan = new TabindexLoan("-1", owner());
     attribute.write(element, "Reading");
     style.write(element, "0.5");

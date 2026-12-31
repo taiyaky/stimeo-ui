@@ -3,10 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DateRangePickerController } from "../src/controllers/date_range_picker_controller";
 import { AttributeLease } from "../src/utils/attribute_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { byId } from "./helpers/dom";
 import { captureFieldCommits } from "./helpers/field_commits";
 import { keyEvent, press as pressKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 import { writeValueAttribute } from "./helpers/value_delivery";
 
@@ -1113,6 +1115,20 @@ describe("DateRangePickerController", () => {
     expect(cell("2026-06-05").hasAttribute("data-range-start")).toBe(true);
   });
 
+  it("consumes the repeats of a held Escape without clearing the pending start", async () => {
+    await mount();
+    click("2026-06-05");
+    const held = pressKey(cell("2026-06-05"), "Escape", { repeat: true });
+    expect(held.defaultPrevented).toBe(true);
+    expect(cell("2026-06-05").hasAttribute("data-range-start")).toBe(true);
+
+    // With nothing pending the grid owns no Escape, held or not.
+    pressKey(cell("2026-06-05"), "Escape");
+    expect(cell("2026-06-05").hasAttribute("data-range-start")).toBe(false);
+    const free = pressKey(cell("2026-06-05"), "Escape", { repeat: true });
+    expect(free.defaultPrevented).toBe(false);
+  });
+
   it("leaves a modified arrow to the browser", async () => {
     // A chorded arrow belongs to the browser (history back/forward), not the grid:
     // the press is neither cancelled nor allowed to move the roving tab stop.
@@ -1814,6 +1830,31 @@ describe("DateRangePickerController", () => {
     await tick();
 
     expect(focused).not.toHaveBeenCalled();
+  });
+
+  it("takes no focus for the next month once the picker has left the page and is back", async () => {
+    await mount();
+    pressKey(cell("2026-06-10"), "PageDown");
+    const picker = root();
+    picker.remove();
+    await Promise.resolve();
+    document.body.append(picker);
+    await tick();
+
+    expect(cell("2026-07-10").isConnected).toBe(true);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("still focuses the day of the next month as the picker moves within the page", async () => {
+    await mount();
+    pressKey(cell("2026-06-10"), "PageUp");
+    const picker = root();
+    const container = document.createElement("section");
+    picker.replaceWith(container);
+    container.append(picker);
+    await tick();
+
+    expect(document.activeElement).toBe(cell("2026-05-10"));
   });
 
   it("selects and announces without hidden fields", async () => {
@@ -2579,6 +2620,27 @@ describe("DateRangePickerController", () => {
       expect(cell("2026-06-12").hasAttribute("data-range-start")).toBe(true);
     });
 
+    it("marks the grid inside the current one as multiselectable once the outer one is a grid no more", async () => {
+      await mount();
+      const outer = grid();
+      const inner = document.createElement("div");
+      inner.setAttribute("role", "grid");
+      inner.setAttribute("data-stimeo--date-range-picker-target", "grid");
+      inner.append(...outer.children);
+      outer.append(inner);
+      await tick();
+      expect(inner.hasAttribute("aria-multiselectable")).toBe(false);
+
+      // The days stay where they are, so nothing but the outer grid leaves the picker.
+      outer.removeAttribute("role");
+      outer.removeAttribute("data-stimeo--date-range-picker-target");
+      await tick();
+
+      expect(grid()).toBe(inner);
+      expect(inner.getAttribute("aria-multiselectable")).toBe("true");
+      expect(outer.hasAttribute("aria-multiselectable")).toBe(false);
+    });
+
     it("marks a grid that arrives after the only one left as multiselectable", async () => {
       await mount();
       const late = grid().cloneNode(true) as HTMLElement;
@@ -2746,8 +2808,8 @@ describe("DateRangePickerController", () => {
       label.remove();
       start.remove();
       gridNow.remove();
-      instance.monthLabelTargetDisconnected();
-      instance.startFieldTargetDisconnected();
+      instance.monthLabelTargetDisconnected(label);
+      instance.startFieldTargetDisconnected(start);
       instance.gridTargetDisconnected(gridNow);
       await tick();
 
@@ -3157,11 +3219,25 @@ describe("DateRangePickerController selected-day label", () => {
     await mount();
     const start = cell("2026-06-10");
 
-    start.parentElement?.append(start);
+    // Out of the grid and back in the place it had, so it still shows the same day.
+    start.parentElement?.insertBefore(start, start.nextElementSibling);
     await tick();
 
     expect(start.getAttribute("aria-label")).toBe("June 10, 2026, selected");
     expect(start.hasAttribute("data-stimeo--date-range-picker-aria-label-lease")).toBe(true);
+  });
+
+  it("gives an endpoint back that stopped being a cell while the picker was away", async () => {
+    await mount();
+    const picker = root();
+    const start = cell("2026-06-10");
+    picker.remove();
+    await tick();
+    start.removeAttribute("data-stimeo--date-range-picker-target");
+    document.body.append(picker);
+    await tick();
+
+    expect(start.hasAttribute("aria-label")).toBe(false);
   });
 
   it("keeps the names while the picker moves within the page", async () => {
@@ -3321,4 +3397,61 @@ describe("DateRangePickerController selected-day label", () => {
 
     await expectNoA11yViolations(root());
   });
+});
+
+/** What DateRangePickerController writes, or reads, while the token of one of its targets is briefly away. */
+describe("DateRangePickerController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "date-range-picker",
+      DateRangePickerController,
+      (part) => `
+    <span ${part("monthLabel")}></span>
+    <div ${part("grid")} role="grid" aria-label="Days">
+      ${gap.days("date-range-picker", "cell", "selectDate")}
+    </div>
+    <input ${part("startField")} type="hidden" value="2026-06-10">
+    <input ${part("endField")} type="hidden" value="2026-06-20">
+    <p ${part("status")}></p>`,
+      'data-stimeo--date-range-picker-locale-value="en"',
+      Object.fromEntries(
+        Object.entries({
+          startField: ".value",
+          endField: ".value",
+          status: ".textContent",
+        }).map(([target, property]) => {
+          const range = (from: string, to: string) => () => {
+            byId(from).click();
+            byId(to).click();
+          };
+          const item = gap.mirrored(property, range("d15", "d18"), range("d8", "d11"));
+          // A live region says each range once, on the element in use.
+          return [
+            target,
+            target === "status" ? { ...item, former: "before", carries: true } : item,
+          ];
+        }),
+      ) as Record<string, gap.GapStates>,
+    ),
+
+    ...gap.gapCases(
+      "date-range-picker",
+      DateRangePickerController,
+      (part) => `
+    <span ${part("monthLabel")}></span>
+    <div ${part("grid")} role="grid" aria-label="Days">
+      ${gap.days("date-range-picker", "cell", "selectDate")}
+    </div>
+    <input ${part("startField")} type="hidden" value="2026-06-10">
+    <input ${part("endField")} type="hidden" value="2026-06-20">`,
+      'data-stimeo--date-range-picker-locale-value="en"',
+      {
+        monthLabel: gap.mirrored(
+          ".textContent",
+          (controller) => void controller.next?.(),
+          (controller) => void controller.prev?.(),
+        ),
+      },
+    ),
+  ]);
 });

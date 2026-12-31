@@ -85,6 +85,223 @@ describe("RelativeTimeController", () => {
     expect(el().textContent).toBe("in 2 hours");
   });
 
+  const titleFormat = "data-stimeo--relative-time-title-format-value";
+  const absoluteFormat = "data-stimeo--relative-time-absolute-format-value";
+  const threshold = "data-stimeo--relative-time-threshold-value";
+  const instant = "2026-06-06T10:00:00Z";
+  const absolute = (locale: string, style: "long" | "short", timeZone?: string) =>
+    new Intl.DateTimeFormat(locale, { dateStyle: style, timeStyle: style, timeZone }).format(
+      new Date(instant),
+    );
+
+  it.each([
+    ["ja-JP", "Asia/Tokyo"],
+    ["en-GB", "America/New_York"],
+  ])("formats each absolute output in %s in the viewer's zone %s", async (locale, zone) => {
+    await withRuntimeTimeZone(zone, async () => {
+      document.documentElement.lang = locale;
+      await start(instant, `${titleFormat}="long" ${absoluteFormat}="short" title="server"`);
+      expect(el().title).toBe(absolute(locale, "long", zone));
+      expect(el().textContent).toBe(
+        new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(-2, "hour"),
+      );
+      el().setAttribute(threshold, "7200");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(el().textContent).toBe(absolute(locale, "short", zone));
+      expect(el().title).toBe(absolute(locale, "long", zone));
+      expect(el().getAttribute("datetime")).toBe(instant);
+      expect(el().getAttribute("data-state")).toBe("absolute");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  it("changes the two formats independently and yields each channel to authored output", async () => {
+    await start(instant, `title="server title" ${threshold}="60"`, "server text");
+    el().setAttribute(titleFormat, "long");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe(absolute("en", "long"));
+    expect(el().textContent).toBe("server text");
+    el().textContent = "updated server text";
+    el().removeAttribute(titleFormat);
+    el().setAttribute(absoluteFormat, "short");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe("server title");
+    expect(el().textContent).toBe(absolute("en", "short"));
+    el().setAttribute(titleFormat, "bogus");
+    el().setAttribute(absoluteFormat, "bogus");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe("updated server text");
+    expect(el().title).toBe("server title");
+  });
+
+  it.each([null, "", "server title"])(
+    "restores the authored title %j and text from an absolute copy",
+    async (title) => {
+      await start(
+        instant,
+        `${threshold}="60" ${titleFormat}="long" ${absoluteFormat}="short" ${title === null ? "" : `title="${title}"`}`,
+        "server text",
+      );
+      expect(el().textContent).toBe(absolute("en", "short"));
+      expect(el().title).toBe(absolute("en", "long"));
+      const copy = el().cloneNode(true) as HTMLElement;
+      copy.removeAttribute(titleFormat);
+      copy.removeAttribute(absoluteFormat);
+      el().replaceWith(copy);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(copy.getAttribute("title")).toBe(title);
+      expect(copy.textContent).toBe("server text");
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("keeps the authored fallback across a localized, relative, then unformatted reading", async () => {
+    await start(instant, `${threshold}="60" ${absoluteFormat}="short"`, "server text");
+    expect(el().textContent).toBe(absolute("en", "short"));
+    el().removeAttribute(threshold);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe("2 hours ago");
+    el().removeAttribute(absoluteFormat);
+    el().setAttribute(threshold, "60");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe("server text");
+  });
+
+  it("adopts a page edit matching a previously released absolute reading", async () => {
+    await start(instant, `${threshold}="60" ${absoluteFormat}="short"`, "server text");
+    const short = absolute("en", "short");
+    expect(el().textContent).toBe(short);
+    el().removeAttribute(absoluteFormat);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe("server text");
+    el().textContent = short;
+    el().setAttribute(absoluteFormat, "long");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe(absolute("en", "long"));
+    el().removeAttribute(absoluteFormat);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe(short);
+  });
+
+  it("retains later page writes when the formats are cleared", async () => {
+    await start(instant, `${threshold}="60" ${titleFormat}="long" ${absoluteFormat}="short"`);
+    expect(el().textContent).toBe(absolute("en", "short"));
+    expect(el().title).toBe(absolute("en", "long"));
+    el().title = "later title";
+    el().textContent = "later text";
+    el().removeAttribute(absoluteFormat);
+    el().removeAttribute(titleFormat);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe("later title");
+    expect(el().textContent).toBe("later text");
+  });
+
+  it("returns the authored title on disconnect and formats it again on the same element", async () => {
+    await start(instant, `${titleFormat}="long" title="server title"`);
+    const controller = instance();
+    expect(el().title).toBe(absolute("en", "long"));
+    controller.disconnect();
+    expect(el().title).toBe("server title");
+    expect(vi.getTimerCount()).toBe(0);
+    controller.connect();
+    expect(el().title).toBe(absolute("en", "long"));
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it.each([titleFormat, absoluteFormat])("rearms one poll when %s changes", async (attribute) => {
+    await start("2026-06-06T11:57:00Z");
+    vi.advanceTimersByTime(30_000);
+    el().setAttribute(attribute, "short");
+    await vi.advanceTimersByTimeAsync(0);
+    const afterChange = el().textContent;
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(30_000);
+    expect(el().textContent).toBe(afterChange);
+    vi.advanceTimersByTime(30_000);
+    expect(el().textContent).toBe("4 minutes ago");
+  });
+
+  it("repairs authored absolute output on a retained same-instant morph", async () => {
+    await start(instant, `${threshold}="60"`, "server fallback");
+    el().textContent = "";
+    el().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe("server fallback");
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("restores new authored output supplied by a same-instant morph after localization", async () => {
+    await start(
+      instant,
+      `${threshold}="60" ${titleFormat}="long" ${absoluteFormat}="short" title="initial title"`,
+      "initial text",
+    );
+    expect(el().textContent).toBe(absolute("en", "short"));
+    expect(el().title).toBe(absolute("en", "long"));
+    for (const attribute of el().getAttributeNames()) {
+      if (
+        attribute === "data-state" ||
+        (attribute.startsWith("data-stimeo--relative-time-") && !attribute.endsWith("-value"))
+      ) {
+        el().removeAttribute(attribute);
+      }
+    }
+    el().textContent = "server replacement";
+    el().title = "replacement title";
+    el().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe(absolute("en", "short"));
+    expect(el().title).toBe(absolute("en", "long"));
+    el().removeAttribute(absoluteFormat);
+    el().removeAttribute(titleFormat);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe("replacement title");
+    expect(el().textContent).toBe("server replacement");
+  });
+
+  it("uses the absolute format with blank authored text and resumes relative polling inside the boundary", async () => {
+    await start("2026-06-06T12:01:00Z", `${threshold}="60" ${absoluteFormat}="long"`, "");
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    expect(el().hasAttribute("title")).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(el().getAttribute("data-state")).toBe("relative");
+    expect(el().textContent).toBe("in 60 seconds");
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("recovers from invalid inputs and recomputes the title and absolute text for a changed instant", async () => {
+    await start(
+      "invalid",
+      `${threshold}="60" ${titleFormat}="long" ${absoluteFormat}="short" lang="en_US" title="server"`,
+    );
+    expect(el().title).toBe("server");
+    el().setAttribute("datetime", instant);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe("server");
+    expect(el().textContent).toBe("absolute");
+    el().setAttribute("data-stimeo--relative-time-locale-value", "fr");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe(absolute("fr", "long"));
+    expect(el().textContent).toBe(absolute("fr", "short"));
+    el().setAttribute("datetime", "invalid");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe(absolute("fr", "long"));
+    expect(el().textContent).toBe(absolute("fr", "short"));
+    const next = "2026-06-06T11:59:55Z";
+    el().setAttribute("datetime", next);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().title).toBe(
+      new Intl.DateTimeFormat("fr", { dateStyle: "long", timeStyle: "long" }).format(
+        new Date(next),
+      ),
+    );
+    expect(el().textContent).toBe(
+      new Intl.RelativeTimeFormat("fr", { numeric: "auto" }).format(-5, "second"),
+    );
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
   it("leaves the machine-readable datetime untouched", async () => {
     await start("2026-06-06T11:57:00Z");
     expect(el().getAttribute("datetime")).toBe("2026-06-06T11:57:00Z");
@@ -139,8 +356,7 @@ describe("RelativeTimeController", () => {
   it("keeps the one-minute floor below the seconds scale even with a smaller tickInterval", async () => {
     await start("2026-06-06T11:59:50Z", 'data-stimeo--relative-time-tick-interval-value="1000"');
     expect(el().textContent).toBe("10 seconds ago");
-    // `tickInterval` is a floor, not a cadence: seconds are never re-rendered
-    // sub-minute, so a one-second setting cannot make the text churn.
+    // Regular polls for a reading in seconds stay at least a minute apart.
     vi.advanceTimersByTime(5000);
     expect(el().textContent).toBe("10 seconds ago");
     vi.advanceTimersByTime(55_000);
@@ -349,9 +565,7 @@ describe("RelativeTimeController", () => {
   it("follows a locale swapped in place by a morph", async () => {
     await start("2026-06-06T11:57:00Z");
     expect(el().textContent).toBe("3 minutes ago");
-    // A Turbo morph keeps the element and swaps the attribute, so `connect()` never
-    // runs again: without following the Value the reading stays in the old language
-    // for the rest of the session.
+    // The locale can change without a reconnect. Repaint before the next scheduled poll.
     el().setAttribute("data-stimeo--relative-time-locale-value", "ja");
     await vi.advanceTimersByTimeAsync(0);
     expect(el().textContent).toContain("分");
@@ -618,6 +832,190 @@ describe("RelativeTimeController", () => {
     await vi.advanceTimersByTimeAsync(0);
   };
 
+  it.each([
+    [119_500, 0, 59_501, "relative"],
+    [119_500, -1000, 60_000, "absolute"],
+    [120_500, 0, 60_000, "absolute"],
+    [120_500, 1000, 59_501, "relative"],
+  ] as const)(
+    "compares the live poll with the crossing for a %ims offset and a %ims clock adjustment",
+    async (offset, shift, next, state) => {
+      const future = new Date(NOW.getTime() + offset).toISOString();
+      await start(future, `${threshold}="60"`, "");
+      vi.advanceTimersByTime(1000);
+      vi.setSystemTime(Date.now() + shift);
+      await morphTo(future, "replacement");
+      expect(el().textContent).toBe("replacement");
+      expect(vi.getTimerCount()).toBe(1);
+      el().removeAttribute("data-state");
+      vi.advanceTimersByTime(next - 1000 - 1);
+      expect(el().hasAttribute("data-state")).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(el().getAttribute("data-state")).toBe(state);
+      vi.advanceTimersByTime(501);
+      expect(el().getAttribute("data-state")).toBe("relative");
+      expect(vi.getTimerCount()).toBe(1);
+    },
+  );
+
+  it.each([0, -1000, 1000])(
+    "keeps a maximum-length poll in range after a %ims clock adjustment",
+    async (shift) => {
+      const future = new Date(NOW.getTime() + 25 * 86_400_000).toISOString();
+      await start(
+        future,
+        `${threshold}="12517" data-stimeo--relative-time-tick-interval-value="${MAX_TIMER_DELAY_MS}"`,
+        "",
+      );
+      expect(el().getAttribute("data-state")).toBe("relative");
+      const schedule = vi.spyOn(SafeTimeout.prototype, "set");
+      try {
+        vi.setSystemTime(Date.now() + shift);
+        await morphTo(future, "replacement");
+        // With an unchanged clock the crossing precedes the pending poll by 646ms.
+        const crossing = 2_147_483_001 - shift;
+        expect(schedule.mock.calls.map(([, delay]) => delay)).toEqual(
+          crossing < MAX_TIMER_DELAY_MS ? [crossing] : [],
+        );
+        expect(vi.getTimerCount()).toBe(1);
+        el().removeAttribute("data-state");
+        vi.advanceTimersByTime(10);
+        expect(el().hasAttribute("data-state")).toBe(false);
+      } finally {
+        schedule.mockRestore();
+      }
+    },
+  );
+
+  it("leaves a fallback supplied by a morph just inside the future threshold", async () => {
+    const future = "2026-06-06T12:01:05Z";
+    await start(future, `${threshold}="60"`, "");
+    expect(el().getAttribute("data-state")).toBe("relative");
+    vi.advanceTimersByTime(1000);
+    await morphTo(future, "replacement");
+    expect(el().textContent).toBe("replacement");
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4000);
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    vi.advanceTimersByTime(1);
+    expect(el().getAttribute("data-state")).toBe("relative");
+    expect(el().textContent).toBe("in 60 seconds");
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("keeps an earlier pending poll when a morph supplies a later fallback boundary", async () => {
+    const future = "2026-06-06T12:02:05Z";
+    await start(future, `${threshold}="60"`, "");
+    vi.advanceTimersByTime(30_000);
+    await morphTo(future, "replacement");
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    expect(vi.getTimerCount()).toBe(1);
+    el().removeAttribute("data-state");
+    vi.advanceTimersByTime(29_999);
+    expect(el().hasAttribute("data-state")).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    vi.advanceTimersByTime(5001);
+    expect(el().getAttribute("data-state")).toBe("relative");
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it.each([
+    [3665, 60, 3_600_000],
+    [3665, 120, 3_545_001],
+    [86_465, 60, 86_400_000],
+    [86_465, 120, 86_345_001],
+  ])(
+    "keeps the earlier poll or crossing as a fallback arrives across units (%is, threshold %is)",
+    async (seconds, limit, due) => {
+      const future = new Date(NOW.getTime() + seconds * 1000).toISOString();
+      await start(future, `${threshold}="${limit}"`, "");
+      expect(el().getAttribute("data-state")).toBe("relative");
+      // The display scale has just narrowed from hours to minutes or days to hours.
+      vi.advanceTimersByTime(66_000);
+      await morphTo(future, "replacement");
+      expect(el().getAttribute("data-state")).toBe("absolute");
+      expect(vi.getTimerCount()).toBe(1);
+      el().removeAttribute("data-state");
+      vi.advanceTimersByTime(due - 66_000 - 1);
+      expect(el().hasAttribute("data-state")).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(el().getAttribute("data-state")).toBe(limit === 60 ? "absolute" : "relative");
+      vi.advanceTimersByTime((seconds - limit) * 1000 + 1 - due);
+      expect(el().getAttribute("data-state")).toBe("relative");
+      expect(vi.getTimerCount()).toBe(1);
+    },
+  );
+
+  it("keeps the regular poll before a distant crossing on initial absolute display", async () => {
+    await start("2026-06-06T12:02:05Z", `${threshold}="60"`);
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    el().removeAttribute("data-state");
+    vi.advanceTimersByTime(60_000);
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    vi.advanceTimersByTime(5001);
+    expect(el().getAttribute("data-state")).toBe("relative");
+  });
+
+  it("keeps the existing cadence on a relative-only repair across a unit boundary", async () => {
+    const future = "2026-06-06T13:00:01Z";
+    await start(future);
+    expect(el().textContent).toBe("in 1 hour");
+    vi.advanceTimersByTime(2000);
+    await morphTo(future, "replacement");
+    expect(el().textContent).toBe("in 60 minutes");
+    vi.advanceTimersByTime(60_000);
+    expect(el().textContent).toBe("in 60 minutes");
+    vi.advanceTimersByTime(3_538_000);
+    expect(el().textContent).toBe("in 1 second");
+  });
+
+  it("stops polling when a morph supplies the terminal past fallback", async () => {
+    await start(instant, `${threshold}="60"`, "");
+    expect(el().getAttribute("data-state")).toBe("relative");
+    expect(vi.getTimerCount()).toBe(1);
+    await morphTo(instant, "replacement");
+    expect(el().textContent).toBe("replacement");
+    expect(el().getAttribute("data-state")).toBe("absolute");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [60, "", 60],
+    [0, "", 60],
+    [0, "long", 60],
+    [0, "long", 0],
+  ] as const)(
+    "keeps new markup for the same instant when switching from threshold %i / %s to %i",
+    async (before, style, after) => {
+      await start(instant, `${threshold}="${before}" ${absoluteFormat}="${style}"`, "original");
+      el().setAttribute(threshold, String(after));
+      el().setAttribute(absoluteFormat, "short");
+      await morphTo(instant, "replacement");
+      if (after === 0) {
+        expect(el().textContent).toBe("2 hours ago");
+        el().setAttribute(threshold, "60");
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(el().textContent).toBe(absolute("en", "short"));
+      el().removeAttribute(absoluteFormat);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(el().textContent).toBe("replacement");
+    },
+  );
+
+  it("does not adopt the last relative reading when a morph only drops the state hooks", async () => {
+    await start(instant, "", "original");
+    expect(el().textContent).toBe("2 hours ago");
+    el().setAttribute(threshold, "60");
+    el().setAttribute(absoluteFormat, "long");
+    await morphTo(instant, "2 hours ago");
+    expect(el().textContent).toBe(absolute("en", "long"));
+    el().removeAttribute(absoluteFormat);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el().textContent).toBe("original");
+  });
+
   it("falls back to the text a morph brings with a new instant past the threshold", async () => {
     await start(
       "2026-06-06T11:57:00Z",
@@ -629,6 +1027,17 @@ describe("RelativeTimeController", () => {
     expect(el().textContent).toBe("June 5 08:00");
     expect(el().getAttribute("data-state")).toBe("absolute");
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("drops the former instant's text when a morph brings a new instant without any", async () => {
+    await start(
+      "2026-06-06T11:57:00Z",
+      'data-stimeo--relative-time-threshold-value="600"',
+      "June 6 11:57",
+    );
+    await morphTo("2026-06-05T08:00:00Z", "");
+    expect(el().textContent).toBe("yesterday");
+    expect(el().getAttribute("data-state")).toBe("relative");
   });
 
   it("records the text a morph brings with a new instant until it passes the threshold", async () => {

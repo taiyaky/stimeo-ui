@@ -2,9 +2,16 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReadingProgressController } from "../src/controllers/reading_progress_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { query } from "./helpers/dom";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { captureSpeech } from "./helpers/speech";
-import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import {
+  countConnections,
+  disconnectAndStopApplication,
+  restoreFromCache,
+} from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /*
  * Behavioral tests for `ReadingProgressController`: the scroll math
@@ -14,31 +21,6 @@ import { tick } from "./helpers/timing";
  */
 
 const PROP = "--stimeo--reading-progress";
-
-/** Minimal controllable ResizeObserver double that records observed elements. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-  disconnect(): void {
-    this.observed.clear();
-  }
-  /** Test helper: notify as the platform would when an observed box changes. */
-  trigger(element: Element): void {
-    if (this.observed.has(element)) this.#callback([], this);
-  }
-}
 
 describe("ReadingProgressController", () => {
   let application: Application;
@@ -181,6 +163,25 @@ describe("ReadingProgressController", () => {
       await mount();
       expect(el().style.getPropertyValue(PROP)).toBe("");
       expect(rootProp()).toBe("");
+      document.body.append(el());
+      await tick();
+      expect(el().style.getPropertyValue(PROP)).toBe("");
+      expect(rootProp()).toBe("");
+    });
+
+    it("does not report an article as finished that is past its end when it first has a box", async () => {
+      rect = { top: 0, height: 0, width: 0 };
+      await mount();
+      const events: string[] = [];
+      for (const name of ["change", "complete"]) {
+        query("#a").addEventListener(`stimeo--reading-progress:${name}`, () => events.push(name));
+      }
+      scrollTo(0);
+
+      rect = { top: -2000, height: 2600, width: 800 };
+      scrollTo(-2000);
+
+      expect(events).toEqual(["change"]);
     });
 
     it("does not report a half-read article as finished when it is hidden", async () => {
@@ -359,6 +360,161 @@ describe("ReadingProgressController", () => {
         .getAttributeNames()
         .filter((name) => name.endsWith("-lease")),
     ).toEqual([]);
+  });
+
+  describe("a Turbo morph that keeps the article", () => {
+    const elementProp = () => el().style.getPropertyValue(PROP);
+    /** Morphs the article into the server's page for it, with `style` as its declarations. */
+    const morph = (style = "", content = "<p>Body</p>") => {
+      const rendered = document.createElement("article");
+      rendered.id = "a";
+      rendered.setAttribute("data-controller", "stimeo--reading-progress");
+      if (style) rendered.setAttribute("style", style);
+      rendered.innerHTML = content;
+      morphElement(el(), rendered);
+    };
+
+    it("keeps the value the server knows nothing of, and reports no movement", async () => {
+      await mount();
+      flushFrames();
+      scrollTo(-500);
+      const seen = record();
+
+      morph();
+      expect(elementProp()).toBe("0.25");
+      await tick();
+
+      expect(elementProp()).toBe("0.25");
+      expect(rootProp()).toBe("0.25");
+      expect(seen).toEqual([]);
+      scrollTo(-500);
+      scrollTo(-1000);
+      expect(seen).toEqual(["change:0.5"]);
+    });
+
+    it("keeps a finished article's value without completing it twice", async () => {
+      await mount();
+      flushFrames();
+      scrollTo(-2000);
+      const seen = record();
+
+      morph();
+      await tick();
+      scrollTo(-3000);
+
+      expect(elementProp()).toBe("1");
+      expect(seen).toEqual([]);
+    });
+
+    it("keeps the value of an article the morph moved, and reports no movement", async () => {
+      await mount();
+      scrollTo(-500);
+      const article = el();
+      const seen = record();
+      const connections = countConnections(ReadingProgressController);
+
+      const rendered = document.createElement("main");
+      rendered.innerHTML =
+        '<section><article id="a" data-controller="stimeo--reading-progress"><p>Body</p></article></section>';
+      morphElement(query("main"), rendered);
+      expect([el(), el().parentElement?.localName, elementProp()]).toEqual([
+        article,
+        "section",
+        "0.25",
+      ]);
+      await tick();
+
+      expect(connections()).toEqual([1, 1]);
+      expect([elementProp(), rootProp()]).toEqual(["0.25", "0.25"]);
+      expect(seen).toEqual([]);
+      scrollTo(-1000);
+      expect(seen).toEqual(["change:0.5"]);
+    });
+
+    it("reports the place an article has at its new position, but completes nothing there", async () => {
+      await mount();
+      flushFrames();
+      scrollTo(-500);
+      const seen = record();
+
+      rect.top = -2000;
+      document.body.append(el());
+      await tick();
+      flushFrames();
+      expect(seen).toEqual(["change:1"]);
+      expect([elementProp(), rootProp()]).toEqual(["1", "1"]);
+      const article = el();
+      article.remove();
+      await tick();
+      expect(rootProp()).toBe("");
+      document.body.append(article);
+      await tick();
+
+      expect(seen).toEqual(["change:1", "change:1"]);
+    });
+
+    it("covers the server's own declaration and gives it back on disconnect", async () => {
+      await mount();
+      scrollTo(-500);
+
+      morph(`${PROP}: 0.9`);
+      expect(elementProp()).toBe("0.9");
+      await tick();
+      expect(elementProp()).toBe("0.25");
+      controller()?.disconnect();
+
+      expect(elementProp()).toBe("0.9");
+    });
+
+    it("leaves the root to the writer that came after it", async () => {
+      await mount();
+      scrollTo(-500);
+      document.documentElement.style.setProperty(PROP, "0.8");
+
+      morph();
+      await tick();
+
+      expect(elementProp()).toBe("0.25");
+      expect(rootProp()).toBe("0.8");
+    });
+
+    it("publishes nothing for an article that was never measured", async () => {
+      rect = { top: 0, height: 0, width: 0 };
+      await mount();
+      flushFrames();
+
+      morph(`${PROP}: 0.9`);
+      await tick();
+
+      expect(elementProp()).toBe("0.9");
+      expect(rootProp()).toBe("");
+    });
+
+    it("keeps the last value of an article that has lost its box", async () => {
+      await mount();
+      scrollTo(-500);
+      rect = { top: 0, height: 0, width: 0 };
+
+      morph();
+      await tick();
+
+      expect(elementProp()).toBe("0.25");
+    });
+
+    it("publishes nothing once it has disconnected", async () => {
+      await mount();
+      scrollTo(-500);
+
+      morph();
+      controller()?.disconnect();
+      await tick();
+      expect(elementProp()).toBe("");
+      morph("", "<p>Other</p>");
+      await tick();
+
+      expect(elementProp()).toBe("");
+      expect(rootProp()).toBe("");
+    });
   });
 
   describe("the contract the suite has to hold", () => {

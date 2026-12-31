@@ -1,9 +1,20 @@
 <%# The controller runs constraint validation and uses the localized messages
     on each input. The name also rejects whitespace-only values. Form-field
     manages the control's ARIA attributes and visual error. The shared announcer
-    receives error messages. The demo handles valid submissions on this page. %>
-<form class="form-validation-demo" action="#" method="get" novalidate
-      data-controller="stimeo--form-validation"
+    receives error messages. The dialog method keeps input local even without JS.
+    demos--form-validation is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/form_validation.
+    Save it as app/javascript/controllers/demos/form_validation_controller.js.
+    It writes the status line, and the submit button stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
+<form class="form-validation-demo" method="dialog" data-turbo="false" novalidate
+      data-controller="stimeo--form-validation demos--form-validation"
+      data-action="stimeo--form-validation:invalid->demos--form-validation#showInvalid
+                   stimeo--form-validation:valid->demos--form-validation#showValid"
+      data-demos--form-validation-invalid-template-value=
+        "<%= t('components.form_validation.demo.invalid_template') %>"
+      data-demos--form-validation-valid-text-value=
+        "<%= t('components.form_validation.demo.valid_status') %>"
       data-stimeo--form-validation-stimeo--form-field-outlet=".form-validation-demo__field">
 
   <div class="form-validation-demo__field" data-controller="stimeo--form-field">
@@ -39,7 +50,8 @@
   </div>
 
   <%# The listbox keeps its committed value in the mirror below. The form-field
-      control is the visible trigger, so aria-invalid and invalid focus land there. %>
+      control is the visible trigger, so aria-invalid and invalid focus land there. Its id
+      keeps an open list open through a Turbo morph. %>
   <div class="form-validation-demo__field listbox"
        data-controller="stimeo--form-field stimeo--listbox">
     <span id="fv-plan-label" class="form-validation-demo__label">
@@ -47,6 +59,7 @@
     </span>
     <button
       type="button"
+      id="fv-plan"
       class="demo-trigger listbox__trigger"
       role="combobox"
       aria-haspopup="listbox"
@@ -85,12 +98,12 @@
 
   <p class="form-validation-demo__note"><%= t("components.form_validation.demo.note") %></p>
 
-  <button type="submit" class="demo-trigger">
+  <button type="submit" class="demo-trigger" disabled autocomplete="off"
+          data-demos--form-validation-target="submit"
+          data-action="turbo:morph-element->demos--form-validation#enable">
     <%= t("components.form_validation.demo.submit") %>
   </button>
 
-  <%# Status line updated by demo.js; templates ride data-* so the copy stays bilingual. %>
   <p class="form-validation-demo__status" id="fv-status" aria-live="polite"
-     data-valid-text="<%= t('components.form_validation.demo.valid_status') %>"
-     data-invalid-template="<%= t('components.form_validation.demo.invalid_template') %>"></p>
+     data-demos--form-validation-target="status"></p>
 </form>

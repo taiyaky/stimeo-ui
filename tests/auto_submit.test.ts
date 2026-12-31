@@ -4,6 +4,7 @@ import { AnnouncerController } from "../src/controllers/announcer_controller";
 import { AutoSubmitController } from "../src/controllers/auto_submit_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { reportLeaving, reportRemovals } from "./helpers/removal_reports";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
@@ -30,9 +31,15 @@ describe("AutoSubmitController", () => {
   const form = () => query<HTMLFormElement>("form");
   const input = () => query<HTMLInputElement>("input");
 
-  /** Stubs requestSubmit so the test observes the call without real navigation. */
+  /**
+   * Stubs requestSubmit so the test observes the call without real navigation. What the browser
+   * does first stays: a valid form gets its `submit` event, and an invalid one none.
+   */
   const stubSubmit = () => {
-    const spy = vi.fn();
+    const spy = vi.fn(() => {
+      if (!form().noValidate && !form().checkValidity()) return;
+      form().dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+    });
     form().requestSubmit = spy;
     return spy;
   };
@@ -62,6 +69,192 @@ describe("AutoSubmitController", () => {
     expect(submit).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(300);
     expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not submit for a field that a morph moves, which the user has not left", async () => {
+    await start(SEARCH);
+    const submit = stubSubmit();
+    const leave = async () => {
+      input().focus();
+      reportLeaving(input(), null);
+      await vi.advanceTimersByTimeAsync(300);
+    };
+    form().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+    await leave();
+    expect(submit).not.toHaveBeenCalled();
+    await leave();
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["field", 'name="q"', () => input()],
+    ["form", 'data-controller="stimeo--auto-submit"', () => form()],
+  ])("submits once for the text in a permanent %s that Turbo carries", async (_, at, carried) => {
+    await start(SEARCH.replace(at, `data-turbo-permanent ${at}`));
+    const submit = stubSubmit();
+    const element = carried();
+    const { parentElement } = element;
+    // What the user types counts at once, as in any field.
+    input().dispatchEvent(new Event("input", { bubbles: true }));
+    expect(form().getAttribute("data-auto-submit-pending")).toBe("true");
+    await vi.advanceTimersByTimeAsync(1000);
+    submit.mockClear();
+    input().focus();
+    input().value = "typed";
+    // Chromium reports the field as Turbo takes it out, and Turbo puts it back in the same task.
+    reportLeaving(input(), null);
+    element.remove();
+    for (const _ of [1, 2, 3]) await Promise.resolve();
+    expect(submit).not.toHaveBeenCalled();
+    parentElement?.append(element);
+    await vi.advanceTimersByTimeAsync(299);
+    expect(submit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(new FormData(form()).get("q")).toBe("typed");
+  });
+
+  it("submits nothing for a field the page takes out of a permanent form", async () => {
+    const at = 'data-controller="stimeo--auto-submit"';
+    await start(SEARCH.replace(at, `data-turbo-permanent ${at}`));
+    const submit = stubSubmit();
+    input().focus();
+    input().value = "typed";
+    reportLeaving(input(), null);
+    input().remove();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  describe("a permanent part of the form", () => {
+    const PART = 'id="part" data-turbo-permanent';
+    /** The form of `at`, whose field is in the part, and the text typed into it. */
+    const open = async (at = PART, page = (html: string) => html) => {
+      const field = `<div id="around"><p ${at}><input type="search" name="q"></p></div>`;
+      await start(page(SEARCH.replace('<input type="search" name="q">', field)));
+      input().focus();
+      input().value = "typed";
+      return stubSubmit();
+    };
+    /** The same, on a page whose engine reports the field as it is taken out. */
+    const type = async (...page: Parameters<typeof open>) => {
+      reportRemovals();
+      return open(...page);
+    };
+    /** How often the form is submitted once `act` is over. */
+    const submissions = async (submit: ReturnType<typeof stubSubmit>, act: () => void) => {
+      act();
+      await vi.advanceTimersByTimeAsync(1000);
+      return submit.mock.calls.length;
+    };
+
+    it.each([
+      ["the part", () => query("#part").remove()],
+      ["what is around the part", () => query("#around").remove()],
+      ["the part, for another of its id", () => query("#part").replaceWith(another())],
+    ])("submits nothing for a field that the page takes out with %s", async (_, act) => {
+      expect(await submissions(await type(), act)).toBe(0);
+    });
+    /** A part the server renders in place of the permanent one, which Turbo does not carry. */
+    const another = () => {
+      const part = document.createElement("p");
+      part.id = "part";
+      return part;
+    };
+
+    it("submits once where Turbo leaves a copy of the part in its place", async () => {
+      const submit = await type();
+      const carry = () => query("#part").replaceWith(query("#part").cloneNode(true));
+      expect(await submissions(submit, carry)).toBe(1);
+      expect(new FormData(form()).get("q")).toBe("typed");
+    });
+
+    it.each([
+      ["a choice", "change", () => input().dispatchEvent(new Event("change", { bubbles: true }))],
+      ["the user leaving", "focusout", () => reportLeaving(input(), query("button"))],
+    ])(
+      "submits once for %s that the page answers by drawing the part again",
+      async (_, at, act) => {
+        const submit = await open(PART, (html) => `${html}<button type="button">Out</button>`);
+        const draw = () => {
+          query("#part").innerHTML = "<b>typed</b>";
+        };
+        document.addEventListener(at, draw, { once: true });
+        expect(await submissions(submit, act)).toBe(1);
+        expect(query("#part").textContent).toBe("typed");
+      },
+    );
+
+    it.each([[["change"]], [["input", "change"]]])(
+      "submits once, without a delay, for a choice that reports %j",
+      async (names) => {
+        const submit = await open(PART, (html) => html.replace('value="300"', 'value="0"'));
+        const choose = () => {
+          for (const name of names) input().dispatchEvent(new Event(name, { bubbles: true }));
+        };
+        expect(await submissions(submit, choose)).toBe(1);
+      },
+    );
+
+    it("submits once as the user leaves a part without an id", async () => {
+      const submit = await type("data-turbo-permanent");
+      expect(await submissions(submit, () => reportLeaving(input(), null))).toBe(1);
+    });
+
+    it.each([
+      ["the form is another by then", () => form().replaceWith(form().cloneNode(true))],
+      ["the component is gone by then", () => query("section").removeAttribute("data-controller")],
+    ])("submits nothing where %s", async (_, act) => {
+      const own = 'data-controller="stimeo--auto-submit"';
+      const page = (html: string) =>
+        `<section ${own}>${html.replace(own, 'data-stimeo--auto-submit-target="form"')}</section>`;
+      const old = await type(PART, page);
+      const { requestSubmit } = HTMLFormElement.prototype;
+      const submit = vi.fn();
+      HTMLFormElement.prototype.requestSubmit = submit;
+      const leave = () => {
+        reportLeaving(input(), null);
+        act();
+      };
+      expect(await submissions(old, leave)).toBe(0);
+      expect(submit).not.toHaveBeenCalled();
+      HTMLFormElement.prototype.requestSubmit = requestSubmit;
+    });
+
+    it("reads `on` at each event, and not again as it waits for a permanent part", async () => {
+      const submit = await type();
+      const leave = () => reportLeaving(input(), null);
+      const change = () => {
+        leave();
+        form().setAttribute("data-stimeo--auto-submit-on-value", "input");
+      };
+      expect(await submissions(submit, change)).toBe(1);
+      submit.mockClear();
+      expect(await submissions(submit, leave)).toBe(0);
+    });
+
+    it("looks for the part where the form is, in a shadow root", async () => {
+      await start(`<p ${PART}></p><div id="host"></div>`);
+      const root = document.createElement("div");
+      root.innerHTML = SEARCH.replace("<input", `<p ${PART}><input`);
+      query("#host").attachShadow({ mode: "open" }).append(root);
+      const inside = Application.start(root);
+      inside.register("stimeo--auto-submit", AutoSubmitController);
+      await vi.advanceTimersByTimeAsync(0);
+      const submit = vi.fn();
+      query<HTMLFormElement>("form", root).requestSubmit = submit;
+      for (const [act, times] of [
+        [() => {}, 1],
+        [() => query("p", root).remove(), 0],
+      ] as const) {
+        submit.mockClear();
+        reportLeaving(query("input", root), null);
+        act();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(submit).toHaveBeenCalledTimes(times);
+      }
+      disconnectAndStopApplication(inside);
+    });
   });
 
   it("submits after the default 300ms debounce when the value is unset", async () => {
@@ -124,8 +317,8 @@ describe("AutoSubmitController", () => {
   });
 
   it("does not set aria-busy when the form is invalid (no submit ⇒ no turbo:submit-end)", async () => {
-    // An invalid form blocks the actual submit, so turbo:submit-end never fires.
-    // Setting aria-busy here would leave it stuck — gate it on checkValidity.
+    // An invalid form blocks the actual submit, so turbo:submit-end never fires and would
+    // leave a mark set here stuck.
     await start(`
       <form data-controller="stimeo--auto-submit"
             data-stimeo--auto-submit-debounce-value="300"
@@ -460,6 +653,305 @@ describe("AutoSubmitController", () => {
     expect(form().hasAttribute("aria-busy")).toBe(false);
   });
 
+  describe("aria-busy while Turbo sends the form", () => {
+    /** Stubs requestSubmit with a submit event alone, which `take` may cancel. */
+    const stubEvent = (take: (event: Event) => void) => {
+      form().requestSubmit = () => {
+        const event = new SubmitEvent("submit", { bubbles: true, cancelable: true });
+        form().addEventListener("submit", take, { once: true });
+        form().dispatchEvent(event);
+      };
+    };
+    const type = async () => {
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(300);
+    };
+    /** A submission of the form, which Turbo's events name by the options of its request. */
+    const submission = () => {
+      const fetchOptions = { headers: {} };
+      const formSubmission = { fetchRequest: { fetchOptions } };
+      const fire = (type: string, detail: object, target: Element = form()) =>
+        target.dispatchEvent(
+          new CustomEvent(`turbo:${type}`, { bubbles: true, cancelable: true, detail }),
+        );
+      return {
+        /** Turbo is about to send the request, or that of another `target` in the form. */
+        request: (target?: Element) => fire("before-fetch-request", { fetchOptions }, target),
+        /** Turbo sends it, and has marked the form itself by then. */
+        send: () => {
+          form().setAttribute("aria-busy", "true");
+          fire("submit-start", { formSubmission });
+        },
+        /** Turbo clears the form's own mark before it reports the end, and after for a frame. */
+        end: (inFrame = false) => {
+          form().removeAttribute("aria-busy");
+          fire("submit-end", { formSubmission });
+          if (inFrame) form().removeAttribute("aria-busy");
+        },
+      };
+    };
+    /** Has a listener that hears it after the controller hold the next request back. */
+    const holdBack = () =>
+      document.addEventListener("turbo:before-fetch-request", (event) => event.preventDefault(), {
+        once: true,
+      });
+    const record = () => form().getAttribute("data-stimeo--auto-submit-aria-busy-lease");
+    const busy = () => form().getAttribute("aria-busy");
+
+    it("waits for the request, which a declined confirmation never sends", async () => {
+      await start(SEARCH);
+      stubEvent((event) => event.preventDefault());
+      await type();
+      expect(busy()).toBeNull();
+      const sent = submission();
+      sent.request();
+      expect(busy()).toBe("true");
+      expect(record()).toBe('[null,"true"]');
+      sent.send();
+      expect(record()).toBe('[null,"true"]');
+      sent.end();
+
+      expect(busy()).toBeNull();
+      expect(record()).toBeNull();
+    });
+
+    it("marks a submit the browser itself sends", async () => {
+      await start(SEARCH);
+      let atSubmit: string | null = "unset";
+      stubEvent(() => {
+        atSubmit = busy();
+      });
+      await type();
+
+      expect(atSubmit).toBeNull();
+      expect(busy()).toBe("true");
+    });
+
+    it("listens to the form's submit event no longer than the submit it requests", async () => {
+      await start(SEARCH);
+      const spies = [vi.spyOn(form(), "addEventListener"), vi.spyOn(form(), "removeEventListener")];
+      stubSubmit();
+      await type();
+
+      const heard = spies.map((spy) => spy.mock.calls.filter(([name]) => name === "submit").length);
+      expect(heard).toEqual([1, 1]);
+    });
+
+    it("ignores a request that something in the form sends", async () => {
+      await start(SEARCH);
+      submission().request(input());
+
+      expect(busy()).toBeNull();
+    });
+
+    it.each<[string, (listen: (event: Event) => void) => void]>([
+      [
+        "a listener that hears it before the form",
+        (listen) => document.addEventListener("submit", listen, { capture: true, once: true }),
+      ],
+      ["one on the form", (listen) => form().addEventListener("submit", listen, { once: true })],
+    ])("marks no submit %s cancels and stops", async (_, listen) => {
+      await start(SEARCH);
+      const submit = stubSubmit();
+      listen((event) => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      });
+      await type();
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(busy()).toBeNull();
+    });
+
+    it("marks a form the browser sends unvalidated", async () => {
+      await start(
+        SEARCH.replace("<form ", "<form novalidate ").replace("<input ", "<input required "),
+      );
+      stubSubmit();
+      await type();
+      expect(form().checkValidity()).toBe(false);
+      expect(busy()).toBe("true");
+    });
+
+    it("marks a submit that a listener of the form keeps from Turbo", async () => {
+      await start(SEARCH);
+      stubSubmit();
+      form().addEventListener("submit", (event) => event.stopImmediatePropagation());
+      await type();
+      expect(busy()).toBe("true");
+    });
+
+    it("writes nothing more as Turbo sends what it marked for the request", async () => {
+      await start(SEARCH);
+      const sent = submission();
+      sent.request();
+      const observer = new MutationObserver(() => {});
+      observer.observe(form(), { attributes: true });
+      sent.send();
+      // Turbo's own mark, which comes first.
+      expect(observer.takeRecords()).toHaveLength(1);
+      observer.disconnect();
+    });
+
+    // Turbo stops a submission as the next one starts. Its end comes before that one is sent, or
+    // after; the mark is the next one's by then.
+    it.each(["before", "after"])(
+      "stays when the submission it replaced ends %s it is sent",
+      async (order) => {
+        await start(SEARCH.replace("<form ", '<form aria-busy="false" '));
+        const [first, second] = [submission(), submission()];
+        first.request();
+        first.send();
+        second.request();
+        if (order === "before") first.end();
+        second.send();
+        if (order === "after") first.end();
+        expect(busy()).toBe("true");
+        expect(record()).toBe('["false","true"]');
+        second.end();
+
+        expect(busy()).toBeNull();
+        expect(record()).toBeNull();
+      },
+    );
+
+    it.each(["on its way", "held back"])(
+      "stays when the frame the form loads clears it after the end of an older one %s",
+      async (older) => {
+        await start(SEARCH);
+        const [first, second] = [submission(), submission()];
+        if (older === "held back") holdBack();
+        first.request();
+        await flushMicrotasks();
+        if (older === "on its way") first.send();
+        second.request();
+        second.send();
+        if (older === "held back") first.send();
+        first.end(true);
+        await flushMicrotasks();
+        expect(busy()).toBe("true");
+        second.end(true);
+        await flushMicrotasks();
+        expect(busy()).toBeNull();
+        expect(record()).toBeNull();
+      },
+    );
+
+    it("leaves a submission its mark after an end of no request", async () => {
+      await start(SEARCH);
+      const [first, second] = [submission(), submission()];
+      first.end();
+      second.request();
+      expect(busy()).toBe("true");
+      second.end();
+      expect(busy()).toBeNull();
+    });
+
+    describe("that a listener holds back", () => {
+      it("is on the form no longer than the event, also while another one is on its way", async () => {
+        await start(SEARCH.replace("<form ", '<form aria-busy="false" '));
+        holdBack();
+        submission().request();
+        await flushMicrotasks();
+        expect(busy()).toBe("false");
+        expect(record()).toBeNull();
+
+        const [first, second] = [submission(), submission()];
+        first.request();
+        first.send();
+        holdBack();
+        second.request();
+        await flushMicrotasks();
+        first.end();
+        expect(busy()).toBeNull();
+        expect(record()).toBeNull();
+      });
+
+      it("goes with the end of the next one that is sent", async () => {
+        await start(SEARCH);
+        holdBack();
+        submission().request();
+        const sent = submission();
+        sent.request();
+        await flushMicrotasks();
+        expect(busy()).toBe("true");
+        sent.send();
+        sent.end();
+        expect(busy()).toBeNull();
+      });
+
+      it("stays for the next one when the older request is let go on after it", async () => {
+        await start(SEARCH);
+        const [older, newer] = [submission(), submission()];
+        holdBack();
+        older.request();
+        await flushMicrotasks();
+        newer.request();
+        newer.send();
+        older.send();
+        older.end();
+        expect(busy()).toBe("true");
+        newer.end();
+        expect(busy()).toBeNull();
+      });
+
+      it.each([
+        ["in turn", ["send", "end"], []],
+        ["one inside the other", ["send"], ["end"]],
+      ] as const)(
+        "follows the last of two held back, let go on %s",
+        async (_name, before, during) => {
+          await start(SEARCH);
+          const [older, newer] = [submission(), submission()];
+          for (const { request } of [older, newer]) {
+            holdBack();
+            request();
+            await flushMicrotasks();
+          }
+          for (const step of before) older[step]();
+          newer.send();
+          for (const step of during) older[step]();
+          expect(busy()).toBe("true");
+          newer.end();
+          expect(busy()).toBeNull();
+          expect(record()).toBeNull();
+        },
+      );
+
+      it("comes back when the form left the page and returned before the request is let go on", async () => {
+        await start(SEARCH);
+        holdBack();
+        const sent = submission();
+        sent.request();
+        await flushMicrotasks();
+        const element = form();
+        element.remove();
+        await vi.advanceTimersByTimeAsync(0);
+        document.body.append(element);
+        await vi.advanceTimersByTimeAsync(0);
+        sent.send();
+        expect(record()).toBe('[null,"true"]');
+        sent.end();
+        expect(busy()).toBeNull();
+        expect(record()).toBeNull();
+      });
+
+      it("comes back when the request is let go on, until its end", async () => {
+        await start(SEARCH);
+        holdBack();
+        const sent = submission();
+        sent.request();
+        await flushMicrotasks();
+        sent.send();
+        expect(busy()).toBe("true");
+        // Turbo's mark is not the author's, which a copy of the page would go back to.
+        expect(record()).toBe('[null,"true"]');
+        sent.end();
+        expect(busy()).toBeNull();
+        expect(record()).toBeNull();
+      });
+    });
+  });
+
   it("records the author's aria-busy while a submit is in flight and gives it back after", async () => {
     await start(SEARCH.replace("<form ", '<form aria-busy="false" '));
     stubSubmit();
@@ -514,13 +1006,10 @@ describe("AutoSubmitController", () => {
   });
 
   it("gives a page restored with a submit in flight the author's aria-busy back and reports it", async () => {
-    // Hosted on a wrapper: happy-dom connects a second instance to a `<form>` host when
-    // one of its attributes changes.
     await start(`
-      <div data-controller="stimeo--auto-submit" data-stimeo--auto-submit-debounce-value="300">
-        <form aria-busy="false" data-stimeo--auto-submit-target="form"
-              data-action="input->stimeo--auto-submit#submit"><input name="q"></form>
-      </div>`);
+      <form aria-busy="false" data-controller="stimeo--auto-submit"
+            data-stimeo--auto-submit-debounce-value="300"
+            data-action="input->stimeo--auto-submit#submit"><input name="q"></form>`);
     stubSubmit();
     input().dispatchEvent(new Event("input", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(300);
@@ -556,16 +1045,7 @@ describe("AutoSubmitController", () => {
   });
 
   it("keeps a pending submit across an in-page move, and submits once on time", async () => {
-    // Hosted on a wrapper: happy-dom connects a second instance to a `<form>` host when
-    // one of its attributes changes.
-    await start(`
-      <div data-controller="stimeo--auto-submit"
-           data-stimeo--auto-submit-debounce-value="300">
-        <form data-stimeo--auto-submit-target="form"
-              data-action="input->stimeo--auto-submit#submit">
-          <input type="search" name="q">
-        </form>
-      </div>`);
+    await start(SEARCH);
     const submit = stubSubmit();
     const controller = application.getControllerForElementAndIdentifier(
       query("[data-controller='stimeo--auto-submit']"),
@@ -693,15 +1173,7 @@ describe("AutoSubmitController", () => {
     );
 
   it("keeps a pending submit's deadline when debounce shrinks, and times the next input anew", async () => {
-    // Hosted on a wrapper: happy-dom connects a second instance to a `<form>` host when
-    // one of its attributes changes, and that connection drops the pending hook as a
-    // restored page's.
-    await start(`
-      <div data-controller="stimeo--auto-submit"
-           data-stimeo--auto-submit-debounce-value="300"
-           data-action="input->stimeo--auto-submit#submit">
-        <form data-stimeo--auto-submit-target="form"><input type="search" name="q"></form>
-      </div>`);
+    await start(SEARCH);
     const submit = stubSubmit();
     input().dispatchEvent(new Event("input", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(100);

@@ -1,32 +1,50 @@
-<%# Flash-bridge demo: the buttons append flash messages into the region (standing in
-    for a Turbo Stream that renders server flash). The controller maps data-flash-type
-    to role=status/alert, auto-dismisses after the duration (paused on hover/focus), and
-    a close button wired to the dismiss action removes one. max caps the stack at three:
-    past it the oldest message goes, passing over any the pointer is over or focus is
-    inside until that is released. The library only sets roles and data-flash-state;
-    demo.css owns the look and the visible/leaving transition. The message text and the
-    dismiss label are owned here for i18n. %>
-<div class="flash-demo" data-dismiss-label="<%= t("components.flash.demo.dismiss") %>">
+<%# Flash-bridge demo. The controller maps data-flash-type to role=status/alert,
+    auto-dismisses after the duration (paused on hover/focus), and a close button wired to
+    the dismiss action removes one. max caps the stack at three: past it the oldest message
+    goes, passing over any the pointer is over or focus is inside until that is released.
+    The library only sets roles and data-flash-state; demo.css owns the look and the
+    visible/leaving transition. The message text and the dismiss label are owned here for
+    i18n.
+    demos--flash is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/flash.
+    Save it as app/javascript/controllers/demos/flash_controller.js.
+    It appends the messages, standing in for a Turbo Stream that renders server flash,
+    and the buttons stay disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling them early on a reload. %>
+<div
+  class="flash-demo"
+  data-controller="stimeo--flash demos--flash"
+  data-demos--flash-dismiss-label-value="<%= t("components.flash.demo.dismiss") %>"
+  data-demos--flash-last-value="0"
+  data-stimeo--flash-duration-value="4000"
+  data-stimeo--flash-max-value="3">
   <div class="flash-demo__bar">
     <button
       type="button"
       class="demo-trigger"
-      data-flash-demo="notice"
-      data-flash-text="<%= t("components.flash.demo.notice_text") %>">
+      disabled
+      autocomplete="off"
+      data-stimeo--flash-target="fallback"
+      data-demos--flash-target="button"
+      data-demos--flash-type-param="notice"
+      data-demos--flash-text-param="<%= t("components.flash.demo.notice_text") %>"
+      data-action="click->demos--flash#add
+                   turbo:morph-element->demos--flash#enable">
       <%= t("components.flash.demo.notice") %>
     </button>
     <button
       type="button"
       class="demo-trigger"
-      data-flash-demo="alert"
-      data-flash-text="<%= t("components.flash.demo.alert_text") %>">
+      disabled
+      autocomplete="off"
+      data-demos--flash-target="button"
+      data-demos--flash-type-param="alert"
+      data-demos--flash-text-param="<%= t("components.flash.demo.alert_text") %>"
+      data-action="click->demos--flash#add
+                   turbo:morph-element->demos--flash#enable">
       <%= t("components.flash.demo.alert") %>
     </button>
   </div>
-  <div
-    data-controller="stimeo--flash"
-    data-stimeo--flash-duration-value="4000"
-    data-stimeo--flash-max-value="3">
-    <div class="flash-demo__region" data-stimeo--flash-target="region"></div>
-  </div>
+  <div class="flash-demo__region" data-stimeo--flash-target="region"
+       data-demos--flash-target="region"></div>
 </div>

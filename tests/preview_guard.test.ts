@@ -1,11 +1,16 @@
 import { Application } from "@hotwired/stimulus";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreviewGuardController } from "../src/controllers/preview_guard_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
-import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import {
+  countConnections,
+  disconnectAndStopApplication,
+  restoreFromCache,
+} from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 const startPreview = () => document.documentElement.setAttribute("data-turbo-preview", "");
 const endPreview = () => document.documentElement.removeAttribute("data-turbo-preview");
@@ -41,6 +46,7 @@ describe("PreviewGuardController", () => {
     disconnectAndStopApplication(application);
     document.body.innerHTML = "";
     endPreview();
+    vi.restoreAllMocks();
   });
 
   const el = () => query("#g");
@@ -302,6 +308,127 @@ describe("PreviewGuardController", () => {
     ).toEqual([]);
   });
 
+  describe("a Turbo morph into a copy of the page taken while guarded", () => {
+    /** The element as a copy of the page carries it while the guard is up. */
+    const guardedCopy = async (): Promise<HTMLElement> => {
+      startPreview();
+      await tick();
+      const copy = el().cloneNode(true) as HTMLElement;
+      expect(copy.getAttribute("data-preview-hidden")).toBe("true");
+      return copy;
+    };
+    const leftovers = () =>
+      el()
+        .getAttributeNames()
+        .filter((name) => /-(?:lease|content|hidden)$/.test(name));
+
+    it.each([
+      ["none", "", ""],
+      ["its author's", 'style="visibility: collapse"', "collapse"],
+    ])(
+      "shows an element whose guard has come down, with %s visibility",
+      async (_, attrs, shown) => {
+        await mount(attrs);
+        const copy = await guardedCopy();
+        endPreview();
+        await tick();
+        const shows = record("show");
+
+        morphElement(el(), copy);
+        expect(el().style.visibility).toBe("hidden");
+        await tick();
+
+        expect(el().style.visibility).toBe(shown);
+        expect(leftovers()).toEqual([]);
+        expect(shows).toEqual([]);
+      },
+    );
+
+    it("puts back the content the copy's placeholder displaced", async () => {
+      await mount(PLACEHOLDER, "<strong>¥123</strong>,456");
+      const copy = await guardedCopy();
+      endPreview();
+      await tick();
+
+      morphElement(el(), copy);
+      expect(el().textContent).toBe("—");
+      await tick();
+
+      expect(el().innerHTML).toBe("<strong>¥123</strong>,456");
+      expect(leftovers()).toEqual([]);
+    });
+
+    it("guards the content of the copy, not its placeholder, when a preview begins with it", async () => {
+      await mount(PLACEHOLDER, "<strong>¥123</strong>,456");
+      const copy = await guardedCopy();
+      endPreview();
+      await tick();
+      const hides = record("hide");
+
+      morphElement(el(), copy);
+      startPreview();
+      await tick();
+      expect(el().textContent).toBe("—");
+      expect(hides).toEqual([{}]);
+      endPreview();
+      await tick();
+
+      expect(el().innerHTML).toBe("<strong>¥123</strong>,456");
+      expect(leftovers()).toEqual([]);
+    });
+
+    it.each([
+      ["visibility", ""],
+      ["placeholder", PLACEHOLDER],
+    ])("keeps the guard up through it while the preview is on screen: %s", async (_, attrs) => {
+      await mount(attrs, "<strong>¥123</strong>,456");
+      const copy = await guardedCopy();
+      const hides = record("hide");
+
+      morphElement(el(), copy);
+      await tick();
+      expect(el().getAttribute("data-preview-hidden")).toBe("true");
+      expect(attrs ? el().textContent : el().style.visibility).toBe(attrs ? "—" : "hidden");
+      // The record goes on naming what the placeholder displaced, for a copy taken now.
+      const content = "data-stimeo--preview-guard-content";
+      expect(el().getAttribute(content)).toBe(copy.getAttribute(content));
+      expect(hides).toEqual([]);
+      endPreview();
+      await tick();
+
+      expect(el().innerHTML).toBe("<strong>¥123</strong>,456");
+      expect(el().style.visibility).toBe("");
+      expect(leftovers()).toEqual([]);
+    });
+  });
+
+  it.each([
+    ["visibility", ""],
+    ["placeholder", PLACEHOLDER],
+  ])("keeps the guard up on an element a Turbo morph moved: %s", async (_, attrs) => {
+    await mount(attrs);
+    startPreview();
+    await tick();
+    const [guarded, hides] = [el(), record("hide")];
+    const connections = countConnections(PreviewGuardController);
+
+    const rendered = document.createElement("body");
+    rendered.innerHTML = `<section><span id="g" data-controller="stimeo--preview-guard" ${attrs}>¥123,456</span></section>`;
+    morphElement(document.body, rendered);
+    expect(guarded.parentElement?.localName).toBe("section");
+    expect(guarded.hasAttribute("data-preview-hidden")).toBe(false);
+    await tick();
+
+    expect(connections()).toEqual([1, 1]);
+    expect(el()).toBe(guarded);
+    expect(el().getAttribute("data-preview-hidden")).toBe("true");
+    expect(attrs ? el().textContent : el().style.visibility).toBe(attrs ? "—" : "hidden");
+    expect(hides).toEqual([]);
+    endPreview();
+    await tick();
+    expect([el().textContent, el().style.visibility]).toEqual(["¥123,456", ""]);
+  });
+
   it("does not touch an element it never guarded on turbo:before-cache", async () => {
     await mount('style="visibility: collapse"');
 
@@ -391,6 +518,7 @@ describe("PreviewGuardController", () => {
   it("hands focus back to the descendant the guard took it from", async () => {
     await mount(PLACEHOLDER, '<button id="b">¥123,456</button>');
     query("#b").focus();
+    const focus = vi.spyOn(query("#b"), "focus");
     startPreview();
     await tick();
     // happy-dom keeps no CSS cascade, so stand in for the drop a real engine performs.
@@ -400,6 +528,7 @@ describe("PreviewGuardController", () => {
     endPreview();
     await tick();
     expect(document.activeElement).toBe(query("#b"));
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
   });
 
   it("hands focus back to the element itself when it held it", async () => {

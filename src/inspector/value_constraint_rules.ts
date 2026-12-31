@@ -31,6 +31,17 @@ export const valueSyntaxConstraintRules: ValueSyntaxConstraintRules = {
         "its default at runtime, and a key without one stops being a token at all.",
     },
   ],
+  "stimeo--meter": [
+    {
+      value: "stateLabels",
+      type: "string",
+      syntax: "json-object",
+      suggestion:
+        "Declare stateLabels as a JSON object of segment codes to display names, " +
+        'e.g. \'{"low":"Low","medium":"Medium","high":"High"}\' — a segment without a ' +
+        "string of its own shows its code at runtime.",
+    },
+  ],
   "stimeo--otp": [
     {
       value: "pattern",

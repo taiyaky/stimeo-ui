@@ -393,7 +393,9 @@ export class InputMaskController extends Controller<HTMLInputElement> {
     if (this.#retractRaw() && this.#composition.isComposing()) this.#formatted = null;
   }
 
-  readonly #morph = new MorphRenderWatcher(() => this.#reformat("reconcile"));
+  readonly #morph = new MorphRenderWatcher(() => this.#reformat("reconcile"), {
+    acrossMoves: true,
+  });
 
   /** Tells an in-page move or a Turbo carry from the field leaving the page. */
   readonly #gate = new DetachGate();
@@ -403,6 +405,7 @@ export class InputMaskController extends Controller<HTMLInputElement> {
 
   override connect(): void {
     this.#gate.cancel();
+    const isResuming = this.#morph.isResuming(this.element);
     this.#morph.observe(this.element);
     this.#started = true;
     this.#composition.observe(this.element);
@@ -415,9 +418,12 @@ export class InputMaskController extends Controller<HTMLInputElement> {
       return;
     }
     // Seed the baseline from the DOM so a value that is already masked stays
-    // silent, then re-format any server-rendered/restored value.
-    this.#lastValue = this.element.value;
-    this.#reformat("reconcile");
+    // silent, then re-format any server-rendered/restored value. As a morph moves the
+    // field, the pass it resumes formats it and compares with the value before.
+    if (!isResuming) {
+      this.#lastValue = this.element.value;
+      this.#reformat("reconcile");
+    }
     // A sink Turbo carries to the next page is put back later in the task that connected
     // the field; look for it once more on the next task.
     if (this.unmaskToHiddenValue && this.#rawSink === null) {

@@ -1,11 +1,14 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ResizableController } from "../src/controllers/resizable_controller";
+import { StylePropertyLease } from "../src/utils/style_property_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { byId } from "./helpers/dom";
 import { keyEvent, press as pressKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents, type StateEventCapture } from "./helpers/state_events";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 describe("ResizableController", () => {
@@ -679,6 +682,26 @@ describe("ResizableController", () => {
     expect(rootEl().hasAttribute("data-dragging")).toBe(false);
   });
 
+  it("drags the separator pressed while its attribute is away and another stands first", async () => {
+    rootEl().getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 500, height: 100 }) as DOMRect;
+    const pressed = splitterEl();
+    const behind = pressed.cloneNode() as HTMLElement;
+    behind.id = "behind";
+    pressed.after(behind);
+    await tick();
+    const captured = vi.spyOn(pressed, "setPointerCapture");
+
+    gap.withoutAttribute(pressed, "data-stimeo--resizable-target", () => {
+      pressed.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 13 }),
+      );
+    });
+
+    expect(captured).toHaveBeenCalledWith(13);
+    expect(document.activeElement).toBe(pressed);
+  });
+
   it("drags the first separator for a press on an element that is not a separator", async () => {
     rootEl().getBoundingClientRect = () =>
       ({ left: 0, top: 0, width: 500, height: 100 }) as DOMRect;
@@ -917,12 +940,7 @@ describe("ResizableController", () => {
   it("paints once for a batch that swaps several inputs", async () => {
     const events = captureStateEvents("stimeo--resizable", ["change", "reconcile"]);
     const root = rootEl();
-    let writes = 0;
-    const setProperty = root.style.setProperty.bind(root.style);
-    root.style.setProperty = ((name: string, value: string) => {
-      if (name === "--stimeo--resizable-fraction") writes += 1;
-      return setProperty(name, value);
-    }) as typeof root.style.setProperty;
+    const paints = vi.spyOn(StylePropertyLease.prototype, "write");
 
     // A morph swaps a batch of attributes; the position is left alone so the
     // count measures the range inputs rather than the one that already painted.
@@ -932,7 +950,8 @@ describe("ResizableController", () => {
     await tick();
 
     // One paint for the whole batch, and every input in it took effect.
-    expect(writes).toBe(1);
+    expect(paints).toHaveBeenCalledTimes(1);
+    paints.mockRestore();
     expect(splitterEl().getAttribute("aria-valuemin")).toBe("10");
     expect(splitterEl().getAttribute("aria-valuemax")).toBe("90");
     expect(splitterEl().getAttribute("aria-valuenow")).toBe("50");
@@ -1729,4 +1748,36 @@ describe("ResizableController", () => {
       dispatch.mockRestore();
     });
   }
+});
+
+/** What ResizableController writes, or reads, while the token of one of its targets is briefly away. */
+describe("ResizableController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "resizable",
+      ResizableController,
+      (part) => `
+    <div ${part("primary")}>Left</div>
+    <div ${part("separator")} role="separator" tabindex="0" aria-orientation="vertical"
+         aria-label="Split" data-action="keydown->stimeo--resizable#onKeydown"></div>
+    <div ${part("secondary")}>Right</div>`,
+      "",
+      {
+        primary: gap.read(
+          () => {
+            byId("separator").focus();
+            pressKey(byId("separator"), "F6");
+          },
+          gap.keys("F6", "held"),
+        ),
+        secondary: gap.read(gap.keys("F6", "primary"), gap.keys("F6", "held")),
+        separator: {
+          open: () => void pressKey(byId("held"), "ArrowRight"),
+          close: () => void pressKey(byId("held"), "ArrowLeft"),
+          attributes: ["aria-valuenow"],
+          former: "same",
+        },
+      },
+    ),
+  ]);
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { erbElements, erbRanges, neutralizeErb } from "../../src/inspector/erb";
+import { erbElements, erbRanges, neutralizeErb, unreadOutputs } from "../../src/inspector/erb";
 import { withinTimeLimit } from "../helpers/time_limit";
 
 /**
@@ -250,5 +250,142 @@ describe("erbElements", () => {
     expect(element?.attrs.map((a) => [a.name, a.value])).toEqual([
       ["data-controller", "stimeo--menu"],
     ]);
+  });
+});
+
+describe("unreadOutputs", () => {
+  /** What the single output tag of `<%= code %>` may add, by the place it stands in. */
+  const unread = (code: string, open = "<%=") => {
+    const [output] = withinTimeLimit(() => unreadOutputs(`${open} ${code} %>`));
+    return { elements: output?.elements ?? false, attributes: output?.attributes ?? false };
+  };
+
+  it("reports where each output tag begins", () => {
+    const source = `<p><%= render "a" %></p><% render "b" %><%# render "c" %><%- d -%><%== body %>`;
+    expect(unreadOutputs(source).map((output) => output.start)).toEqual([
+      3,
+      source.lastIndexOf("<%"),
+    ]);
+  });
+
+  it("knows the element a helper with a data option renders", () => {
+    for (const code of [
+      `tag.div data: { controller: "stimeo--menu" }`,
+      "tag.div data: attrs",
+      `link_to "Render", path, data: { action: "click->x#render" }`,
+      `link_to t(".render"), path, data: { turbo: false }, render: true`,
+      `button_tag :render, data: { yield: "x" }`,
+      `button_tag %w[render yield].first, data: { x: 1 } # render`,
+      `button_tag "#{count} items", data: { x: 1 }`,
+      "tag.p <<~TEXT, data: { x: 1 }\n  render this\nTEXT\n",
+      `image_tag "a.png", data: { x: 1 }, src: path`,
+      `turbo_frame_tag "a", data: { x: 1 }`,
+    ]) {
+      expect(unread(code).elements, code).toBe(false);
+    }
+  });
+
+  it("reports markup from elsewhere whatever data option stands beside it", () => {
+    for (const code of [
+      `render "a", data: { x: 1 }`,
+      `render(Button.new(data: { x: 1 }))`,
+      "yield :a, data: { x: 1 }",
+      `helpers.render "a", data: { x: 1 }`,
+      `tag.div render("a"), data: { x: 1 }`,
+      `tag.div "#{count} of #{render "a"}", data: { x: 1 }`,
+      `turbo_frame_tag "a", src: path, data: { x: 1 }`,
+      `turbo_frame_tag "a", :src => path, data: { x: 1 }`,
+      `tag.turbo_frame id: "a", src: path, data: { x: 1 }`,
+    ]) {
+      expect(unread(code).elements, code).toBe(true);
+    }
+  });
+
+  it("takes text for text", () => {
+    for (const code of [
+      `"Save"`,
+      `'Save'`,
+      `"Save" if draft`,
+      `"Save" unless saved`,
+      `"Total: #{total}"`,
+      `"<b>Save</b>"`,
+      `t(".title")`,
+      `t ".title"`,
+      `t(".html_note")`,
+      `t(".xhtml")`,
+      `t(key)`,
+      `translate(".title")`,
+      `I18n.t(".title")`,
+      `I18n.t("title_html")`,
+      `l(due)`,
+      `l due, format: :short`,
+      `localize(due)`,
+      `pluralize(count, "day")`,
+      `number_to_currency(total)`,
+      `number_with_delimiter total`,
+      `time_ago_in_words(at)`,
+      `distance_of_time_in_words(from, to)`,
+    ]) {
+      expect(unread(code).elements, code).toBe(false);
+    }
+  });
+
+  it("does not take markup in a string or a translation for text", () => {
+    for (const code of [
+      `"<b>Save</b>".html_safe`,
+      `"Save" + button`,
+      `"#{render "a"}"`,
+      `"#{yield :a}"`,
+      `t(".title_html")`,
+      `t ".title.html", name: name`,
+      `translate(:title_html)`,
+      `t(".title").html_safe`,
+      `t(".title", link: render("a"))`,
+    ]) {
+      expect(unread(code).elements, code).toBe(true);
+    }
+    expect(unread(`"<b>Save</b>"`, "<%==").elements).toBe(true);
+    expect(unread(`t(".title")`, "<%==").elements).toBe(true);
+  });
+
+  it("does not take a name that only starts like a text helper for one", () => {
+    for (const code of [
+      "t",
+      "l",
+      "t = tab",
+      "title",
+      "tag.div(class: name)",
+      "t.name",
+      "link_to(name, path)",
+      "render(row)",
+      "number_field_tag(:n)",
+      "form.t(:x)",
+    ]) {
+      expect(unread(code).elements, code).toBe(true);
+    }
+  });
+
+  it("counts any output but words that set no value as attributes", () => {
+    for (const code of [
+      `"hidden"`,
+      `'hidden' if closed`,
+      `"hidden inert" unless open`,
+      `"data-turbo-permanent" if sticky`,
+      `""`,
+    ]) {
+      expect(unread(code).attributes, code).toBe(false);
+    }
+    for (const code of [
+      `'data-action="click->x#y"'.html_safe`,
+      `"data-action=click->x#y" if admin?`,
+      `"aria-label=Save"`,
+      `"hidden #{more}"`,
+      `"hidden" + more`,
+      "attrs",
+      "tag.attributes(data: { x: 1 })",
+      `t(".attributes")`,
+    ]) {
+      expect(unread(code).attributes, code).toBe(true);
+    }
   });
 });

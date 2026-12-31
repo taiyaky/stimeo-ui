@@ -1,11 +1,21 @@
 import { Controller } from "@hotwired/stimulus";
+import { AttributeLease } from "../utils/attribute_lease";
 import { validSelector } from "../utils/declared_value";
 import { DetachGate } from "../utils/detach_gate";
+import { isFocusLost } from "../utils/focus_deposit";
+import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
 import { sharedRegistry } from "../utils/shared_registry";
 
 /** Where the moved node sits inside its destination. */
 type PortalPosition = "append" | "prepend";
+
+/** What a morph has told of a teleported node so far. */
+interface PortalRedraw {
+  /** Whether the server renders the node in its source no more. */
+  isDropped: boolean;
+}
 
 /** One live teleport: what moved, where it came from, where it went, and who owns it. */
 interface PortalState {
@@ -16,6 +26,15 @@ interface PortalState {
   destination: Element;
   /** The end of that destination the node was placed at. */
   position: PortalPosition;
+  /**
+   * Whether a morph has the node at its home, until the pass after it. Nothing else tells: a
+   * destination such as `body` holds the home too.
+   */
+  isHome: boolean;
+  /** The morph under way, until the pass after it. */
+  redraw: PortalRedraw | null;
+  /** What lost focus as the node went to a home that takes none, until the pass after the morph. */
+  unfocused: HTMLElement | null;
   /**
    * The `content` targets the element held when this teleport began, the node included.
    * None of them counts as arriving, so a second authored target never replaces the node.
@@ -63,10 +82,12 @@ const displaced = sharedRegistry(
  * Whether the page took the moved node out of the document itself: the node is not
  * connected, and it is outside the destination it was placed in. A node whose
  * destination left the document with the node still inside is not one; it follows the
- * declaration to the destination that matches now.
+ * declaration to the destination that matches now. Neither is one that a morph dropped while
+ * its home was not rendered: the server said nothing of the node.
  */
-function takenByPage(state: PortalState): boolean {
-  return !state.node.isConnected && !state.destination.contains(state.node);
+function takenByPage({ node, destination, placeholder, redraw }: PortalState): boolean {
+  if (node.isConnected || destination.contains(node)) return false;
+  return !redraw || !placeholder.isConnected;
 }
 
 /** `ParentNode.moveBefore` (Chromium 133+): relocates a node without removing it first. */
@@ -75,11 +96,12 @@ interface MovableParent {
 }
 
 /**
- * Inserts `node` into `parent` before `before`, preferring `moveBefore`. A plain
- * insertion removes the node first, and the browser then drops the focus a descendant
- * held to `<body>`; `moveBefore` keeps it, along with the rest of the node's state.
+ * Inserts `node` into `parent` before `before`, preferring `moveBefore`, which keeps the state
+ * of what is in the node. A plain insertion removes the node first, and the browser then drops
+ * the focus a descendant held to `<body>`, so that one gets it back.
  */
 function relocate(parent: ParentNode, node: Node, before: Node | null): void {
+  const { activeElement } = document;
   const move = (parent as ParentNode & MovableParent).moveBefore;
   if (typeof move === "function") {
     try {
@@ -90,6 +112,7 @@ function relocate(parent: ParentNode, node: Node, before: Node | null): void {
     }
   }
   parent.insertBefore(node, before);
+  if (node.contains(activeElement)) (activeElement as HTMLElement).focus({ preventScroll: true });
 }
 
 /**
@@ -100,7 +123,7 @@ function relocate(parent: ParentNode, node: Node, before: Node | null): void {
  *
  * Markup contract (identifier: `stimeo--portal`):
  *   <div data-controller="stimeo--portal" data-stimeo--portal-to-value="body">
- *     <div data-stimeo--portal-target="content">Teleported content</div>
+ *     <div id="help-panel" data-stimeo--portal-target="content">Teleported content</div>
  *   </div>
  *
  * Moves `content` (or `this.element` when no `content` target) into the first element
@@ -122,8 +145,16 @@ function relocate(parent: ParentNode, node: Node, before: Node | null): void {
  * A pass also moves a teleported node the page put somewhere outside its destination —
  * back into the source, say — into the destination again, keeping the recorded
  * placeholder, or recording the node's spot when that placeholder is gone. The moves
- * prefer `moveBefore`, so a focused control inside the node keeps focus where the engine
- * supports it.
+ * prefer `moveBefore`, so a focused control inside the node keeps focus without a focus event
+ * where the engine supports it; elsewhere the control gets its focus back after the move.
+ *
+ * **A Turbo morph leaves a teleported node what it is**, given an `id` on it: the node goes home
+ * while its home is morphed, takes on what the server renders for it there, and is teleported to
+ * the same destination again without an event. A morph of the destination alone leaves the node
+ * there. Where the server renders the node outside a portal, or
+ * one whose destination is not there, the node stays where the server renders it, and where the
+ * server renders it no more, it goes. A Stream's `update` tells nobody that it morphs what is in
+ * its target, so a node whose home is right there is not sent home: use `replace` for that part.
  *
  * A `content` target that arrives while connected is placed by the same pass. When a
  * node is teleported already, the arriving one replaces it: the replaced node's teleport
@@ -138,7 +169,8 @@ function relocate(parent: ParentNode, node: Node, before: Node | null): void {
  * it holds none, and a no-`content` teleport keeps the element whatever targets appear
  * inside it.
  *
- * `mount` dispatches `{ destination }` each time the node is placed in a destination;
+ * `mount` dispatches `{ destination }` each time the node is placed in another destination, or
+ * at its other end;
  * `unmount` dispatches `{}` when it goes back to its placeholder or is removed.
  *
  * @remarks
@@ -180,6 +212,53 @@ export class PortalController extends Controller<HTMLElement> {
   /** The `to` declaration after validation; the default when it cannot be parsed. */
   #toSelector = "body";
 
+  /** Marks the node while it is teleported. */
+  readonly #mark = new AttributeLease<HTMLElement>("data-portaled", this);
+
+  readonly #listeners = new ListenerSet();
+
+  /**
+   * Sends the node home for the length of a morph that renders its home, so that the server's
+   * markup for the node meets the node itself; the pass that follows takes it back. The markup
+   * for the destination knows of no teleported node, so its morph would remove the node, which
+   * is refused. A morph that removes what the node is in tells of that alone, so the node goes
+   * home from it too. Turbo asks nothing about an element with an `id` in it that the server
+   * still renders, whose place the pass settles: any morph can hold one.
+   *
+   * It has noted which elements those are before the node goes home. It then drops a home that
+   * was none of them, and throws where the server renders the node next, so the node leaves for
+   * its destination again before that.
+   */
+  readonly #onBeforeMorph = (event: Event): void => {
+    const state = portalState.get(this.element);
+    if (!state) return;
+    const { node, placeholder } = state;
+    const target = event.target as Element;
+    const isRemoved = !(event as CustomEvent<{ newElement?: Element }>).detail.newElement;
+    if (target === node && !isRemoved && this.#isFound(state)) {
+      placeholder.remove();
+      state.isHome = true;
+      this.#noteMorph(state).isDropped = !this.element.contains(node);
+      return;
+    }
+    if (state.isHome && isRemoved && target !== node && target.contains(node)) {
+      this.#sendBack(state);
+      return;
+    }
+    if (!this.#isPlaced(state)) return;
+    this.#noteMorph(state);
+    if (isRemoved && target === node) event.preventDefault();
+    else if (target.contains(placeholder) || (isRemoved && target.contains(node))) {
+      this.#sendHome(state);
+    }
+  };
+
+  /** Does the same for a frame, whose reload tells of the frame and then of what is in it. */
+  readonly #onBeforeFrameMorph = ({ target }: Event): void => {
+    const state = portalState.get(this.element);
+    if (state && (target as Element).contains(state.placeholder)) this.#sendHome(state);
+  };
+
   /** Whether the controller is between `connect()` and `disconnect()`. */
   #connected = false;
 
@@ -189,7 +268,7 @@ export class PortalController extends Controller<HTMLElement> {
    * `disconnect()`, so a callback Stimulus delivers ahead of `connect()` or during teardown
    * moves nothing.
    */
-  readonly #replace = new MorphRenderWatcher(() => this.#place());
+  readonly #replace = new MorphRenderWatcher(() => this.#settle());
 
   /**
    * Validates the destination declaration once, keeping only a selector the engine can
@@ -232,16 +311,21 @@ export class PortalController extends Controller<HTMLElement> {
     this.#connected = true;
     // Places the node on a first connect; on a reconnect it only moves the node when
     // the declaration changed while the controller was disconnected.
-    this.#place();
-    this.#replace.observe(this.element);
+    this.#settle();
     // An `unmount` listener may have torn the controller down during the placement; the
     // window it closed then stays closed.
-    if (!this.#connected) this.#replace.disconnect();
+    if (!this.#connected) return;
+    this.#replace.observe(this.element);
+    this.#listeners.add(document, "turbo:before-morph-element", this.#onBeforeMorph, {
+      capture: true,
+    });
+    this.#listeners.add(document, "turbo:before-frame-morph", this.#onBeforeFrameMorph);
   }
 
   override disconnect(): void {
     this.#connected = false;
     this.#replace.disconnect();
+    this.#listeners.dispose();
     const state = portalState.get(this.element);
     if (!state) return;
     if (state.node === this.element) {
@@ -266,7 +350,32 @@ export class PortalController extends Controller<HTMLElement> {
     this.#gate.disconnected(this, () => {
       const current = portalState.get(this.element);
       if (current?.owner === this) this.#restore(current);
+      else if (current) this.#mark.return(current.node);
     });
+  }
+
+  /** Has a pass follow the morph under way. */
+  #noteMorph(state: PortalState): PortalRedraw {
+    state.redraw ??= { isDropped: false };
+    this.#replace.schedule();
+    return state.redraw;
+  }
+
+  /**
+   * Places the node, which ends the morph under way, and gives focus back to what lost it on the
+   * way home. That comes ahead of a modal in the node, which connects again after the move and
+   * would send focus to its first control. A focus that the morph itself or the page took off is
+   * not this controller's to give back.
+   */
+  #settle(): void {
+    const state = portalState.get(this.element);
+    if (state?.redraw?.isDropped) this.#unmount(state, true);
+    // What was dropped can be the element itself, and a listener can tear the controller down.
+    if (this.#connected && this.element.isConnected) this.#place();
+    if (!state) return;
+    const { unfocused } = state;
+    state.redraw = state.unfocused = null;
+    if (isFocusLost()) unfocused?.focus({ preventScroll: true });
   }
 
   /**
@@ -280,8 +389,9 @@ export class PortalController extends Controller<HTMLElement> {
    * take.
    *
    * A teleport ends first when the page took its node out of the document, or when another
-   * `content` target arrived to replace it; the arriving target, or whatever `content` the
-   * element holds by then, is placed in the same pass. An `unmount` listener that tears
+   * `content` target arrived to replace it, once the modals open inside the node are closed;
+   * the arriving target, or whatever `content` the element holds by then, is placed in the
+   * same pass. An `unmount` listener that tears
    * the controller down leaves the rest of the pass undone, and one that takes the arriving
    * target out of the element leaves it where the listener put it.
    *
@@ -294,7 +404,14 @@ export class PortalController extends Controller<HTMLElement> {
       const arrival = this.#arrival(state);
       const taken = takenByPage(state);
       if (arrival || taken) {
-        if (arrival && !taken) displaced.add(state.node);
+        if (arrival && !taken) {
+          // A listener of a modal closed there can take the arriving target away again.
+          if (dismissWithin([state.node])) {
+            this.#place();
+            return;
+          }
+          displaced.add(state.node);
+        }
         this.#restore(state);
         if (!this.#connected) return;
         state = undefined;
@@ -310,20 +427,21 @@ export class PortalController extends Controller<HTMLElement> {
       return;
     }
     const position: PortalPosition = this.positionValue === "prepend" ? "prepend" : "append";
-    const placed = this.#placedIn(node, destination);
-    if (state?.destination === destination && state.position === position && placed) {
-      node.setAttribute("data-portaled", "true");
+    const same = state?.destination === destination && state.position === position;
+    if (state && same && this.#isPlaced(state)) {
+      this.#mark.write(node, "true");
       return;
     }
 
     if (state) {
       // A node the page moved out of its destination, whose recorded spot is gone, takes the
       // spot it occupies now as home.
-      if (!state.placeholder.isConnected && !this.#placedIn(node, state.destination)) {
+      if (!state.placeholder.isConnected && !this.#isPlaced(state)) {
         state.placeholder = this.#markHome(node);
       }
       state.destination = destination;
       state.position = position;
+      state.isHome = false;
     } else {
       const placeholder = this.#markHome(node);
       const held = new Set<Element>(this.contentTargets);
@@ -333,24 +451,57 @@ export class PortalController extends Controller<HTMLElement> {
         owner: this,
         destination,
         position,
+        isHome: false,
+        redraw: null,
+        unfocused: null,
         held,
       });
     }
     relocate(destination, node, position === "prepend" ? destination.firstChild : null);
-    node.setAttribute("data-portaled", "true");
-    this.dispatch("mount", { detail: { destination } });
+    this.#mark.write(node, "true");
+    if (!same) this.dispatch("mount", { detail: { destination } });
   }
 
   /**
-   * Whether `node` sits in `destination`: inside it, at any depth, and — in the `content`
-   * form — not back inside the source, which a destination such as `body` may contain. A
-   * destination inside the source holds the node inside the source too.
+   * Whether the node sits in the destination it was placed in: inside it, at any depth, and —
+   * in the `content` form — not back inside the source, which a destination such as `body` may
+   * contain. A destination inside the source holds the node inside the source too.
    */
-  #placedIn(node: HTMLElement, destination: Element): boolean {
-    if (!destination.contains(node)) return false;
+  #isPlaced({ node, destination, isHome }: PortalState): boolean {
+    if (isHome || !destination.contains(node)) return false;
     return (
       node === this.element || !this.element.contains(node) || this.element.contains(destination)
     );
+  }
+
+  /**
+   * Puts the node back at its home for the length of a morph, unless that home is gone. A home
+   * that is hidden or `inert` takes no focus, so what had it is kept for the pass that follows.
+   */
+  #sendHome(state: PortalState): void {
+    const { node, placeholder } = state;
+    if (!placeholder.parentNode) return;
+    const { activeElement } = document;
+    relocate(placeholder.parentNode, node, placeholder);
+    if (node.contains(activeElement) && document.activeElement !== activeElement) {
+      state.unfocused = activeElement as HTMLElement;
+    }
+    placeholder.remove();
+    state.isHome = true;
+  }
+
+  /** Whether a morph that renders the node does so where the server has it, wherever that is. */
+  #isFound({ node, destination, isHome, redraw }: PortalState): boolean {
+    return isHome || redraw?.isDropped === true || node.parentElement !== destination;
+  }
+
+  /** Puts the node back in its destination, at whichever end, as the home it is in goes. */
+  #sendBack(state: PortalState): void {
+    const { node, destination } = state;
+    this.#noteMorph(state).isDropped = true;
+    state.placeholder = this.#markHome(node);
+    relocate(destination, node, null);
+    state.isHome = false;
   }
 
   /** Leaves a placeholder at the spot `node` occupies now, and returns it. */
@@ -402,17 +553,19 @@ export class PortalController extends Controller<HTMLElement> {
 
   /**
    * Clears the bookkeeping first, then puts the node back before its placeholder when
-   * `home` and the placeholder is still in a tree — or removes it — and reports `unmount`.
+   * `home` and the placeholder is still in a tree — or removes it, moving focus out of it
+   * first while connected — and reports `unmount`. A node a morph has at its home stays there.
    */
   #unmount(state: PortalState, home: boolean): void {
     portalState.delete(this.element);
     const { node, placeholder } = state;
 
-    node.removeAttribute("data-portaled");
+    this.#mark.return(node);
     const origin = placeholder.parentNode;
     if (home && origin) {
       relocate(origin, node, placeholder);
-    } else {
+    } else if (this.#isPlaced(state)) {
+      if (this.#connected) retreatFocus(node, []);
       node.remove();
     }
     placeholder.remove();

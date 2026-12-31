@@ -4,7 +4,11 @@ import { StickyObserverController } from "../src/controllers/sticky_observer_con
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { describeTargetGap, gapCases } from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
+
+/** Every side but the top reaches further than any page. */
+const EVERYWHERE = "1000000px 1000000px 1000000px";
 
 interface ObserverRecord {
   callback: (entries: IntersectionObserverEntry[]) => void;
@@ -140,7 +144,7 @@ describe("StickyObserverController", () => {
     expect(currentObserver().observed).toEqual([sentinel()]);
     expect(currentObserver().options).toMatchObject({
       root: requireElement("#scroll-root"),
-      rootMargin: "-16px 0px 0px 0px",
+      rootMargin: `-16px ${EVERYWHERE}`,
       threshold: [0],
     });
   });
@@ -150,7 +154,7 @@ describe("StickyObserverController", () => {
 
     expect(currentObserver().options).toMatchObject({
       root: null,
-      rootMargin: "0px 0px 0px 0px",
+      rootMargin: `0px ${EVERYWHERE}`,
       threshold: [0],
     });
   });
@@ -283,10 +287,28 @@ describe("StickyObserverController", () => {
 
     currentObserver().callback([entry({ isIntersecting: true, bottom: 41, rootTop: 40 })]);
     instance.disconnect();
+    await tick();
     instance.connect();
     currentObserver().callback([entry({ isIntersecting: true, bottom: 41, rootTop: 40 })]);
 
     expect(changes).toEqual([false, false]);
+  });
+
+  it("measures an element that moves within the page against its last snapshot", async () => {
+    await start();
+    const changes: boolean[] = [];
+    root().addEventListener("stimeo--sticky-observer:change", (event) => {
+      changes.push((event as CustomEvent<{ stuck: boolean }>).detail.stuck);
+    });
+    currentObserver().callback([entry({ isIntersecting: false, bottom: 40, rootTop: 40 })]);
+
+    root().parentElement?.append(root());
+    await tick();
+    currentObserver().callback([entry({ isIntersecting: false, bottom: 40, rootTop: 40 })]);
+    expect(changes).toEqual([true]);
+
+    currentObserver().callback([entry({ isIntersecting: true, bottom: 41, rootTop: 40 })]);
+    expect(changes).toEqual([true, false]);
   });
 
   it("starts, transfers, and stops observation as the sentinel target changes", async () => {
@@ -339,7 +361,7 @@ describe("StickyObserverController", () => {
       element().replaceWith(fresh);
       // The helper stays synchronous, so it calls the target callback directly
       // instead of waiting for the MutationObserver delivery.
-      controller().elementTargetConnected(fresh);
+      controller().elementTargetConnected();
       return fresh;
     };
 
@@ -540,11 +562,11 @@ describe("StickyObserverController", () => {
 
     instance.offsetValue = -4;
     instance.offsetValueChanged();
-    expect(currentObserver().options?.rootMargin).toBe("4px 0px 0px 0px");
+    expect(currentObserver().options?.rootMargin).toBe(`4px ${EVERYWHERE}`);
 
     instance.offsetValue = Number.NaN;
     instance.offsetValueChanged();
-    expect(currentObserver().options?.rootMargin).toBe("0px 0px 0px 0px");
+    expect(currentObserver().options?.rootMargin).toBe(`0px ${EVERYWHERE}`);
 
     instance.rootSelectorValue = "#alternate-root";
     instance.rootSelectorValueChanged();
@@ -656,3 +678,44 @@ describe("StickyObserverController", () => {
     expect(after).toEqual(before);
   });
 });
+
+/** Reports the sentinel above the top of the page, or on it, to the observer built last. */
+let report: (above: boolean) => void = () => undefined;
+const reports = (above: boolean) => () => report(above);
+describeTargetGap(
+  gapCases(
+    "sticky-observer",
+    StickyObserverController,
+    (part) => `
+      <div data-stimeo--sticky-observer-target="sentinel"></div>
+      <div ${part("element")}>Toolbar</div>`,
+    "",
+    {
+      element: {
+        setup: () =>
+          void vi.stubGlobal(
+            "IntersectionObserver",
+            class {
+              constructor(callback: (entries: unknown[]) => void) {
+                report = (above) =>
+                  callback([
+                    {
+                      isIntersecting: !above,
+                      boundingClientRect: new DOMRect(0, above ? -10 : 10, 100, 1),
+                      rootBounds: new DOMRect(0, 0, 100, 100),
+                    },
+                  ]);
+              }
+              observe() {}
+              unobserve() {}
+              disconnect() {}
+            },
+          ),
+        open: reports(true),
+        close: reports(false),
+        attributes: ["data-stuck"],
+        former: "same",
+      },
+    },
+  ),
+);

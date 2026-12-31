@@ -2,15 +2,21 @@ import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { isAriaDisabled } from "../utils/aria_disabled";
 import { isReservedArrowChord } from "../utils/arrow_step";
+import { AttributeLease } from "../utils/attribute_lease";
 import { ClickVerdicts } from "../utils/click_verdicts";
+import { DetachGate } from "../utils/detach_gate";
 import { claimsWhileFocusWithin, EscapeLayer } from "../utils/escape_layer";
 import { ownerIndex, ownersOf } from "../utils/event_owner";
+import { HeldTarget, isOwnTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { isRtl } from "../utils/logical_scroll";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { retreatFocus } from "../utils/retreat_focus";
 import { SafeTimeout } from "../utils/safe_timeout";
 import type { StateReason } from "../utils/state_reason";
+import { SurfaceLease } from "../utils/surface_lease";
 import { targetSelector } from "../utils/target_selector";
 
 /**
@@ -82,6 +88,14 @@ import { targetSelector } from "../utils/target_selector";
  * until the pointer left and re-entered (`mouseenter` does not re-fire in place).
  * `Escape` and outside clicks dismiss regardless.
  *
+ * A Turbo morph leaves the open panel open, and focus in it, while the server renders the
+ * `hidden` it rendered before; the panel's `id`, which `aria-controls` names anyway, tells that
+ * it is the same one. A morph that brings another `hidden` decides the state, silently, and
+ * brings `aria-expanded` in line; focus inside a panel it closes moves to the trigger. The state
+ * stays with a nav element that moves within the page or is carried to the next one
+ * (`data-turbo-permanent`); any other connection starts closed. A trigger or a panel that stops
+ * being a target gets the `aria-expanded` or `hidden` its author wrote back.
+ *
  * @remarks
  * Behavior only. Panel layout, mega-menu styling, and animation are the
  * consumer's CSS. Static placement is CSS; viewport-edge collision avoidance is
@@ -95,8 +109,8 @@ import { targetSelector } from "../utils/target_selector";
  * written. Both are informational, so neither is cancelable. Switching panels
  * reports the outgoing `close` before the incoming `open`, both with the reason
  * that drove the switch. A call that leaves a panel where it already was, the
- * normalization in {@link connect}, target churn, and {@link disconnect} are all
- * silent.
+ * normalization in {@link connect}, target churn, a state a morph brought, and
+ * {@link disconnect} are all silent.
  */
 export class NavigationMenuController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -117,11 +131,23 @@ export class NavigationMenuController extends Controller<HTMLElement> {
   declare readonly triggerTargets: HTMLElement[];
   declare readonly panelTargets: HTMLElement[];
   declare readonly hoverAreaTargets: HTMLElement[];
-  declare readonly listTarget: HTMLElement;
-  declare readonly hasListTarget: boolean;
+  declare readonly listTargets: HTMLElement[];
 
   declare openOnHoverValue: boolean;
   declare hoverDelayValue: number;
+
+  /** Borrows `aria-expanded` on the triggers. */
+  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this);
+  /** Borrows `hidden` on the panels, which say what is open. */
+  readonly #hidden = new SurfaceLease(this, (panel) =>
+    retreatFocus(
+      panel,
+      this.triggerTargets.find((trigger) => this.#panelFor(trigger) === panel),
+    ),
+  );
+
+  /** The row of triggers, whose writing direction the arrow keys follow. */
+  readonly #lists = new HeldTarget(this, "list", () => this.listTargets);
 
   /** Open/close delay timers for hover mode; cleared together on disconnect. */
   readonly #hoverTimers = new SafeTimeout();
@@ -158,11 +184,25 @@ export class NavigationMenuController extends Controller<HTMLElement> {
 
   /** The activation verdict the capture pass took for a click, with the triggers it judged. */
   readonly #clickVerdicts = new ClickVerdicts();
+  /** Tells an element that moves, whose state goes on, from one that leaves. */
+  readonly #gate = new DetachGate();
+  /** Settles once on what a morph brought, and on triggers and panels that come and go. */
+  readonly #settling = new MorphRenderWatcher(() => this.#settle());
 
-  /** Establishes the closed baseline and the dismissal listeners. */
+  /**
+   * Starts closed, with focus moved out of a panel the page shows, or as it was where the element
+   * only moved, and registers the dismissal listeners.
+   */
   override connect(): void {
+    const moved = this.#gate.pending;
+    this.#gate.cancel();
     this.#connected = true;
-    this.#closeAll("api");
+    this.#lists.connect();
+    if (moved) this.#settle();
+    else this.#show(null);
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
+    this.#settling.observe(this.element);
     this.#listeners.add(this.element, "click", this.#onClickCapture, { capture: true });
     this.#listeners.add(document, "click", this.#onOutsideClick, { capture: true });
     this.#listeners.add(this.element, "focusout", this.#onFocusOut);
@@ -170,14 +210,20 @@ export class NavigationMenuController extends Controller<HTMLElement> {
     this.#reporting = true;
   }
 
-  /** Removes every listener, pending hover timer, and stack membership taken while connected. */
+  /**
+   * Removes every listener taken while connected, and the pending hover timer and the stack
+   * membership once the element turns out not to be moving.
+   */
   override disconnect(): void {
     this.#connected = false;
     this.#reporting = false;
-    this.#escapeLayer.deactivate();
     this.#listeners.dispose();
     this.#removeHoverListeners();
-    this.#hoverTimers.clearAll();
+    this.#settling.disconnect();
+    this.#gate.disconnected(this, () => {
+      this.#escapeLayer.deactivate();
+      this.#hoverTimers.clearAll();
+    });
   }
 
   /**
@@ -192,24 +238,43 @@ export class NavigationMenuController extends Controller<HTMLElement> {
     else this.#removeHoverListeners();
   }
 
-  /** Re-wires hover listeners when a target is added after connect (Turbo Streams etc.). */
+  /**
+   * Re-wires hover listeners when a target is added after connect (Turbo Streams etc.), and
+   * brings its pair in line.
+   */
   triggerTargetConnected(): void {
     this.#rewireHoverListeners();
+    this.#settling.schedule();
   }
 
-  /** Re-wires hover listeners when a target is removed while connected. */
-  triggerTargetDisconnected(): void {
+  /** Re-wires hover listeners when a target is removed, which gets its `aria-expanded` back. */
+  triggerTargetDisconnected(trigger: HTMLElement): void {
     this.#rewireHoverListeners();
+    if (!isOwnTarget(this, this.triggerTargets, trigger)) this.#expanded.return(trigger);
+    this.#settling.schedule();
+  }
+
+  /** Takes hold of the list when it arrives. */
+  listTargetConnected(): void {
+    this.#lists.resolve();
+  }
+
+  /** Lets go of a list that no longer resolves as the target. */
+  listTargetDisconnected(list: HTMLElement): void {
+    this.#lists.depart(list);
   }
 
   /** See {@link NavigationMenuController.triggerTargetConnected}. */
   panelTargetConnected(): void {
     this.#rewireHoverListeners();
+    this.#settling.schedule();
   }
 
-  /** See {@link NavigationMenuController.triggerTargetDisconnected}. */
-  panelTargetDisconnected(): void {
+  /** Re-wires hover listeners when a target is removed, which gets its `hidden` back. */
+  panelTargetDisconnected(panel: HTMLElement): void {
     this.#rewireHoverListeners();
+    if (!isOwnTarget(this, this.panelTargets, panel)) this.#hidden.return(panel);
+    this.#settling.schedule();
   }
 
   /** See {@link NavigationMenuController.triggerTargetConnected}. */
@@ -290,9 +355,7 @@ export class NavigationMenuController extends Controller<HTMLElement> {
 
     event.preventDefault();
     // The trigger row owns direction; each trigger may carry its own independent dir.
-    const forward = isRtl(this.hasListTarget ? this.listTarget : this.element)
-      ? "ArrowLeft"
-      : "ArrowRight";
+    const forward = isRtl(this.#lists.resolve() ?? this.element) ? "ArrowLeft" : "ArrowRight";
     const step = event.key === forward ? 1 : -1;
     triggers[(index + step + triggers.length) % triggers.length]?.focus();
   }
@@ -314,18 +377,22 @@ export class NavigationMenuController extends Controller<HTMLElement> {
     this.#closeAll(reason);
     const panel = this.#panelFor(trigger);
     if (!panel) return;
-    panel.hidden = false;
-    trigger.setAttribute("aria-expanded", "true");
+    this.#hidden.write(panel, null);
+    this.#expanded.write(trigger, "true");
     this.#report("open", trigger, panel, reason);
     this.#syncEscapeLayer();
   }
 
-  /** Closes `trigger`'s panel, reflects the collapsed state, and reports a move. */
+  /**
+   * Closes `trigger`'s panel, reflects the collapsed state, and reports a move. Focus inside the
+   * panel goes to the trigger.
+   */
   #closePanel(trigger: HTMLElement, reason: StateReason): void {
-    const was = this.#isExpanded(trigger);
     const panel = this.#panelFor(trigger);
-    if (panel) panel.hidden = true;
-    trigger.setAttribute("aria-expanded", "false");
+    if (panel) retreatFocus(panel, trigger);
+    const was = this.#isExpanded(trigger);
+    if (panel) this.#hidden.write(panel, "");
+    this.#expanded.write(trigger, "false");
     if (was && panel) this.#report("close", trigger, panel, reason);
     this.#syncEscapeLayer();
   }
@@ -337,6 +404,32 @@ export class NavigationMenuController extends Controller<HTMLElement> {
    */
   #closeAll(reason: StateReason): void {
     for (const trigger of this.triggerTargets) this.#closePanel(trigger, reason);
+  }
+
+  /**
+   * Brings every pair in line with the panel that is open: one the server has just opened, or the
+   * one open so far. A panel that was not here before starts closed.
+   */
+  #settle(): void {
+    const shown = this.panelTargets.filter(
+      (panel) => !panel.hidden && this.#hidden.written(panel) !== undefined,
+    );
+    this.#show(shown.find((panel) => this.#hidden.displaced(panel)) ?? shown[0] ?? null);
+  }
+
+  /** Shows `open` alone, silently, with focus and open modals moved out of the panels it hides. */
+  #show(open: HTMLElement | null): void {
+    const pairs = this.triggerTargets.map((trigger) => [trigger, this.#panelFor(trigger)] as const);
+    for (const [trigger, panel] of pairs) {
+      if (panel && panel !== open) retreatFocus(panel, trigger);
+    }
+    for (const [trigger, panel] of pairs) {
+      const isOpen = panel !== null && panel === open;
+      if (panel) this.#hidden.write(panel, isOpen ? null : "");
+      this.#expanded.write(trigger, String(isOpen));
+    }
+    // One that is open already keeps its place under the layers the user has opened over it.
+    if (this.#isAnyOpen !== this.#escapeLayer.isActive) this.#syncEscapeLayer();
   }
 
   /** Names the panel that moved, so a subscriber does not have to re-derive it. */
@@ -401,13 +494,16 @@ export class NavigationMenuController extends Controller<HTMLElement> {
   /**
    * Aligns Escape-stack membership with the open state: joins (or re-asserts to
    * the top) while a panel is open, leaves once none is. Re-asserting when the
-   * user switches panels is deliberate — the nav is again the newest layer.
+   * user switches panels is deliberate — the nav is again the newest layer. A render
+   * of the page's is no such move, and {@link #show} leaves a layer that is there alone.
    */
   #syncEscapeLayer(): void {
-    if (this.#isAnyOpen) {
+    // A panel shown after the controller was turned off holds nothing: no Escape would end it.
+    if (this.#connected && this.#isAnyOpen) {
       this.#escapeLayer.activate(document, {
         onDismiss: () => this.#closeAndRestore(),
         claims: claimsWhileFocusWithin(this.element),
+        regions: () => [this.element],
       });
     } else {
       this.#escapeLayer.deactivate();

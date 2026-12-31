@@ -1,12 +1,221 @@
 import { describe, expect, it, vi } from "vitest";
 import { AttributeLease, leasedAuthorValue } from "../../src/utils/attribute_lease";
+import { StateRegions } from "../../src/utils/state_regions";
+import { leaseHost } from "../helpers/lease_host";
 
 /** Contract tests for temporary, authored-value-preserving attribute control. */
 describe("AttributeLease", () => {
+  describe("hidden region records", () => {
+    const record = "data-lower-hidden-region";
+    const lower = (element: HTMLElement) =>
+      new StateRegions({ whenTrue: () => [element] }, leaseHost("lower"));
+
+    it.each([null, "", "until-found"])(
+      "retains the original %s across a page edit, a release and a copied reflection",
+      (original) => {
+        const element = document.createElement("span");
+        if (original !== null) element.setAttribute("hidden", original);
+        lower(element).reflect(element, original === null);
+        const cover = new AttributeLease("hidden", leaseHost("upper"));
+        cover.write(element, original);
+        element.hidden = original === null;
+        cover.return(element);
+        const edited = original === null ? "" : null;
+        expect(element.getAttribute("hidden")).toBe(edited);
+        expect(element.hasAttribute(record)).toBe(true);
+
+        const copy = element.cloneNode(true) as HTMLElement;
+        const renewed = lower(copy);
+        renewed.reflect(copy, original !== null);
+        renewed.release(copy);
+        expect(copy.getAttribute("hidden")).toBe(original);
+        expect(copy.hasAttribute(record)).toBe(false);
+      },
+    );
+
+    it.each([null, "until-found"])(
+      "drops the region record when a lease returns the authored %s",
+      (original) => {
+        const element = document.createElement("span");
+        if (original !== null) element.setAttribute("hidden", original);
+        lower(element).reflect(element, original === null);
+        const cover = new AttributeLease("hidden", leaseHost("upper"));
+        cover.write(element, original === null ? "" : null);
+        expect(element.hasAttribute(record)).toBe(true);
+        cover.return(element);
+        expect(element.getAttribute("hidden")).toBe(original);
+        expect(element.hasAttribute(record)).toBe(false);
+      },
+    );
+
+    it("keeps the record of a covered write returned to a different value from the author's", () => {
+      const element = document.createElement("span");
+      const owner = lower(element);
+      owner.reflect(element, true);
+      const cover = new AttributeLease("hidden", leaseHost("upper"));
+      cover.write(element, null);
+      owner.reflect(element, false);
+      cover.return(element);
+      expect(element.hidden).toBe(true);
+      expect(element.getAttribute(record)).toBe("[null,true]");
+      const copy = element.cloneNode(true) as HTMLElement;
+      lower(copy).release(copy);
+      expect(copy.hidden).toBe(false);
+    });
+
+    it("ignores a malformed hidden value instead of claiming the element", () => {
+      for (const [hidden, token] of [
+        [true, []],
+        [true, [""]],
+        [true, ["a", "b"]],
+        [true, [1]],
+        [false, ["hidden"]],
+      ]) {
+        const element = document.createElement("span");
+        const encoded = JSON.stringify([null, hidden, token]);
+        element.setAttribute(record, encoded);
+        lower(element).release(element);
+        expect(element.getAttribute(record)).toBe(encoded);
+      }
+    });
+  });
+
+  it("preserves a covered attribute's record independently of the region's visibility", () => {
+    const element = document.createElement("button");
+    const owner = new AttributeLease("aria-pressed", leaseHost("lower"));
+    const cover = new AttributeLease("aria-pressed", leaseHost("upper"));
+    owner.write(element, "true");
+    cover.write(element, "false");
+    element.setAttribute("aria-pressed", "mixed");
+    cover.return(element);
+    expect(element.getAttribute("aria-pressed")).toBe("mixed");
+    const copy = element.cloneNode(true) as HTMLElement;
+    owner.write(copy, "true");
+    owner.return(copy);
+    expect(copy.hasAttribute("aria-pressed")).toBe(false);
+  });
+
+  it("does not activate an unlinked lower lease on return", () => {
+    const element = document.createElement("div");
+    const owner = new AttributeLease("hidden", leaseHost("owner"));
+    const cover = new AttributeLease("hidden", leaseHost("cover"));
+    const move = vi.fn();
+    owner.write(element, "", move);
+    element.hidden = false;
+    cover.write(element, null);
+    move.mockClear();
+    cover.return(element);
+    expect(move).not.toHaveBeenCalled();
+    expect(element.hidden).toBe(false);
+  });
+
+  it.each(["write", "return"])("keeps a newer request from the same lease during %s", (action) => {
+    const element = document.createElement("div");
+    element.setAttribute("hidden", "until-found");
+    const owner = new AttributeLease("hidden", leaseHost("owner"));
+    const show = () => owner.write(element, null);
+    show();
+    if (action === "write") owner.write(element, "", show);
+    else owner.return(element, show);
+    expect(element.hasAttribute("hidden")).toBe(false);
+    owner.returnAll();
+    expect(element.outerHTML).toBe('<div hidden="until-found"></div>');
+  });
+
+  it("does not replay a covered observer notification as a retreat", () => {
+    const element = document.createElement("div");
+    const owner = new AttributeLease("tabindex", leaseHost("owner"));
+    const cover = new AttributeLease("tabindex", leaseHost("cover"));
+    const notify = vi.fn();
+    owner.write(element, "0");
+    cover.write(element, "-1");
+    owner.write(element, "1", notify);
+    cover.return(element);
+    expect(element.tabIndex).toBe(1);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("uses a covered hide callback once the owner underneath takes effect", () => {
+    const element = document.createElement("div");
+    const lower = new AttributeLease("hidden", leaseHost("lower"));
+    const upper = new AttributeLease("hidden", leaseHost("upper"));
+    const move = vi.fn(() => element.hidden);
+    const fallback = vi.fn();
+    lower.write(element, null);
+    upper.write(element, null);
+    lower.write(element, "", move);
+    expect(move).not.toHaveBeenCalled();
+    upper.return(element, fallback);
+    expect(move).toHaveReturnedWith(false);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(element.hidden).toBe(true);
+  });
+
+  it.each(["write", "return"])("respects a new lease acquired during %s", (action) => {
+    const element = document.createElement("div");
+    element.setAttribute("hidden", "until-found");
+    const owner = new AttributeLease("hidden", leaseHost("lower"));
+    const cover = new AttributeLease("hidden", leaseHost("upper"));
+    const show = vi.fn().mockImplementationOnce(() => cover.write(element, null));
+    owner.write(element, null);
+    if (action === "write") owner.write(element, "", show);
+    else owner.return(element, show);
+    expect(show).toHaveBeenCalledOnce();
+    expect(element.hasAttribute("hidden")).toBe(false);
+    cover.return(element);
+    expect(element.hasAttribute("hidden")).toBe(true);
+    owner.return(element);
+    expect(element.outerHTML).toBe('<div hidden="until-found"></div>');
+  });
+
+  it.each(["write", "return"])("preserves a page edit made during %s", (action) => {
+    const element = document.createElement("div");
+    const owner = new AttributeLease("hidden", leaseHost("lower"));
+    const edit = () => element.setAttribute("hidden", "until-found");
+    element.hidden = true;
+    owner.write(element, null);
+    if (action === "write") owner.write(element, "", edit);
+    else owner.return(element, edit);
+    expect(element.getAttribute("hidden")).toBe("until-found");
+    owner.return(element);
+    expect(element.outerHTML).toBe('<div hidden="until-found"></div>');
+  });
+
+  it("returns the most recent lower value after a synchronous update", () => {
+    const element = document.createElement("div");
+    const lower = new AttributeLease("hidden", leaseHost("lower"));
+    const upper = new AttributeLease("hidden", leaseHost("upper"));
+    lower.write(element, "");
+    upper.write(element, null);
+    upper.return(element, () => lower.write(element, null));
+    expect(element.hasAttribute("hidden")).toBe(false);
+    lower.return(element);
+    expect(element.outerHTML).toBe("<div></div>");
+  });
+
+  it("runs the return callback only before a value actually changes", () => {
+    const element = document.createElement("div");
+    element.setAttribute("hidden", "until-found");
+    const lower = new AttributeLease("hidden", leaseHost("lower"));
+    const upper = new AttributeLease("hidden", leaseHost("upper"));
+    const seen: (string | null)[] = [];
+    const observe = () => seen.push(element.getAttribute("hidden"));
+    lower.write(element, null);
+    upper.write(element, null);
+    lower.return(element, observe);
+    expect(seen).toEqual([]);
+    upper.return(element, observe);
+    expect(seen).toEqual([null]);
+    expect(element.getAttribute("hidden")).toBe("until-found");
+    upper.write(element, "until-found");
+    upper.return(element, observe);
+    expect(seen).toEqual([null]);
+  });
+
   it("restores an authored value after temporary writes", () => {
     const element = document.createElement("div");
     element.setAttribute("aria-valuemin", "1");
-    const lease = new AttributeLease("aria-valuemin", "stimeo--probe");
+    const lease = new AttributeLease("aria-valuemin", leaseHost("stimeo--probe"));
 
     lease.write(element, "2");
     lease.write(element, "3");
@@ -18,7 +227,7 @@ describe("AttributeLease", () => {
   it("restores authored empty attributes rather than treating them as absent", () => {
     const element = document.createElement("div");
     element.setAttribute("data-state", "");
-    const lease = new AttributeLease("data-state", "stimeo--probe");
+    const lease = new AttributeLease("data-state", leaseHost("stimeo--probe"));
 
     lease.write(element, "active");
     lease.return(element);
@@ -29,7 +238,7 @@ describe("AttributeLease", () => {
 
   it("removes a value that had no authored predecessor", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("aria-valuenow", "stimeo--probe");
+    const lease = new AttributeLease("aria-valuenow", leaseHost("stimeo--probe"));
 
     lease.write(element, "5");
     lease.return(element);
@@ -40,7 +249,7 @@ describe("AttributeLease", () => {
   it("can own absence and restore the authored value later", () => {
     const element = document.createElement("div");
     element.setAttribute("aria-valuemax", "10");
-    const lease = new AttributeLease("aria-valuemax", "stimeo--probe");
+    const lease = new AttributeLease("aria-valuemax", leaseHost("stimeo--probe"));
 
     lease.write(element, null);
     expect(element.hasAttribute("aria-valuemax")).toBe(false);
@@ -51,7 +260,7 @@ describe("AttributeLease", () => {
 
   it("does not overwrite a value a consumer authored after the lease write", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("aria-valuenow", "stimeo--probe");
+    const lease = new AttributeLease("aria-valuenow", leaseHost("stimeo--probe"));
 
     lease.write(element, "5");
     element.setAttribute("aria-valuenow", "consumer");
@@ -64,13 +273,15 @@ describe("AttributeLease", () => {
     const first = document.createElement("div");
     const second = document.createElement("div");
     second.setAttribute("role", "group");
-    const lease = new AttributeLease<HTMLElement>("role", "stimeo--probe");
+    const lease = new AttributeLease<HTMLElement>("role", leaseHost("stimeo--probe"));
 
     lease.write(first, "region");
     lease.write(second, "region");
     lease.returnAll();
+    const release = vi.spyOn(lease, "return");
     lease.returnAll();
 
+    expect(release).not.toHaveBeenCalled();
     expect(first.hasAttribute("role")).toBe(false);
     expect(second.getAttribute("role")).toBe("group");
   });
@@ -78,7 +289,7 @@ describe("AttributeLease", () => {
   it("skips DOM writes when the leased value is already reflected", () => {
     const element = document.createElement("div");
     const setAttribute = vi.spyOn(element, "setAttribute");
-    const lease = new AttributeLease("data-state", "stimeo--probe");
+    const lease = new AttributeLease("data-state", leaseHost("stimeo--probe"));
 
     lease.write(element, "active");
     lease.write(element, "active");
@@ -91,7 +302,7 @@ describe("AttributeLease", () => {
     for (const authored of ["false", null]) {
       const element = document.createElement("div");
       if (authored !== null) element.setAttribute("aria-expanded", authored);
-      const lease = new AttributeLease<HTMLElement>("aria-expanded", "stimeo--probe");
+      const lease = new AttributeLease<HTMLElement>("aria-expanded", leaseHost("stimeo--probe"));
       lease.write(element, "true");
       lease.write(element, authored);
       const setAttribute = vi.spyOn(element, "setAttribute");
@@ -109,7 +320,7 @@ describe("AttributeLease", () => {
     const first = document.createElement("div");
     const second = document.createElement("div");
     second.setAttribute("role", "group");
-    const lease = new AttributeLease<HTMLElement>("role", "stimeo--probe");
+    const lease = new AttributeLease<HTMLElement>("role", leaseHost("stimeo--probe"));
 
     lease.write(first, "region");
     lease.write(second, "region");
@@ -117,26 +328,6 @@ describe("AttributeLease", () => {
 
     expect(first.hasAttribute("role")).toBe(false);
     expect(second.getAttribute("role")).toBe("group");
-  });
-
-  it("subscribes to no document event, so a dropped lease cannot outlive its consumer", () => {
-    // A consumer that keeps its materialized output writes and then simply drops
-    // the lease. Nothing may hold it afterwards: a document subscription would
-    // root the lease — and through it the detached subtree — until it next fired.
-    const add = vi.spyOn(document, "addEventListener");
-    const host = document.createElement("div");
-    const image = document.createElement("img");
-    image.setAttribute("hidden", "");
-    host.append(image);
-    document.body.append(host);
-    const lease = new AttributeLease<HTMLElement>("hidden", "stimeo--probe");
-
-    lease.write(image, null);
-    host.remove();
-    document.dispatchEvent(new Event("turbo:before-cache"));
-
-    expect(add).not.toHaveBeenCalled();
-    expect(image.hasAttribute("hidden")).toBe(false);
   });
 });
 
@@ -156,9 +347,9 @@ describe("AttributeLease records", () => {
   it("gives the author's value back from a restored clone of a written element", () => {
     const element = document.createElement("div");
     element.setAttribute("hidden", "");
-    new AttributeLease<HTMLElement>("hidden", OWNER).write(element, null);
+    new AttributeLease<HTMLElement>("hidden", leaseHost(OWNER)).write(element, null);
     const restored = element.cloneNode(true) as HTMLElement;
-    const lease = new AttributeLease<HTMLElement>("hidden", OWNER);
+    const lease = new AttributeLease<HTMLElement>("hidden", leaseHost(OWNER));
 
     lease.write(restored, null);
     lease.return(restored);
@@ -171,12 +362,12 @@ describe("AttributeLease records", () => {
     const absent = document.createElement("div");
     const empty = document.createElement("div");
     empty.setAttribute("aria-label", "");
-    const first = new AttributeLease<HTMLElement>("aria-label", OWNER);
+    const first = new AttributeLease<HTMLElement>("aria-label", leaseHost(OWNER));
     first.write(absent, "Open");
     first.write(empty, "Open");
     const restoredAbsent = absent.cloneNode() as HTMLElement;
     const restoredEmpty = empty.cloneNode() as HTMLElement;
-    const second = new AttributeLease<HTMLElement>("aria-label", OWNER);
+    const second = new AttributeLease<HTMLElement>("aria-label", leaseHost(OWNER));
 
     second.write(restoredAbsent, "Close");
     second.write(restoredEmpty, "Close");
@@ -189,7 +380,7 @@ describe("AttributeLease records", () => {
   it("names the record after the owner and the attribute, never with a Stimulus suffix", () => {
     for (const attribute of ["hidden", "aria-expanded", "data-state", "data-open-value"]) {
       const element = document.createElement("div");
-      new AttributeLease<HTMLElement>(attribute, OWNER).write(element, "x");
+      new AttributeLease<HTMLElement>(attribute, leaseHost(OWNER)).write(element, "x");
 
       expect(records(element)).toEqual([`data-${OWNER}-${attribute}-lease`]);
       expect(records(element)[0]).not.toMatch(STIMULUS_SUFFIX);
@@ -199,7 +390,7 @@ describe("AttributeLease records", () => {
   it("places no record while the attribute still holds the author's value", () => {
     const element = document.createElement("div");
     element.setAttribute("data-state", "closed");
-    const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+    const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
     lease.write(element, "closed");
     expect(records(element)).toEqual([]);
@@ -210,7 +401,7 @@ describe("AttributeLease records", () => {
 
   it("removes the record on return, also when a consumer has taken the value over", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease<HTMLElement>("aria-busy", OWNER);
+    const lease = new AttributeLease<HTMLElement>("aria-busy", leaseHost(OWNER));
 
     lease.write(element, "true");
     element.setAttribute("aria-busy", "consumer");
@@ -223,11 +414,17 @@ describe("AttributeLease records", () => {
   it("keeps two owners' records apart, so their leases still unwind last in, first out", () => {
     const element = document.createElement("div");
     element.setAttribute("data-state", "authored");
-    new AttributeLease<HTMLElement>("data-state", "stimeo--outer").write(element, "outer");
-    new AttributeLease<HTMLElement>("data-state", "stimeo--inner").write(element, "inner");
+    new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--outer")).write(
+      element,
+      "outer",
+    );
+    new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--inner")).write(
+      element,
+      "inner",
+    );
     const restored = element.cloneNode() as HTMLElement;
-    const outer = new AttributeLease<HTMLElement>("data-state", "stimeo--outer");
-    const inner = new AttributeLease<HTMLElement>("data-state", "stimeo--inner");
+    const outer = new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--outer"));
+    const inner = new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--inner"));
 
     outer.write(restored, "outer");
     inner.write(restored, "inner");
@@ -243,11 +440,11 @@ describe("AttributeLease records", () => {
     // Turbo's morph keeps only the server's attributes: the record goes and the server
     // value is what the author wrote. The copy is what a later connection meets.
     const original = document.createElement("div");
-    new AttributeLease<HTMLElement>("data-state", OWNER).write(original, "open");
+    new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).write(original, "open");
     const element = original.cloneNode() as HTMLElement;
     element.removeAttribute(`data-${OWNER}-data-state-lease`);
     element.setAttribute("data-state", "server");
-    const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+    const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
     lease.write(element, "open");
     lease.return(element);
@@ -260,7 +457,7 @@ describe("AttributeLease records", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "server");
       element.setAttribute(`data-${OWNER}-data-state-lease`, malformed);
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
       lease.write(element, "open");
       lease.return(element);
@@ -275,9 +472,9 @@ describe("AttributeLease records", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "server");
       element.setAttribute(`data-${OWNER}-data-state-lease`, malformed);
-      new AttributeLease<HTMLElement>("data-state", OWNER).write(element, "open");
+      new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).write(element, "open");
       const restored = element.cloneNode() as HTMLElement;
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
       lease.write(restored, "open");
       lease.return(restored);
@@ -292,14 +489,14 @@ describe("AttributeLease records", () => {
     const restoredDefault = (authored: string | null): HTMLElement => {
       const element = document.createElement("div");
       if (authored !== null) element.setAttribute("data-state", authored);
-      new AttributeLease<HTMLElement>("data-state", OWNER).write(element, "open");
+      new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).write(element, "open");
       return element.cloneNode() as HTMLElement;
     };
 
     it("returns the author's value its record holds, while the copy carries the value written last", () => {
       for (const authored of [null, "", "closed"]) {
         const restored = restoredDefault(authored);
-        const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+        const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
         lease.return(restored);
 
@@ -315,10 +512,10 @@ describe("AttributeLease records", () => {
       ] as const) {
         const element = document.createElement("div");
         if (authored !== null) element.setAttribute("hidden", authored);
-        new AttributeLease<HTMLElement>("hidden", OWNER).write(element, written);
+        new AttributeLease<HTMLElement>("hidden", leaseHost(OWNER)).write(element, written);
         const restored = element.cloneNode() as HTMLElement;
 
-        new AttributeLease<HTMLElement>("hidden", OWNER).return(restored);
+        new AttributeLease<HTMLElement>("hidden", leaseHost(OWNER)).return(restored);
 
         expect(restored.getAttribute("hidden")).toBe(authored);
         expect(records(restored)).toEqual([]);
@@ -329,7 +526,7 @@ describe("AttributeLease records", () => {
       const restored = restoredDefault(null);
       restored.setAttribute("data-state", "closing");
 
-      new AttributeLease<HTMLElement>("data-state", OWNER).return(restored);
+      new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).return(restored);
 
       expect(restored.getAttribute("data-state")).toBe("closing");
       expect(records(restored)).toEqual([]);
@@ -349,7 +546,7 @@ describe("AttributeLease records", () => {
         element.setAttribute("data-state", "open");
         if (malformed !== null) element.setAttribute(`data-${OWNER}-data-state-lease`, malformed);
 
-        new AttributeLease<HTMLElement>("data-state", OWNER).return(element);
+        new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).return(element);
 
         expect(element.getAttribute("data-state")).toBe("open");
         expect(element.getAttribute(`data-${OWNER}-data-state-lease`)).toBe(malformed);
@@ -361,7 +558,7 @@ describe("AttributeLease records", () => {
       // writes over a value the page put there.
       const restored = restoredDefault(null);
       restored.setAttribute("data-state", "settling");
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
       lease.write(restored, "open");
       lease.return(restored);
@@ -373,13 +570,16 @@ describe("AttributeLease records", () => {
     it("reads nothing from a copy it neither holds nor carries a record on when it returns it", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "authored");
-      new AttributeLease<HTMLElement>("data-state", "stimeo--outer").write(element, "outer");
+      new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--outer")).write(
+        element,
+        "outer",
+      );
       const restored = element.cloneNode() as HTMLElement;
-      new AttributeLease<HTMLElement>("data-state", OWNER).return(restored);
+      new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).return(restored);
       // A morph then keeps only what the server sent.
       restored.removeAttribute("data-stimeo--outer-data-state-lease");
       restored.setAttribute("data-state", "server");
-      const outer = new AttributeLease<HTMLElement>("data-state", "stimeo--outer");
+      const outer = new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--outer"));
 
       outer.write(restored, "open");
       outer.return(restored);
@@ -389,7 +589,7 @@ describe("AttributeLease records", () => {
 
     it("leaves it alone on returnAll, which returns only what it holds", () => {
       const restored = restoredDefault(null);
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
       lease.returnAll();
 
@@ -404,8 +604,8 @@ describe("AttributeLease records", () => {
     const shared = () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "authored");
-      const first = new AttributeLease<HTMLElement>("data-state", OWNER);
-      const second = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const first = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
+      const second = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       first.write(element, "first");
       second.write(element, "second");
       return { element, first, second };
@@ -437,7 +637,7 @@ describe("AttributeLease records", () => {
 
     it("keeps the record while any live lease holds the element, returning down the leases in turn", () => {
       const { element, first, second } = shared();
-      const third = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const third = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       third.write(element, "third");
 
       third.return(element);
@@ -464,10 +664,10 @@ describe("AttributeLease records", () => {
     it("gives the second of them its own hold on a copy the first took the recorded one of", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "authored");
-      new AttributeLease<HTMLElement>("data-state", OWNER).write(element, "open");
+      new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).write(element, "open");
       const restored = element.cloneNode() as HTMLElement;
-      const first = new AttributeLease<HTMLElement>("data-state", OWNER);
-      const second = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const first = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
+      const second = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
 
       first.write(restored, "one");
       second.write(restored, "two");
@@ -480,8 +680,8 @@ describe("AttributeLease records", () => {
 
     it("returns its own value though a lease of another attribute holds the element", () => {
       const element = document.createElement("div");
-      new AttributeLease<HTMLElement>("data-other", OWNER).write(element, "x");
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      new AttributeLease<HTMLElement>("data-other", leaseHost(OWNER)).write(element, "x");
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       lease.write(element, "open");
 
       lease.return(element);
@@ -491,10 +691,70 @@ describe("AttributeLease records", () => {
     });
   });
 
+  describe("a lease handed over", () => {
+    const lease = (owner = OWNER) =>
+      new AttributeLease<HTMLElement>("data-state", leaseHost(owner));
+    const authored = () => {
+      const element = document.createElement("div");
+      element.setAttribute("data-state", "authored");
+      return element;
+    };
+
+    it("keeps its value until the next lease of the owner returns the author's", () => {
+      const element = authored();
+      const first = lease();
+      first.write(element, "first");
+
+      first.handOver();
+      first.returnAll();
+
+      expect(element.getAttribute("data-state")).toBe("first");
+      expect(lease().release(element)).toBe("released");
+      expect(element.getAttribute("data-state")).toBe("authored");
+      expect(records(element)).toEqual([]);
+    });
+
+    it("is taken in its place, beneath a lease that came after it", () => {
+      const element = authored();
+      const first = lease();
+      const upper = lease("upper");
+      first.write(element, "first");
+      upper.write(element, "upper");
+      first.handOver();
+      const next = lease();
+
+      next.write(element, "next");
+
+      expect(element.getAttribute("data-state")).toBe("upper");
+      upper.return(element);
+      expect(element.getAttribute("data-state")).toBe("next");
+      expect(first.release(element)).toBe("absent");
+      expect(element.getAttribute("data-state")).toBe("next");
+      next.return(element);
+      expect(element.getAttribute("data-state")).toBe("authored");
+    });
+
+    it("leaves the hold of another live lease of the owner with that lease", () => {
+      const element = authored();
+      const first = lease();
+      const second = lease();
+      first.write(element, "first");
+      second.write(element, "second");
+      second.handOver();
+
+      lease().return(element);
+
+      expect(element.getAttribute("data-state")).toBe("first");
+      expect(lease().release(element)).toBe("absent");
+      first.return(element);
+      expect(element.getAttribute("data-state")).toBe("authored");
+    });
+  });
+
   describe("an element it holds", () => {
     it("keeps what it remembers over the record on the element", () => {
       const element = document.createElement("div");
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       lease.write(element, "open");
       element.setAttribute(`data-${OWNER}-data-state-lease`, '["elsewhere", "open"]');
 
@@ -505,7 +765,7 @@ describe("AttributeLease records", () => {
 
     it("keeps the record of a value the page replaced, until the return", () => {
       const element = document.createElement("div");
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       lease.write(element, "open");
       element.setAttribute("data-state", "settling");
 
@@ -518,7 +778,7 @@ describe("AttributeLease records", () => {
     it("records the author's value with the value it wrote last, and no record once it writes the author's", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "closed");
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       const record = () => element.getAttribute(`data-${OWNER}-data-state-lease`);
 
       lease.write(element, "open");
@@ -535,25 +795,29 @@ describe("AttributeLease records", () => {
     const copied = (): HTMLElement => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "closed");
-      new AttributeLease<HTMLElement>("data-state", OWNER).write(element, "open");
+      new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).write(element, "open");
       return element.cloneNode() as HTMLElement;
     };
 
     it("says it returned a lease it holds, and a copy's record, whatever value the element carries", () => {
       const element = document.createElement("div");
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       lease.write(element, "open");
       expect(lease.return(element)).toBe(true);
 
-      expect(new AttributeLease<HTMLElement>("data-state", OWNER).return(copied())).toBe(true);
+      expect(new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).return(copied())).toBe(
+        true,
+      );
       const replaced = copied();
       replaced.setAttribute("data-state", "settling");
-      expect(new AttributeLease<HTMLElement>("data-state", OWNER).return(replaced)).toBe(true);
+      expect(new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).return(replaced)).toBe(
+        true,
+      );
       expect(replaced.getAttribute("data-state")).toBe("settling");
     });
 
     it("says there was nothing to return without a record, or once it returned", () => {
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       const element = document.createElement("div");
       element.setAttribute("data-state", "open");
       expect(lease.return(element)).toBe(false);
@@ -569,10 +833,12 @@ describe("AttributeLease records", () => {
 
     it("says there was nothing to return from an element another live lease of the owner holds", () => {
       const restored = copied();
-      const peer = new AttributeLease<HTMLElement>("data-state", OWNER);
+      const peer = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
       peer.write(restored, "settling");
 
-      expect(new AttributeLease<HTMLElement>("data-state", OWNER).return(restored)).toBe(false);
+      expect(new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).return(restored)).toBe(
+        false,
+      );
       expect(restored.getAttribute("data-state")).toBe("settling");
       expect(restored.getAttribute(`data-${OWNER}-data-state-lease`)).toBe('["closed","settling"]');
       peer.return(restored);
@@ -580,17 +846,19 @@ describe("AttributeLease records", () => {
     });
 
     it("says it returned a copy's record of its own owner only", () => {
-      expect(new AttributeLease<HTMLElement>("data-state", "stimeo--other").return(copied())).toBe(
+      expect(
+        new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--other")).return(copied()),
+      ).toBe(false);
+      expect(new AttributeLease<HTMLElement>("hidden", leaseHost(OWNER)).return(copied())).toBe(
         false,
       );
-      expect(new AttributeLease<HTMLElement>("hidden", OWNER).return(copied())).toBe(false);
     });
 
     it("says it returned a hold beneath another owner's lease, which leaves the element as it shows", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "closed");
-      const lease = new AttributeLease<HTMLElement>("data-state", OWNER);
-      const above = new AttributeLease<HTMLElement>("data-state", "stimeo--other");
+      const lease = new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER));
+      const above = new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--other"));
       lease.write(element, "open");
       above.write(element, "settling");
 
@@ -604,23 +872,60 @@ describe("AttributeLease records", () => {
     it("says it returned the hold a copy's record lists beneath another owner's", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "closed");
-      new AttributeLease<HTMLElement>("data-state", OWNER).write(element, "open");
-      new AttributeLease<HTMLElement>("data-state", "stimeo--other").write(element, "settling");
+      new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).write(element, "open");
+      new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--other")).write(
+        element,
+        "settling",
+      );
       const restored = element.cloneNode() as HTMLElement;
 
-      expect(new AttributeLease<HTMLElement>("data-state", OWNER).return(restored)).toBe(true);
+      expect(new AttributeLease<HTMLElement>("data-state", leaseHost(OWNER)).return(restored)).toBe(
+        true,
+      );
       expect(restored.getAttribute("data-state")).toBe("settling");
       expect(restored.hasAttribute(`data-${OWNER}-data-state-lease`)).toBe(false);
-      new AttributeLease<HTMLElement>("data-state", "stimeo--other").return(restored);
+      new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--other")).return(restored);
       expect(restored.getAttribute("data-state")).toBe("closed");
     });
   });
 
+  it("takes a value the page wrote as the author's though an owner that left had shown the same", () => {
+    const element = document.createElement("div");
+    const lower = new AttributeLease("aria-label", leaseHost("stimeo--lower"));
+    const upper = new AttributeLease("aria-label", leaseHost("stimeo--upper"));
+    lower.write(element, "Lower");
+    upper.write(element, "Upper");
+    element.setAttribute("aria-label", "Page");
+    upper.return(element);
+    element.setAttribute("aria-label", "Upper");
+
+    const later = new AttributeLease("aria-label", leaseHost("stimeo--later"));
+    later.write(element, "Later");
+    later.return(element);
+
+    expect(element.getAttribute("aria-label")).toBe("Upper");
+  });
+
   describe("leasedAuthorValue", () => {
+    it("answers what the page wrote between two owners, which their returns lead back to", () => {
+      const element = document.createElement("div");
+      const lower = new AttributeLease("aria-label", leaseHost("stimeo--lower"));
+      const upper = new AttributeLease("aria-label", leaseHost("stimeo--upper"));
+      element.setAttribute("aria-label", "Author");
+      lower.write(element, "Lower");
+      element.setAttribute("aria-label", "Page");
+      upper.write(element, "Upper");
+
+      expect(leasedAuthorValue(element, "aria-label")).toBe("Page");
+      lower.return(element);
+      upper.return(element);
+      expect(element.getAttribute("aria-label")).toBe("Page");
+    });
+
     it("reads the author's value a lease of any owner records while it holds the attribute moved", () => {
       const field = document.createElement("input");
       field.type = "password";
-      const lease = new AttributeLease<HTMLInputElement>("type", "stimeo--reveal");
+      const lease = new AttributeLease<HTMLInputElement>("type", leaseHost("stimeo--reveal"));
       expect(leasedAuthorValue(field, "type")).toBeUndefined();
 
       lease.write(field, "text");
@@ -632,7 +937,7 @@ describe("AttributeLease records", () => {
 
     it("reads an absent author's value as null, and skips what is no record of the attribute", () => {
       const element = document.createElement("div");
-      new AttributeLease<HTMLElement>("role", OWNER).write(element, "img");
+      new AttributeLease<HTMLElement>("role", leaseHost(OWNER)).write(element, "img");
       expect(leasedAuthorValue(element, "role")).toBeNull();
 
       const other = document.createElement("div");
@@ -646,8 +951,10 @@ describe("AttributeLease records", () => {
   describe("leases of two owners on one element", () => {
     const outerRecord = "data-stimeo--outer-data-state-lease";
     const innerRecord = "data-stimeo--inner-data-state-lease";
-    const outerLease = () => new AttributeLease<HTMLElement>("data-state", "stimeo--outer");
-    const innerLease = () => new AttributeLease<HTMLElement>("data-state", "stimeo--inner");
+    const outerLease = () =>
+      new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--outer"));
+    const innerLease = () =>
+      new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--inner"));
     /** An element authored `data-state="authored"`, written by an outer and then an inner lease. */
     const stacked = () => {
       const element = document.createElement("div");
@@ -759,7 +1066,9 @@ describe("AttributeLease records", () => {
       element.setAttribute("data-state", "page");
 
       inner.write(element, "inner");
-      expect(element.getAttribute(innerRecord)).toBe(`["page","inner",false,"${outerRecord}"]`);
+      expect(element.getAttribute(innerRecord)).toBe(
+        `[["page","authored"],"inner",false,"${outerRecord}"]`,
+      );
       inner.return(element);
 
       expect(element.getAttribute("data-state")).toBe("page");
@@ -771,7 +1080,8 @@ describe("AttributeLease records", () => {
         ["stimeo--column-a1", "stimeo--column-b1"],
         ["stimeo--column-b2", "stimeo--column-a2"],
       ] as const) {
-        const lease = (owner: string) => new AttributeLease<HTMLElement>("data-state", owner);
+        const lease = (owner: string) =>
+          new AttributeLease<HTMLElement>("data-state", leaseHost(owner));
         const shown = first.includes("-a") ? first : second;
         const beneath = shown === first ? second : first;
         // Construct both in registration order, so either one may be read first.
@@ -793,7 +1103,10 @@ describe("AttributeLease records", () => {
     it("hands back the page's value from the lease written over it once the lease it lay on returned first", () => {
       const element = document.createElement("div");
       element.setAttribute("data-state", "authored");
-      new AttributeLease<HTMLElement>("data-state", "stimeo--lower").write(element, "lower");
+      new AttributeLease<HTMLElement>("data-state", leaseHost("stimeo--lower")).write(
+        element,
+        "lower",
+      );
       element.setAttribute("data-state", "page");
       const outer = outerLease();
       const inner = innerLease();
@@ -904,8 +1217,9 @@ describe("AttributeLease records", () => {
     const baseRecord = "data-stimeo--base-aria-invalid-lease";
     const otherRecord = "data-stimeo--other-aria-invalid-lease";
     const baseLease = () =>
-      new AttributeLease<HTMLElement>("aria-invalid", "stimeo--base", { base: true });
-    const otherLease = () => new AttributeLease<HTMLElement>("aria-invalid", "stimeo--other");
+      new AttributeLease<HTMLElement>("aria-invalid", leaseHost("stimeo--base"), { base: true });
+    const otherLease = () =>
+      new AttributeLease<HTMLElement>("aria-invalid", leaseHost("stimeo--other"));
     const authored = () => {
       const element = document.createElement("div");
       element.setAttribute("aria-invalid", "false");
@@ -993,9 +1307,63 @@ describe("AttributeLease records", () => {
     });
   });
 
+  /** A base lease that keeps the page's value starts beneath an owner that wrote the same as it. */
+  describe.each(["Page", null])("a base lease over the page's own %j", (page) => {
+    const lease = (owner: string, options = {}) =>
+      new AttributeLease<HTMLElement>("aria-valuetext", leaseHost(`stimeo--${owner}`), options);
+    const base = { base: true, preserveAuthor: true };
+    const started = (
+      uppers: readonly AttributeLease<HTMLElement>[],
+      lower = lease("base", base),
+    ) => {
+      const element = document.createElement("div");
+      element.setAttribute("aria-valuetext", "Author");
+      for (const upper of uppers) upper.write(element, "Text");
+      if (page === null) element.removeAttribute("aria-valuetext");
+      else element.setAttribute("aria-valuetext", page);
+      lower.write(element, "Text");
+      return { element, lower };
+    };
+
+    it.each([
+      ["one owner", [lease("upper")]],
+      ["another base owner", [lease("upper", base)]],
+      ["two owners", [lease("top"), lease("upper")]],
+    ])("leaves it to %s above that wrote the same", (_, uppers) => {
+      const { element, lower } = started(uppers);
+
+      lower.return(element);
+      expect(element.getAttribute("aria-valuetext")).toBe("Text");
+      for (const upper of uppers) upper.return(element);
+
+      expect(element.getAttribute("aria-valuetext")).toBe(page);
+      expect(records(element)).toEqual([]);
+    });
+
+    it("leaves it to the owner above on a restored copy", () => {
+      const { element } = started([lease("upper")]);
+      const restored = element.cloneNode() as HTMLElement;
+
+      lease("base", base).return(restored);
+      expect(restored.getAttribute("aria-valuetext")).toBe("Text");
+      lease("upper").return(restored);
+
+      expect(restored.getAttribute("aria-valuetext")).toBe(page);
+      expect(records(restored)).toEqual([]);
+    });
+
+    it("is the author's value of every owner while they hold the element", () => {
+      const { element } = started([lease("upper")]);
+
+      expect(leasedAuthorValue(element, "aria-valuetext")).toBe(page);
+    });
+  });
+
   describe("after the page replaced the value of the top lease", () => {
-    const lowerLease = () => new AttributeLease<HTMLElement>("aria-invalid", "stimeo--lower");
-    const upperLease = () => new AttributeLease<HTMLElement>("aria-invalid", "stimeo--upper");
+    const lowerLease = () =>
+      new AttributeLease<HTMLElement>("aria-invalid", leaseHost("stimeo--lower"));
+    const upperLease = () =>
+      new AttributeLease<HTMLElement>("aria-invalid", leaseHost("stimeo--upper"));
     /**
      * An element authored `aria-invalid="false"`, held by a lower and then an upper lease, whose
      * value the page then replaces with `"page"`, as a Turbo morph puts the server's value back.
@@ -1077,8 +1445,10 @@ describe("AttributeLease records", () => {
 
   it("takes back the hold a copy's record described, though another lease's return removed that record", () => {
     const element = document.createElement("div");
-    const belowLease = () => new AttributeLease<HTMLElement>("aria-describedby", "stimeo--below");
-    const coverLease = () => new AttributeLease<HTMLElement>("aria-describedby", "stimeo--cover");
+    const belowLease = () =>
+      new AttributeLease<HTMLElement>("aria-describedby", leaseHost("stimeo--below"));
+    const coverLease = () =>
+      new AttributeLease<HTMLElement>("aria-describedby", leaseHost("stimeo--cover"));
     belowLease().write(element, "below");
     coverLease().write(element, null);
     const restored = element.cloneNode() as HTMLElement;
@@ -1106,7 +1476,7 @@ describe("AttributeLease records", () => {
       then: (leases: AttributeLease<HTMLElement>[], element: HTMLElement) => void,
     ) => {
       const make = () =>
-        owners.map((owner) => new AttributeLease<HTMLElement>("data-state", owner));
+        owners.map((owner) => new AttributeLease<HTMLElement>("data-state", leaseHost(owner)));
       const element = document.createElement("div");
       element.setAttribute("data-state", "authored");
       const live = make();
@@ -1189,7 +1559,7 @@ describe("AttributeLease authored value adoption", () => {
     "adopts an observed page value %s without writing it",
     (value) => {
       const element = document.createElement("div");
-      const lease = new AttributeLease("aria-checked", "stimeo--adopting");
+      const lease = new AttributeLease("aria-checked", leaseHost("stimeo--adopting"));
       lease.write(element, "false");
       if (value === null) element.removeAttribute("aria-checked");
       else element.setAttribute("aria-checked", value);
@@ -1206,7 +1576,7 @@ describe("AttributeLease authored value adoption", () => {
 
   it("keeps an explicitly repeated value as authored after another controlled write", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("aria-checked", "stimeo--repeat");
+    const lease = new AttributeLease("aria-checked", leaseHost("stimeo--repeat"));
     lease.write(element, "false");
     element.setAttribute("aria-checked", "false");
     lease.adopt(element);
@@ -1217,7 +1587,7 @@ describe("AttributeLease authored value adoption", () => {
 
   it("retains an unchanged hold when a connection resumes", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("tabindex", "stimeo--resuming");
+    const lease = new AttributeLease("tabindex", leaseHost("stimeo--resuming"));
     lease.write(element, "0");
     expect(lease.adopt(element, { ifChanged: true })).toBe(false);
     lease.return(element);
@@ -1226,7 +1596,7 @@ describe("AttributeLease authored value adoption", () => {
 
   it("adopts a changed value when a connection resumes", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("tabindex", "stimeo--changed");
+    const lease = new AttributeLease("tabindex", leaseHost("stimeo--changed"));
     lease.write(element, "0");
     element.setAttribute("tabindex", "7");
     expect(lease.adopt(element, { ifChanged: true })).toBe(true);
@@ -1237,8 +1607,8 @@ describe("AttributeLease authored value adoption", () => {
 
   it("keeps a covering hold during a resumed connection", () => {
     const element = document.createElement("div");
-    const lower = new AttributeLease("tabindex", "stimeo--lower");
-    const upper = new AttributeLease("tabindex", "stimeo--upper");
+    const lower = new AttributeLease("tabindex", leaseHost("stimeo--lower"));
+    const upper = new AttributeLease("tabindex", leaseHost("stimeo--upper"));
     lower.write(element, "0");
     upper.write(element, "-1");
     expect(lower.adopt(element, { ifChanged: true })).toBe(false);
@@ -1253,8 +1623,8 @@ describe("AttributeLease authored value adoption", () => {
     (first) => {
       const element = document.createElement("div");
       element.setAttribute("tabindex", "authored");
-      const lower = new AttributeLease("tabindex", "stimeo--linked-lower");
-      const upper = new AttributeLease("tabindex", "stimeo--linked-upper");
+      const lower = new AttributeLease("tabindex", leaseHost("stimeo--linked-lower"));
+      const upper = new AttributeLease("tabindex", leaseHost("stimeo--linked-upper"));
       lower.write(element, "0");
       upper.write(element, "-1");
       element.setAttribute("tabindex", "page");
@@ -1276,8 +1646,8 @@ describe("AttributeLease authored value adoption", () => {
 
   it("makes an adopted upper hold independent of the value underneath", () => {
     const element = document.createElement("div");
-    const lower = new AttributeLease("tabindex", "stimeo--independent-lower");
-    const upper = new AttributeLease("tabindex", "stimeo--independent-upper");
+    const lower = new AttributeLease("tabindex", leaseHost("stimeo--independent-lower"));
+    const upper = new AttributeLease("tabindex", leaseHost("stimeo--independent-upper"));
     lower.write(element, "0");
     upper.write(element, "-1");
     element.setAttribute("tabindex", "7");
@@ -1291,8 +1661,8 @@ describe("AttributeLease authored value adoption", () => {
 
   it("preserves adopted stacked values on a restored copy", () => {
     const element = document.createElement("div");
-    const lower = new AttributeLease("tabindex", "stimeo--copied-lower");
-    const upper = new AttributeLease("tabindex", "stimeo--copied-upper");
+    const lower = new AttributeLease("tabindex", leaseHost("stimeo--copied-lower"));
+    const upper = new AttributeLease("tabindex", leaseHost("stimeo--copied-upper"));
     lower.write(element, "0");
     upper.write(element, "-1");
     element.setAttribute("tabindex", "7");
@@ -1300,8 +1670,8 @@ describe("AttributeLease authored value adoption", () => {
     lower.write(element, "1");
     upper.write(element, "2");
     const copy = element.cloneNode(true) as HTMLElement;
-    const copiedLower = new AttributeLease("tabindex", "stimeo--copied-lower");
-    const copiedUpper = new AttributeLease("tabindex", "stimeo--copied-upper");
+    const copiedLower = new AttributeLease("tabindex", leaseHost("stimeo--copied-lower"));
+    const copiedUpper = new AttributeLease("tabindex", leaseHost("stimeo--copied-upper"));
     copiedLower.return(copy);
     expect(copy.getAttribute("tabindex")).toBe("2");
     copiedUpper.return(copy);
@@ -1312,10 +1682,10 @@ describe("AttributeLease authored value adoption", () => {
   it("takes an adopted copy into the lease's held population", () => {
     const element = document.createElement("div");
     const owner = "stimeo--adopted-copy";
-    new AttributeLease("tabindex", owner).write(element, "0");
+    new AttributeLease("tabindex", leaseHost(owner)).write(element, "0");
     const copy = element.cloneNode(true) as HTMLElement;
     copy.setAttribute("tabindex", "7");
-    const restored = new AttributeLease("tabindex", owner);
+    const restored = new AttributeLease("tabindex", leaseHost(owner));
     expect(restored.adopt(copy, { ifChanged: true })).toBe(true);
     restored.returnAll();
     expect(copy.getAttribute("tabindex")).toBe("7");
@@ -1324,7 +1694,7 @@ describe("AttributeLease authored value adoption", () => {
 
   it("leaves an unreadable ownership record unadopted without throwing", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("aria-checked", "stimeo--unreadable-adopter");
+    const lease = new AttributeLease("aria-checked", leaseHost("stimeo--unreadable-adopter"));
     element.setAttribute("aria-checked", "true");
     element.setAttribute("data-stimeo--unreadable-adopter-aria-checked-lease", "{");
     const before = element.outerHTML;
@@ -1340,12 +1710,12 @@ describe("AttributeLease authored value adoption", () => {
   it("keeps an unrelated copied lease unknown when its record is removed before return", () => {
     const element = document.createElement("div");
     const owner = "stimeo--unclaimed-copy";
-    new AttributeLease("aria-checked", owner).write(element, "false");
+    new AttributeLease("aria-checked", leaseHost(owner)).write(element, "false");
     const copy = element.cloneNode(true) as HTMLElement;
-    const unrelated = new AttributeLease("aria-checked", "stimeo--unheld-copy-adopter");
+    const unrelated = new AttributeLease("aria-checked", leaseHost("stimeo--unheld-copy-adopter"));
     expect(unrelated.adopt(copy)).toBe(false);
     copy.removeAttribute(`data-${owner}-aria-checked-lease`);
-    const restored = new AttributeLease("aria-checked", owner);
+    const restored = new AttributeLease("aria-checked", leaseHost(owner));
 
     expect(restored.return(copy)).toBe(false);
     expect(copy.getAttribute("aria-checked")).toBe("false");
@@ -1353,9 +1723,9 @@ describe("AttributeLease authored value adoption", () => {
 
   it("preserves an independently adopted upper baseline when a lower hold later adopts", () => {
     const element = document.createElement("div");
-    const lower = new AttributeLease("tabindex", "stimeo--barrier-lower");
-    const middle = new AttributeLease("tabindex", "stimeo--barrier-middle");
-    const upper = new AttributeLease("tabindex", "stimeo--barrier-upper");
+    const lower = new AttributeLease("tabindex", leaseHost("stimeo--barrier-lower"));
+    const middle = new AttributeLease("tabindex", leaseHost("stimeo--barrier-middle"));
+    const upper = new AttributeLease("tabindex", leaseHost("stimeo--barrier-upper"));
     lower.write(element, "0");
     middle.write(element, "1");
     upper.write(element, "2");
@@ -1376,12 +1746,12 @@ describe("AttributeLease authored value adoption", () => {
   it("carries an adopted repeated value into a copy before another controlled write", () => {
     const element = document.createElement("div");
     const owner = "stimeo--immediate-adopt-copy";
-    const lease = new AttributeLease("aria-checked", owner);
+    const lease = new AttributeLease("aria-checked", leaseHost(owner));
     lease.write(element, "false");
     element.setAttribute("aria-checked", "false");
     lease.adopt(element);
     const copy = element.cloneNode(true) as HTMLElement;
-    const restored = new AttributeLease("aria-checked", owner);
+    const restored = new AttributeLease("aria-checked", leaseHost(owner));
     restored.write(copy, "true");
     restored.return(copy);
 
@@ -1390,7 +1760,7 @@ describe("AttributeLease authored value adoption", () => {
 
   it("leaves an unheld element untouched", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("tabindex", "stimeo--unheld");
+    const lease = new AttributeLease("tabindex", leaseHost("stimeo--unheld"));
     element.setAttribute("tabindex", "7");
     expect(lease.adopt(element)).toBe(false);
     expect(element.outerHTML).toBe('<div tabindex="7"></div>');
@@ -1398,9 +1768,22 @@ describe("AttributeLease authored value adoption", () => {
 });
 
 describe("AttributeLease write notification", () => {
+  it("keeps both requests when a second lease hides the element during retreat", () => {
+    const element = document.createElement("button");
+    const lower = new AttributeLease("hidden", leaseHost("lower"));
+    const upper = new AttributeLease("hidden", leaseHost("upper"));
+    lower.write(element, null);
+    lower.write(element, "", () => upper.write(element, ""));
+    expect(element.hidden).toBe(true);
+    upper.return(element);
+    expect(element.hidden).toBe(true);
+    lower.return(element);
+    expect(element.outerHTML).toBe("<button></button>");
+  });
+
   it("notifies before a real attribute write, once for each change", () => {
     const element = document.createElement("div");
-    const lease = new AttributeLease("tabindex", "stimeo--notified");
+    const lease = new AttributeLease("tabindex", leaseHost("stimeo--notified"));
     const before: Array<string | null> = [];
     const callback = () => before.push(element.getAttribute("tabindex"));
     lease.write(element, "0", callback);
@@ -1411,8 +1794,8 @@ describe("AttributeLease write notification", () => {
 
   it("does not notify for a write covered by another lease", () => {
     const element = document.createElement("div");
-    const lower = new AttributeLease("tabindex", "stimeo--silent-lower");
-    const upper = new AttributeLease("tabindex", "stimeo--silent-upper");
+    const lower = new AttributeLease("tabindex", leaseHost("stimeo--silent-lower"));
+    const upper = new AttributeLease("tabindex", leaseHost("stimeo--silent-upper"));
     lower.write(element, "0");
     upper.write(element, "-1");
     const callback = vi.fn();

@@ -8,7 +8,7 @@ import { press as keyboardPress, keyEvent, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
  * Behavioral tests for {@link HoverCardController}: delayed open/close on
@@ -293,7 +293,7 @@ describe("HoverCardController", () => {
     // dismisses the newest layer, never the stale card under focus.
     let aboveDismissed = 0;
     const above = new EscapeLayer();
-    above.activate(document, { onDismiss: () => aboveDismissed++ });
+    above.activate(document, { onDismiss: () => aboveDismissed++, regions: () => [] });
     const first = keyEvent("Escape");
     keyboardPress(trigger(), first);
     expect(first.defaultPrevented).toBe(true);
@@ -313,7 +313,7 @@ describe("HoverCardController", () => {
 
     let aboveDismissed = 0;
     const above = new EscapeLayer();
-    above.activate(document, { onDismiss: () => aboveDismissed++ });
+    above.activate(document, { onDismiss: () => aboveDismissed++, regions: () => [] });
     try {
       // An open request while the card is already open leaves the state, and so
       // the order of the Escape stack, where it was.
@@ -385,26 +385,29 @@ describe("HoverCardController", () => {
     expect(inner.hidden).toBe(true);
   });
 
-  it("clears a pending open timer on disconnect", () => {
+  it("clears a pending open timer on disconnect", async () => {
     fire(trigger(), "mouseenter");
     controller().disconnect();
+    await flushMicrotasks();
     vi.advanceTimersByTime(500);
     expect(card().hidden).toBe(true);
   });
 
-  it("clears a pending close timer on disconnect", () => {
+  it("clears a pending close timer on disconnect", async () => {
     fire(trigger(), "mouseenter");
     vi.advanceTimersByTime(300);
     fire(trigger(), "mouseleave");
     controller().disconnect();
+    await flushMicrotasks();
     vi.advanceTimersByTime(200);
     expect(card().hidden).toBe(false);
   });
 
-  it("removes the document Escape listener on disconnect while open", () => {
+  it("removes the document Escape listener on disconnect while open", async () => {
     fire(trigger(), "mouseenter");
     vi.advanceTimersByTime(300);
     controller().disconnect();
+    await flushMicrotasks();
     const event = keyEvent("Escape");
     keyboardPress(document.activeElement as HTMLElement, event);
     expect(event.defaultPrevented).toBe(false);
@@ -1013,8 +1016,9 @@ describe("HoverCardController", () => {
       expect(capture.reasons()).toEqual(["pointer", "escape"]);
     });
 
-    it("drops a request made while disconnected when the same instance reconnects", () => {
+    it("drops a request made while disconnected when the same instance reconnects", async () => {
       controller().disconnect();
+      await flushMicrotasks();
       controller().open();
       expect(vi.getTimerCount()).toBe(1);
       controller().connect();
@@ -1033,6 +1037,7 @@ describe("HoverCardController", () => {
       // Stimulus tears down the controller first, then each of its targets.
       controller().disconnect();
       controller().cardTargetDisconnected(shown);
+      await flushMicrotasks();
       expect(shown.hidden).toBe(false);
       expect(trigger().getAttribute("aria-expanded")).toBe("true");
       expect(pressEscape()).toBe(false);
@@ -1055,6 +1060,7 @@ describe("HoverCardController", () => {
       controller().cardTargetDisconnected(departed);
       controller().disconnect();
       controller().cardTargetDisconnected(departed);
+      await flushMicrotasks();
       expect(trigger().getAttribute("aria-expanded")).toBe("true");
       expect(pressEscape()).toBe(false);
       expect(capture.names()).toEqual(["open"]);

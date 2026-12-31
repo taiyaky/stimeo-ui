@@ -25,6 +25,7 @@
  * | `"timeout"` | an automatic timer advanced or dismissed the state |
  * | `"limit"` | a capacity limit dismissed an item |
  * | `"media"` | an operating-system media preference changed |
+ * | `"container"` | the content of the page that holds it was about to be hidden or removed |
  */
 export type StateReason =
   | "user"
@@ -37,7 +38,8 @@ export type StateReason =
   | "api"
   | "timeout"
   | "limit"
-  | "media";
+  | "media"
+  | "container";
 
 /** Focus modality: the events a focus move delivers to an action. */
 const FOCUS_EVENTS = new Set(["blur", "focus", "focusin", "focusout"]);

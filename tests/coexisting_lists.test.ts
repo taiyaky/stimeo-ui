@@ -331,7 +331,7 @@ describe.each(["file-dropzone", "toast"] as const)("%s coexisting lists", (name)
       expect(item.isConnected).toBe(false);
     });
 
-    it("forgets a demoted list's suspension across a controller move", async () => {
+    it("keeps the time a demoted list's toast has left across a controller move", async () => {
       await mount();
       vi.useFakeTimers();
       const toast = instance() as ToastController;
@@ -342,6 +342,27 @@ describe.each(["file-dropzone", "toast"] as const)("%s coexisting lists", (name)
       list().before(successor);
       await vi.advanceTimersByTimeAsync(0);
       requireElement("destination").append(root());
+      await vi.advanceTimersByTimeAsync(0);
+      successor.remove();
+      await vi.advanceTimersByTimeAsync(119);
+      expect(item.isConnected).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(item.isConnected).toBe(false);
+    });
+
+    it("times a demoted list's toast anew once the controller has left the page and come back", async () => {
+      await mount();
+      vi.useFakeTimers();
+      const toast = instance() as ToastController;
+      toast.show(new CustomEvent("show", { detail: { message: "Reconnected" } }));
+      await vi.advanceTimersByTimeAsync(80);
+      const [host, item] = [root(), list().firstElementChild as HTMLElement];
+      const successor = newList();
+      list().before(successor);
+      await vi.advanceTimersByTimeAsync(0);
+      host.remove();
+      await vi.advanceTimersByTimeAsync(0);
+      requireElement("destination").append(host);
       await vi.advanceTimersByTimeAsync(0);
       successor.remove();
       await vi.advanceTimersByTimeAsync(199);

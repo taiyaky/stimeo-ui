@@ -1,6 +1,8 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, describe, expect, it } from "vitest";
 import { DataGridController } from "../src/controllers/data_grid_controller";
+import { cleanUpMorphPage, refresh, start } from "./helpers/component_morphs";
+import { byId, query } from "./helpers/dom";
 import { press } from "./helpers/keyboard";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
@@ -188,5 +190,37 @@ describe("DataGridController departed attributes", () => {
     host.removeAttribute("data-controller");
     await tick();
     expect(host.getAttribute("aria-multiselectable")).toBe("page");
+  });
+});
+
+describe("an element that a morph makes a container of the fields no more", () => {
+  cleanUpMorphPage();
+  /** Two selected rows, and an element ahead of the container that the morph renders first. */
+  const people = (caption: string) => `<form id="form"><table id="host" role="grid"
+    aria-label="People" data-controller="${identifier}" data-${identifier}-selection-value="multiple">
+    <caption><strong id="title">People</strong>${caption}</caption>
+    <tbody>${["ann", "bob"]
+      .map(
+        (id) => `<tr id="${id}" role="row" aria-selected="true" data-value="${id}" ${token}="row">
+          <td role="gridcell" ${token}="cell">${id}</td></tr>`,
+      )
+      .join("")}</tbody></table></form>`;
+  const container = `<div id="fields" ${token}="fields"></div>`;
+  const sent = () => [...new FormData(query<HTMLFormElement>("#form")).values()];
+
+  it.each([
+    ["nothing in it", "", []],
+    ["a text of the server's in it", "Two people", []],
+    ["another container ahead of it", "Two people", ["ann", "bob"]],
+  ])("submits and shows what the server rendered, with %s", async (_, text, submitted) => {
+    await start(people(container), { "data-grid": DataGridController });
+    expect(sent()).toEqual(["ann", "bob"]);
+
+    const ahead = submitted.length > 0 ? container.replace('"fields"', '"new"') : "";
+    for (const _pass of ["a morph", "the next"]) {
+      await refresh(people(`${ahead}<div id="fields">${text}</div>`));
+      expect(sent()).toEqual(submitted);
+      expect(byId("fields").innerHTML).toBe(text);
+    }
   });
 });

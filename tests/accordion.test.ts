@@ -1,12 +1,17 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AccordionController } from "../src/controllers/accordion_controller";
+import { DialogController } from "../src/controllers/dialog_controller";
+import { AttributeLease } from "../src/utils/attribute_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { query } from "./helpers/dom";
 import { keyEvent, press as pressKey } from "./helpers/keyboard";
+import { leaseHost } from "./helpers/lease_host";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
-import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link AccordionController}: per-header `aria-expanded`
@@ -366,9 +371,7 @@ describe("AccordionController", () => {
     ]);
   });
 
-  // Context-teardown check. The controller holds no timers, observers, or
-  // document/window listeners (only Stimulus-managed data-action bindings), so
-  // unloading its identifier must make the headers inert.
+  /** Unloading the identifier removes its action bindings, so the headers stop responding. */
   it("becomes inert after disconnect (no lingering side effects)", () => {
     triggers()[0]?.click();
     expect(panel("p1").hidden).toBe(false);
@@ -750,6 +753,183 @@ describe("AccordionController", () => {
   });
 
   // --- State events ---
+
+  describe("rows a morph renders again", () => {
+    const row = (name: string, { id = true, open = false } = {}) => `
+      <h3><button ${id ? `id="t-${name}"` : ""} data-stimeo--accordion-target="trigger"
+                  data-action="stimeo--accordion#toggle" aria-expanded="${open}"
+                  aria-controls="${name}">${name}
+        <span data-stimeo--accordion-target="expandedLabel" ${open ? "" : "hidden"}>Hide</span>
+        <span data-stimeo--accordion-target="collapsedLabel" ${open ? "hidden" : ""}>Show</span>
+      </button></h3>
+      <div id="${name}" data-stimeo--accordion-target="panel" ${open ? "" : "hidden"}>
+        ${name}</div>`;
+    const page = (...rows: string[]) => {
+      const main = document.createElement("main");
+      main.innerHTML = `<div data-controller="stimeo--accordion">${rows.join("")}</div>`;
+      return main;
+    };
+    const mount = async (...rows: string[]) => {
+      document.body.replaceChildren(page(...rows));
+      await tick();
+    };
+    const morph = async (...rows: string[]) => {
+      morphElement(query("main"), page(...rows));
+      await tick();
+    };
+    const click = (name: string) => query<HTMLButtonElement>(`[aria-controls="${name}"]`).click();
+    /** Each row by its name, with everything that says whether it is open. */
+    const states = () =>
+      triggers().map((trigger) => {
+        const name = trigger.getAttribute("aria-controls") ?? "";
+        const [less, more] = Array.from(trigger.querySelectorAll("span"));
+        const shown = [!panel(name).hidden, !less?.hidden, more?.hidden];
+        const state = trigger.getAttribute("aria-expanded") === "true";
+        return `${name} ${shown.every((each) => each === state) ? state : "torn"}`;
+      });
+
+    it.each([
+      ["an id", true],
+      ["no id", false],
+    ])("keeps the open row open among others, where headers have %s", async (_, id) => {
+      await mount(row("a", { id }), row("b", { id }));
+      click("a");
+      expect(states()).toEqual(["a true", "b false"]);
+
+      await morph(row("new", { id }), row("a", { id }), row("b", { id }));
+      expect(states()).toEqual(["new false", "a true", "b false"]);
+      await morph(row("b", { id }), row("a", { id }));
+      expect(states()).toEqual(["b false", "a true"]);
+      await morph(row("b", { id }));
+
+      expect(states()).toEqual(["b false"]);
+    });
+
+    it("follows the server row by row", async () => {
+      await mount(row("a"), row("b"));
+      click("a");
+
+      await morph(row("a"), row("b", { open: true }));
+      expect(states()).toEqual(["a true", "b true"]);
+      click("b");
+      await morph(row("a", { open: true }), row("b", { open: true }));
+      expect(states()).toEqual(["a true", "b false"]);
+      await morph(row("a"), row("b"));
+
+      expect(states()).toEqual(["a false", "b false"]);
+    });
+
+    it("says what the panel a header is pointed at next shows", async () => {
+      const pointed = (name: string) => row(name).replace(`id="t-${name}"`, 'id="header"');
+      await mount(pointed("a"));
+      click("a");
+
+      await morph(pointed("b"));
+
+      expect(states()).toEqual(["b false"]);
+    });
+
+    it("leaves a pair it never moved as the page wrote it", async () => {
+      await mount(row("a"));
+      triggers()[0]?.setAttribute("aria-expanded", "mixed");
+
+      query("h3").dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      await tick();
+
+      expect(triggers()[0]?.getAttribute("aria-expanded")).toBe("mixed");
+      expect(panel("a").hidden).toBe(true);
+    });
+
+    it("leaves a panel the page hid itself hidden, and a cover's panel open beneath it", async () => {
+      await mount(row("a"), row("b"));
+      const [a, b] = [panel("a"), panel("b")];
+      click("a");
+      click("b");
+      a.hidden = true;
+      const cover = new AttributeLease<HTMLElement>("hidden", leaseHost("cover"));
+      cover.write(b, "");
+
+      query("h3").dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      await tick();
+      expect([a.hidden, b.hidden]).toEqual([true, true]);
+      expect(triggers()[1]?.getAttribute("aria-expanded")).toBe("true");
+      cover.return(b);
+
+      expect(b.hidden).toBe(false);
+    });
+
+    it("says a row the server opened is open, whatever covers its panel afterwards", async () => {
+      await mount(row("a"));
+      click("a");
+      click("a");
+      const cover = new AttributeLease<HTMLElement>("hidden", leaseHost("cover"));
+
+      await morph(row("a", { open: true }));
+      expect(states()).toEqual(["a true"]);
+      cover.write(panel("a"), "");
+      query("h3").dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      await tick();
+
+      expect(triggers()[0]?.getAttribute("aria-expanded")).toBe("true");
+      cover.return(panel("a"));
+      expect(states()).toEqual(["a true"]);
+    });
+
+    it("closes a modal open inside the panel the server closes", async () => {
+      const holding = (hidden: string) => `${row("b")}
+        <h3><button data-stimeo--accordion-target="trigger" aria-expanded="false"
+                    data-action="stimeo--accordion#toggle" aria-controls="a">a</button></h3>
+        <div id="a" data-stimeo--accordion-target="panel" ${hidden}
+             data-controller="stimeo--dialog">
+          <button id="more" data-stimeo--dialog-target="trigger"
+                  data-action="stimeo--dialog#open">More</button>
+          <div role="dialog" aria-modal="true" aria-label="More" hidden
+               data-stimeo--dialog-target="dialog"><button>Done</button></div>
+        </div>`;
+      await mount(holding("hidden"));
+      application.register("stimeo--dialog", DialogController);
+      await tick();
+      click("a");
+      query("#more").click();
+      expect(query("[aria-controls=b]").closest("[inert]")).not.toBeNull();
+
+      await morph(holding('hidden="until-found"'));
+
+      expect(panel("a").getAttribute("hidden")).toBe("until-found");
+      expect(query("[role=dialog]").hidden).toBe(true);
+      expect(query("[aria-controls=b]").closest("[inert]")).toBeNull();
+    });
+
+    it("keeps the open row of a page restored from the cache", async () => {
+      await mount(row("a"));
+      click("a");
+      application = await restoreFromCache(application, (restored) => {
+        restored.register("stimeo--accordion", AccordionController);
+      });
+
+      await morph(row("a"));
+
+      expect(states()).toEqual(["a true"]);
+    });
+
+    it("gives a header and a panel that leave the group what their author wrote", async () => {
+      await mount(row("a"), row("b", { open: true }));
+      click("a");
+      click("b");
+      const [header] = triggers();
+      header?.focus();
+
+      for (const element of [header, panel("a"), panel("b")]) {
+        element?.removeAttribute("data-stimeo--accordion-target");
+      }
+      await tick();
+
+      expect(header?.getAttribute("aria-expanded")).toBe("false");
+      expect([panel("a").hidden, panel("b").hidden]).toEqual([true, false]);
+      expect(document.activeElement).toBe(header);
+      expect(query("main").outerHTML.match(/-lease/g)).toHaveLength(1);
+    });
+  });
 
   describe("state events", () => {
     let capture: ReturnType<typeof captureStateEvents>;

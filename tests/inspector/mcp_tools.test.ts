@@ -107,18 +107,27 @@ describe("runCheckTool", () => {
       },
     });
     expect(result.files[0]?.diagnostics.map((d) => d.code)).toEqual(["unresolved-idref"]);
+    // The misspelling is an error, and the wiring it leaves missing is reported beside it.
     expect(runCheckTool(manifest, { source: source.replace("#open", "#opne") })).toMatchObject({
       ok: false,
       errorCount: 1,
-      warningCount: 1,
+      warningCount: 2,
       inspection: { scope: { sources: [DEFAULT_CHECK_FILENAME] } },
-      files: [{ diagnostics: [{ code: "unknown-action-method" }, { code: "unresolved-idref" }] }],
+      files: [
+        {
+          diagnostics: [
+            { code: "unwired-action" },
+            { code: "unknown-action-method" },
+            { code: "unresolved-idref" },
+          ],
+        },
+      ],
     });
   });
 
   it("keeps a dynamic ARIA reference unverified even when the snippet has no diagnostics", () => {
     const source =
-      '<div data-controller="stimeo--alert-dialog"><button data-stimeo--alert-dialog-target="trigger">Delete</button><div data-stimeo--alert-dialog-target="dialog" role="alertdialog" aria-modal="true" aria-labelledby="<%= dom_id(@project, :absent_title) %>"></div></div>';
+      '<div data-controller="stimeo--alert-dialog"><button data-stimeo--alert-dialog-target="trigger" data-action="click->stimeo--alert-dialog#open">Delete</button><div data-stimeo--alert-dialog-target="dialog" role="alertdialog" aria-modal="true" aria-labelledby="<%= dom_id(@project, :absent_title) %>"></div></div>';
     const dynamic = runCheckTool(manifest, { source });
     expect(dynamic).toMatchObject({ ok: true, files: [], errorCount: 0, warningCount: 0 });
     expect(dynamic.inspection?.notEvaluated).toContain("dynamic-erb-output");
@@ -374,6 +383,49 @@ describe("callTool", () => {
         },
       },
     });
+  });
+
+  it("keeps the expected-action item schema aligned with real contract entries", () => {
+    const expectedActions = ["stimeo--dialog", "stimeo--idle"].flatMap(
+      (id) =>
+        (
+          callTool(context, "stimeo_controller", { id }) as {
+            expectedActions: Record<string, unknown>[];
+          }
+        ).expectedActions,
+    );
+    const outputSchema = TOOL_DESCRIPTORS.find((t) => t.name === "stimeo_controller")
+      ?.outputSchema as {
+      properties: {
+        expectedActions: { items: { properties: Record<string, unknown>; required: string[] } };
+      };
+    };
+    const items = outputSchema.properties.expectedActions.items;
+
+    expect(expectedActions).toHaveLength(2);
+    for (const rule of expectedActions) {
+      expect(Object.keys(rule)).toEqual(expect.arrayContaining(items.required));
+      expect(Object.keys(items.properties)).toEqual(expect.arrayContaining(Object.keys(rule)));
+    }
+  });
+
+  it("keeps the event-conflict item schema aligned with real contract entries", () => {
+    const { eventConflicts } = callTool(context, "stimeo_controller", { id: "stimeo--idle" }) as {
+      eventConflicts: Record<string, unknown>[];
+    };
+    const outputSchema = TOOL_DESCRIPTORS.find((t) => t.name === "stimeo_controller")
+      ?.outputSchema as {
+      properties: {
+        eventConflicts: { items: { properties: Record<string, unknown>; required: string[] } };
+      };
+    };
+    const items = outputSchema.properties.eventConflicts.items;
+
+    expect(eventConflicts).toHaveLength(1);
+    for (const rule of eventConflicts) {
+      expect(Object.keys(rule).sort()).toEqual([...items.required].sort());
+      expect(Object.keys(items.properties).sort()).toEqual(Object.keys(rule).sort());
+    }
   });
 
   it("keeps the a11y item schema aligned with real contract entries", () => {

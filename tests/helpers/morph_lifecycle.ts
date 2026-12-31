@@ -98,6 +98,36 @@ export function defineMorphRecovery(fixtures: readonly MorphFixture[]): void {
           expect(read()).toBe("detached output");
         });
       }
+
+      it(`${fixture.id} reports no more for a morph that moves it than for the move`, async () => {
+        document.body.innerHTML = `<section id="section"></section><div id="root" data-controller="stimeo--${fixture.id}" ${fixture.attrs}>${fixture.html}</div>`;
+        application = Application.start();
+        application.register(`stimeo--${fixture.id}`, fixture.controller);
+        await tick();
+        const root = document.querySelector("#root");
+        const controller =
+          root && application.getControllerForElementAndIdentifier(root, `stimeo--${fixture.id}`);
+        if (!controller) throw new Error("Missing controller");
+        const dispatch = vi.spyOn(controller, "dispatch");
+        const announce = vi.fn();
+        window.addEventListener("stimeo--announcer:announce", announce);
+        /** Moves the root into the section or out of it, and returns what it reports. */
+        const move = async (into: boolean): Promise<unknown[]> => {
+          dispatch.mockClear();
+          announce.mockClear();
+          if (into) document.querySelector("#section")?.append(root);
+          else document.body.append(root);
+          await tick();
+          return [dispatch.mock.calls.map(([name]) => name), announce.mock.calls.length];
+        };
+        try {
+          const moved = await move(true);
+          root.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+          expect(await move(false)).toEqual(moved);
+        } finally {
+          window.removeEventListener("stimeo--announcer:announce", announce);
+        }
+      });
     }
   });
 }

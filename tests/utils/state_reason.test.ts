@@ -47,6 +47,10 @@ describe("stateReasonFor", () => {
     >();
   });
 
+  it("includes the reason of a modal that closes with the content that holds it", () => {
+    expectTypeOf<Extract<StateReason, "container">>().toEqualTypeOf<"container">();
+  });
+
   it("is the reason type the package entry point exports", () => {
     expectTypeOf<PublicStateReason>().toEqualTypeOf<StateReason>();
   });

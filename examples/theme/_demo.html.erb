@@ -1,7 +1,9 @@
 <%# The theme controller persists the selected mode and follows the OS in system mode.
-    Only the preview element receives data-theme and the resolved color-scheme. %>
+    Only the preview element receives data-theme and the resolved color-scheme.
+    The switcher's id keeps a choice the browser could not store when a Turbo morph
+    renders the page again. %>
 <div class="theme-demo">
-  <div class="theme-demo__switcher" data-controller="stimeo--theme"
+  <div id="theme-demo-switcher" class="theme-demo__switcher" data-controller="stimeo--theme"
        data-stimeo--theme-target-value="#theme-demo-preview"
        data-stimeo--theme-storage-key-value="stimeo-theme-demo"
        data-stimeo--theme-mode-value="system"

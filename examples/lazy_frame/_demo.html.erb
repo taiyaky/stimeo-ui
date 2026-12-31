@@ -1,16 +1,20 @@
 <%# The controller sets src and data-lazy-loaded when the element enters the viewport.
-    On a turbo-frame the URL starts a fetch. This div makes no request, and the demo
-    replaces the placeholder when the controller emits its load event. %>
+    On a turbo-frame the URL starts a fetch. This div makes no request.
+    demos--lazy-frame is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/lazy_frame.
+    Save it as app/javascript/controllers/demos/lazy_frame_controller.js.
+    It replaces the placeholder when the library's controller emits its load event. %>
 <div class="lazy-frame-demo">
   <p class="lazy-frame-demo__hint"><%= t("components.lazy_frame.demo.hint") %></p>
   <div class="lazy-frame-demo__spacer" aria-hidden="true"></div>
   <div
     class="lazy-frame-demo__frame"
-    data-controller="stimeo--lazy-frame"
+    data-controller="stimeo--lazy-frame demos--lazy-frame"
+    data-action="stimeo--lazy-frame:load->demos--lazy-frame#load"
     data-stimeo--lazy-frame-url-value="/posts/1/comments"
     data-stimeo--lazy-frame-root-margin-value="0px"
-    data-loaded-label="<%= t("components.lazy_frame.demo.loaded") %>"
-    data-loading-label="<%= t("components.lazy_frame.demo.loading") %>">
+    data-demos--lazy-frame-loaded-label-value="<%= t("components.lazy_frame.demo.loaded") %>"
+    data-demos--lazy-frame-loading-label-value="<%= t("components.lazy_frame.demo.loading") %>">
     <%= t("components.lazy_frame.demo.placeholder") %>
   </div>
 </div>

@@ -1,6 +1,11 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
-import { isUncheckedRadioInCheckedGroup, tabStopsWithin } from "../utils/focus_candidate";
+import {
+  closestInFlatTree,
+  hasNativeTabStop,
+  isUncheckedRadioInCheckedGroup,
+  tabStopsWithin,
+} from "../utils/focus_candidate";
 import { FontLoadWatcher } from "../utils/font_load_watcher";
 import { FrameCoalescer } from "../utils/frame_coalescer";
 import { LayoutObserver } from "../utils/layout_observer";
@@ -27,10 +32,16 @@ type Edge = "start" | "end";
  *     </div>
  *   </div>
  *
- * When content overflows and the viewport has no sequential Tab stop of its own,
- * the viewport receives a borrowed `tabindex="0"`. A named viewport also receives
- * a borrowed `role="region"`. Unchecked radios whose group has a usable checked
- * radio outside the viewport do not supply a descendant Tab stop.
+ * While the content overflows, a viewport with an accessible name and no authored role
+ * receives a borrowed `role="region"`, whatever it contains. Its Tab stop does depend on
+ * the content. With no usable sequential Tab stop inside, the viewport receives a borrowed
+ * `tabindex="0"`. Where a descendant supplies the stop, a viewport without its own authored
+ * or native focus semantics receives `tabindex="-1"` instead: Tab skips it, including the
+ * implicit stop some engines give a scroll container. That loan is away while a press settles,
+ * so a click on plain content focuses no region and the next Tab continues from the clicked
+ * spot. Unchecked radios whose group has a usable checked radio outside the viewport do not
+ * supply a descendant Tab stop. Under an `inert` ancestor Tab reaches nothing, so the viewport
+ * keeps the stop it had and settles it once the ancestor is released.
  * Position is exposed through `data-scroll`, overflow
  * through `data-overflow`, and normalized progress through
  * `--stimeo--scroll-progress` so consumer CSS can render state without prescribing
@@ -45,7 +56,10 @@ type Edge = "start" | "end";
  * @remarks
  * Behavior only. Scroll work is coalesced to one animation frame and never scans
  * descendants. Resize, content, accessible-name source, descendant-load, and font
- * completion changes, and native radio selection changes run the full measurement pass.
+ * completion changes, native radio selection changes, and an `inert` ancestor or a `fieldset`
+ * around the viewport that changes state run the full measurement pass. An ancestor's CSS
+ * `visibility` notifies no observer, so focus on the viewport runs it as well: a stop kept from
+ * while the content was invisible is met once and given up.
  * Every listener, observer,
  * animation frame, borrowed attribute, and state hook is released on disconnect.
  * Nothing is released on `turbo:before-cache`, which Turbo also dispatches on pages
@@ -70,13 +84,11 @@ export class ScrollAreaController extends Controller<HTMLElement> {
   readonly #layout = new LayoutObserver(() => this.#refresh());
   readonly #rebind = new MorphRenderWatcher(() => this.#syncViewport());
   readonly #tabindex = new TabindexLoan("0", this.identifier);
-  readonly #role = new AttributeLease<HTMLElement>("role", this.identifier);
-  readonly #overflowState = new AttributeLease<HTMLElement>("data-overflow", this.identifier);
-  readonly #scrollState = new AttributeLease<HTMLElement>("data-scroll", this.identifier);
-  readonly #progress = new StylePropertyLease<HTMLElement>(
-    "--stimeo--scroll-progress",
-    this.identifier,
-  );
+  readonly #skipImplicitStop = new TabindexLoan("-1", this.identifier);
+  readonly #role = new AttributeLease<HTMLElement>("role", this);
+  readonly #overflowState = new AttributeLease<HTMLElement>("data-overflow", this);
+  readonly #scrollState = new AttributeLease<HTMLElement>("data-scroll", this);
+  readonly #progress = new StylePropertyLease<HTMLElement>("--stimeo--scroll-progress", this);
 
   #viewport: HTMLElement | null = null;
   /** Scroll and radio-group listeners released when the current viewport is unbound. */
@@ -86,11 +98,19 @@ export class ScrollAreaController extends Controller<HTMLElement> {
   #nameGraph: MutationObserver | null = null;
   #observedNameIds = new Set<string>();
   #observedNameSources: Element[] = [];
+  readonly #ancestors = new MutationObserver(() => {
+    this.#refresh();
+  });
+  #observedAncestors: Element[] = [];
   /** Coalesces scroll bursts into one position sync per frame. */
   readonly #frames = new FrameCoalescer();
   #overflowing = false;
+  /** Whether a press on the viewport has yet to settle what it focuses. */
+  #pressed = false;
+  /** Ends a press once the engine has moved focus for it. */
+  readonly #pressEnd = new FrameCoalescer();
   #lastEdge: Edge | null = null;
-  readonly #ownedHostMutations = new Map<string, string | null>();
+  readonly #ownedViewportMutations = new Map<string, string | null>();
 
   readonly #onScroll = (event: Event): void => {
     // The listener only ever sits on the viewport, and letting that viewport go
@@ -104,6 +124,32 @@ export class ScrollAreaController extends Controller<HTMLElement> {
     if (event.target instanceof HTMLInputElement && event.target.type === "radio") {
       this.#refresh();
     }
+  };
+
+  /** Settles the Tab stop again where a change of CSS `visibility` left it outdated. */
+  readonly #onFocus = (): void => {
+    this.#refresh();
+  };
+
+  /**
+   * Takes the region's `tabindex="-1"` away for as long as the engine picks what to focus.
+   *
+   * No single event covers every press. A disabled control keeps `mousedown` from its
+   * ancestors, though the engine still focuses the nearest one that takes focus; and a touch
+   * is focused only after the finger leaves, by when the frame that ended `pointerdown` is over.
+   *
+   * The listeners sit on the viewport's root: a mouse-button listener on the viewport itself
+   * has engines expose it as clickable, which a screen reader announces.
+   */
+  readonly #onPress = (event: Event): void => {
+    if (this.#pressed || !this.#viewport) return;
+    if (!event.composedPath().includes(this.#viewport)) return;
+    this.#pressed = true;
+    this.#refresh();
+    this.#pressEnd.schedule(() => {
+      this.#pressed = false;
+      this.#refresh();
+    });
   };
 
   readonly #onFontsSettled = (): void => {
@@ -157,6 +203,13 @@ export class ScrollAreaController extends Controller<HTMLElement> {
     }
 
     this.#viewportListeners.add(next, "scroll", this.#onScroll, { passive: true });
+    this.#viewportListeners.add(next, "focus", this.#onFocus);
+    for (const type of ["pointerdown", "pointerup", "mousedown"]) {
+      this.#viewportListeners.add(next.getRootNode(), type, this.#onPress, {
+        capture: true,
+        passive: true,
+      });
+    }
     this.#viewportListeners.add(next.ownerDocument, "change", this.#onRadioChange, {
       capture: true,
     });
@@ -188,31 +241,34 @@ export class ScrollAreaController extends Controller<HTMLElement> {
       const attribute = record.attributeName;
       if (
         record.type === "attributes" &&
-        record.target === this.element &&
+        record.target === this.#viewport &&
         attribute !== null &&
-        this.#ownedHostMutations.has(attribute) &&
-        this.element.getAttribute(attribute) === this.#ownedHostMutations.get(attribute)
+        this.#ownedViewportMutations.has(attribute) &&
+        this.#viewport.getAttribute(attribute) === this.#ownedViewportMutations.get(attribute)
       ) {
         consumed.add(attribute);
       } else {
         relevant = true;
       }
     }
-    for (const attribute of consumed) this.#ownedHostMutations.delete(attribute);
+    for (const attribute of consumed) this.#ownedViewportMutations.delete(attribute);
     return relevant;
   }
 
   /** Releases every resource and borrowed attribute owned by one former viewport. */
   #unbindViewport(viewport: HTMLElement): void {
     this.#frames.cancel();
+    this.#pressEnd.cancel();
+    this.#pressed = false;
     this.#viewportListeners.dispose();
     this.#layout.unobserveDescendantLoads();
     this.#layout.unobserve(viewport);
     this.#content?.disconnect();
     this.#content = null;
     this.#disconnectNameSources();
+    this.#followAncestors([]);
     this.#clearViewportAttributes(viewport);
-    this.#ownedHostMutations.clear();
+    this.#ownedViewportMutations.clear();
     this.#viewport = null;
     this.#overflowing = false;
     this.#lastEdge = null;
@@ -229,7 +285,14 @@ export class ScrollAreaController extends Controller<HTMLElement> {
     this.#frames.cancel();
     this.#syncNameSources(viewport);
     this.#overflowing = this.#syncOverflow(viewport);
+    const borrowed = [
+      "role",
+      `data-${this.identifier}-role-lease`,
+      "tabindex",
+      `data-${this.identifier}-tabindex-loan`,
+    ].map((attribute) => [attribute, viewport.getAttribute(attribute)] as const);
     this.#syncKeyboardReach(viewport, this.#overflowing);
+    for (const [attribute, before] of borrowed) this.#recordOwnWrite(viewport, attribute, before);
     this.#syncPosition(viewport, this.#overflowing);
   }
 
@@ -259,8 +322,8 @@ export class ScrollAreaController extends Controller<HTMLElement> {
     const before = this.element.getAttribute(attribute);
     const recordBefore = this.element.getAttribute(record);
     lease.write(this.element, value);
-    this.#recordOwnedHostMutation(attribute, before);
-    this.#recordOwnedHostMutation(record, recordBefore);
+    this.#recordOwnWrite(this.element, attribute, before);
+    this.#recordOwnWrite(this.element, record, recordBefore);
   }
 
   /** Writes the leased progress property and records its serialized style mutation. */
@@ -269,15 +332,15 @@ export class ScrollAreaController extends Controller<HTMLElement> {
     const before = this.element.getAttribute("style");
     const recordBefore = this.element.getAttribute(record);
     this.#progress.write(this.element, value);
-    this.#recordOwnedHostMutation("style", before);
-    this.#recordOwnedHostMutation(record, recordBefore);
+    this.#recordOwnWrite(this.element, "style", before);
+    this.#recordOwnWrite(this.element, record, recordBefore);
   }
 
-  /** Records an exact host mutation only when the host is also the observed viewport. */
-  #recordOwnedHostMutation(attribute: string, before: string | null): void {
-    if (this.#viewport !== this.element) return;
-    const after = this.element.getAttribute(attribute);
-    if (after !== before) this.#ownedHostMutations.set(attribute, after);
+  /** Records an attribute transition when its element is the observed viewport. */
+  #recordOwnWrite(element: HTMLElement, attribute: string, before: string | null): void {
+    if (this.#viewport !== element) return;
+    const after = element.getAttribute(attribute);
+    if (after !== before) this.#ownedViewportMutations.set(attribute, after);
   }
 
   /** Returns host hooks to authored values and clears edge bookkeeping. */
@@ -320,21 +383,40 @@ export class ScrollAreaController extends Controller<HTMLElement> {
     return { position: "middle", progress };
   }
 
-  /** Borrows keyboard reach only when no usable descendant already owns a Tab stop. */
+  /** Exposes the overflowing viewport as a named region and settles who holds its Tab stop. */
   #syncKeyboardReach(viewport: HTMLElement, overflowing: boolean): void {
-    const wantsTabindex =
-      overflowing &&
-      !tabStopsWithin(viewport).some((candidate) => !isUncheckedRadioInCheckedGroup(candidate));
-    if (!wantsTabindex) {
+    if (!overflowing) {
+      this.#followAncestors([]);
       this.#clearViewportAttributes(viewport);
       return;
     }
 
-    this.#tabindex.lend(viewport);
-    if (this.#hasAccessibleName(viewport)) {
-      if (!viewport.hasAttribute("role")) this.#role.write(viewport, "region");
+    if (!this.#hasAccessibleName(viewport)) this.#returnRole(viewport);
+    else if (!viewport.hasAttribute("role")) this.#role.write(viewport, "region");
+
+    const inert = closestInFlatTree(viewport, "[inert]");
+    const ancestors: Element[] = inert ? [inert] : [];
+    let fieldset = viewport.closest("fieldset");
+    while (fieldset) {
+      ancestors.push(fieldset);
+      fieldset = fieldset.parentElement?.closest("fieldset") ?? null;
+    }
+    this.#followAncestors(ancestors);
+    // Nothing in here is a Tab stop while an ancestor is inert, which says nothing about what
+    // is one afterwards. No key reaches the viewport meanwhile, whatever stop it keeps.
+    if (inert) return;
+
+    if (tabStopsWithin(viewport).some((candidate) => !isUncheckedRadioInCheckedGroup(candidate))) {
+      this.#returnLoan(this.#tabindex, viewport);
+      // Scrollable containers can be native Tab stops even beside an editable child.
+      if (this.#pressed || hasNativeTabStop(viewport)) {
+        this.#returnLoan(this.#skipImplicitStop, viewport);
+      } else {
+        this.#skipImplicitStop.lend(viewport, { onlyIfUnfocusable: true });
+      }
     } else {
-      this.#returnRole(viewport);
+      this.#returnLoan(this.#skipImplicitStop, viewport);
+      this.#tabindex.lend(viewport);
     }
   }
 
@@ -343,14 +425,40 @@ export class ScrollAreaController extends Controller<HTMLElement> {
    * an earlier connection recorded on a restored copy of the viewport.
    */
   #clearViewportAttributes(viewport: HTMLElement): void {
-    this.#tabindex.returnAll();
-    this.#tabindex.reclaim(viewport);
+    this.#returnLoan(this.#tabindex, viewport);
+    this.#returnLoan(this.#skipImplicitStop, viewport);
     this.#returnRole(viewport);
+  }
+
+  /** Returns live loans and reclaims an unfocused restored viewport's recorded loan. */
+  #returnLoan(loan: TabindexLoan<HTMLElement>, viewport: HTMLElement): void {
+    loan.returnAll();
+    loan.reclaim(viewport);
   }
 
   /** Gives the viewport its authored `role` back, also from a restored copy's record. */
   #returnRole(viewport: HTMLElement): void {
     this.#role.return(viewport);
+  }
+
+  /**
+   * Runs the full pass when one of these ancestors changes what Tab reaches inside. Only the
+   * two attributes that do so are observed: the controller writes to its own element, which
+   * can be one of them.
+   */
+  #followAncestors(ancestors: Element[]): void {
+    if (
+      ancestors.length === this.#observedAncestors.length &&
+      ancestors.every((ancestor, index) => ancestor === this.#observedAncestors[index])
+    ) {
+      return;
+    }
+
+    this.#ancestors.disconnect();
+    this.#observedAncestors = ancestors;
+    for (const ancestor of ancestors) {
+      this.#ancestors.observe(ancestor, { attributeFilter: ["inert", "disabled"] });
+    }
   }
 
   /** Whether the viewport already has a non-empty accessible name. */

@@ -95,6 +95,32 @@ describe("buildExamplesIndex", () => {
     );
   });
 
+  it("fails when an example draws a warning, and says where", () => {
+    const entry = miniManifest.controllers["stimeo--demo"];
+    if (!entry) throw new Error("Missing demo manifest");
+    const warning: Manifest = {
+      ...miniManifest,
+      controllers: {
+        "stimeo--demo": {
+          ...entry,
+          managedAria: [
+            { target: "panel", attrs: ["aria-hidden"], suggestion: "Remove aria-hidden." },
+          ],
+        },
+      },
+    };
+    const warned: DemoSource = {
+      ...cleanDemo,
+      source:
+        '<div data-controller="stimeo--demo">\n<p aria-hidden="true" data-stimeo--demo-target="panel"></p></div>',
+    };
+
+    expect(() => buildExamplesIndex([cleanDemo], warning)).not.toThrow();
+    expect(() => buildExamplesIndex([warned], warning)).toThrow(
+      'example for "stimeo--demo" fails check: 2:4 warning managed-aria: aria-hidden on the "panel" target',
+    );
+  });
+
   it("exempts allowlisted pending-demo controllers from the bijection", () => {
     const index = buildExamplesIndex([], miniManifest, new Set(["stimeo--demo"]));
     expect(index.examples).toEqual({});

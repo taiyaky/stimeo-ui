@@ -2,20 +2,22 @@
     (debounced). Reload or navigate away and back — the values are restored and the
     "draft restored" note appears (data-persist-restored). "Clear draft" calls the
     clear() action. The library owns the storage and the data hook; this demo only
-    styles the restored note. %>
+    styles the restored note. The id on the form lets that note stay while a Turbo morph
+    renders the page again. %>
 <div class="persist-demo">
   <form
+    id="persist-demo-form"
     class="persist"
     data-controller="stimeo--persist"
     data-stimeo--persist-key-value="stimeo-demo-contact">
     <p class="persist__restored"><%= t("components.persist.demo.restored") %></p>
     <label class="persist__field">
       <span><%= t("components.persist.demo.name") %></span>
-      <input type="text" name="name">
+      <input class="demo-input" type="text" name="name">
     </label>
     <label class="persist__field">
       <span><%= t("components.persist.demo.message") %></span>
-      <textarea name="message" rows="3"></textarea>
+      <textarea class="demo-input" name="message" rows="3"></textarea>
     </label>
     <button type="button" class="demo-trigger" data-action="click->stimeo--persist#clear">
       <%= t("components.persist.demo.clear") %>

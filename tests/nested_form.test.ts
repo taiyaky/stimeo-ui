@@ -6,6 +6,7 @@ import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { withinTimeLimit } from "./helpers/time_limit";
 import { tick } from "./helpers/timing";
 
@@ -758,6 +759,55 @@ describe("NestedFormController", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
+  it("hides nothing for a remove button beside a set destroy flag without a list target", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await start(`
+      <div data-controller="stimeo--nested-form">
+        <input type="hidden" value="1" data-stimeo--nested-form-target="destroyFlag">
+        <button type="button" data-stimeo--nested-form-target="remove">Stray remove</button>
+      </div>`);
+
+    query<HTMLButtonElement>("[data-stimeo--nested-form-target='remove']").click();
+
+    expect(document.querySelectorAll("[hidden]")).toHaveLength(0);
+  });
+
+  it("adds no row to a list that stopped being one while the controller was away", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await start(MARKUP());
+    const element = root();
+    const former = list();
+    const before = former.childElementCount;
+
+    element.remove();
+    await tick();
+    former.removeAttribute("data-stimeo--nested-form-target");
+    document.body.append(element);
+    await tick();
+    addButton().click();
+
+    expect(former.childElementCount).toBe(before);
+  });
+
+  it("reports nothing as a list arrives in a form that came back without one", async () => {
+    await start(MARKUP("", ROW));
+    const reported = vi.fn();
+    const element = root();
+    element.addEventListener("stimeo--nested-form:reconcile", reported);
+    const arriving = list().cloneNode() as HTMLElement;
+
+    element.remove();
+    await tick();
+    element.querySelector("[data-stimeo--nested-form-target='list']")?.remove();
+    document.body.append(element);
+    await tick();
+    element.prepend(arriving);
+    await tick();
+
+    expect(root().dataset.nestedCount).toBe("0");
+    expect(reported).not.toHaveBeenCalled();
+  });
+
   it("warns naming the template when only the template is missing", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await start(`
@@ -1096,4 +1146,38 @@ describe("NestedFormController", () => {
     const removed = await captureSpeech({ container: query("#speech-output"), steps: 0 });
     expect([added, removed]).toEqual([["Items: 1"], ["Items: 0"]]);
   });
+});
+
+/** What NestedFormController writes, or reads, while the token of one of its targets is briefly away. */
+describe("NestedFormController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "nested-form",
+      NestedFormController,
+      (part) => `
+    <div ${part("list")}></div>
+    <template ${part("template")}>
+      <div class="row">
+        <input aria-label="Name">
+        <button type="button" data-stimeo--nested-form-target="remove">Remove</button>
+      </div>
+    </template>
+    <button ${part("add")} type="button">Add</button>`,
+      'data-stimeo--nested-form-max-value="1"',
+      Object.fromEntries(
+        ["list", "template", "add"].map((target) => {
+          const item: gap.GapStates = {
+            open: (controller) => void controller.add?.(),
+            close: () => gap.firstTarget("nested-form", "remove").click(),
+            attributes: [],
+            optional: target === "template",
+          };
+          return [
+            target,
+            target === "add" ? { ...item, attributes: ["disabled"], former: "same" } : item,
+          ];
+        }),
+      ) as Record<string, gap.GapStates>,
+    ),
+  ]);
 });

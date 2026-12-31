@@ -1,10 +1,19 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
 import { AttributeLease } from "../utils/attribute_lease";
+import { deepActiveElement, flatTreeContains } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
+import { SurfaceLease } from "../utils/surface_lease";
+
+/** Mirrors all-pages mode on the controller element. */
+const ALL_PAGES_ATTRIBUTE = "data-all-pages";
 
 /** The selection figures every report carries. */
 type SelectionDetail = { count: number; allPages: boolean };
@@ -53,6 +62,10 @@ type SelectionDetail = { count: number; allPages: boolean };
  * added rows work without per-row `data-action`. Target callbacks pick up rows
  * arriving or leaving on their own and coalesce the changes into one repair per batch.
  *
+ * A Turbo morph takes row checks from the server. All-pages mode persists while the list keeps an
+ * authored `id` or `data-value`, every present key matches, and the server repeats its
+ * `data-all-pages` declaration. A different list starts without the previous selection.
+ *
  * `change` is dispatched when the user moves the selection; `reconcile` when the
  * controller repairs the figures itself — a row added or removed by the page, or a
  * render input changing at runtime. Both carry the same detail.
@@ -87,14 +100,10 @@ export class BulkSelectController extends Controller<HTMLElement> {
   static actions = ["clear", "selectAllPages"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly allTarget: HTMLInputElement;
-  declare readonly barTarget: HTMLElement;
+  declare readonly allTargets: HTMLInputElement[];
   declare readonly barTargets: HTMLElement[];
-  declare readonly countTarget: HTMLElement;
+  declare readonly countTargets: HTMLElement[];
   declare readonly itemTargets: HTMLInputElement[];
-  declare readonly hasAllTarget: boolean;
-  declare readonly hasBarTarget: boolean;
-  declare readonly hasCountTarget: boolean;
 
   declare totalCountValue: number;
   declare announceTextValue: string;
@@ -104,22 +113,37 @@ export class BulkSelectController extends Controller<HTMLElement> {
    *  mode — a morph, a Turbo Stream, a server that renders it back, or a restore
    *  visit, whose cached snapshot carries the attribute too. */
   #allPagesMode = false;
+  /** Holds `data-all-pages`, never given back: a cached page restores the mode from it. */
+  readonly #allPages = new AttributeLease(ALL_PAGES_ATTRIBUTE, this);
   /** Last emitted figures, so a recompute reports only on a real change. */
   #lastCount = -1;
   #lastAllPages = false;
 
   /** Collapses every signal from one DOM or Value update into one repair. */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileNow());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileNow(), { acrossMoves: true });
+  /** Where the focus goes from the checkbox of a row that a morph takes. */
+  readonly #itemFocus = new ItemFocus(() => this.itemTargets);
   /** Owns the `hidden` written on each bar, so one that departs gets its own back. */
-  readonly #barHidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #barHidden = new SurfaceLease(this, (bar) => retreatFocus(bar, this.#alls.current));
+  /** The bar, the select-all box and the count that show the selection, and the earlier ones. */
+  readonly #bars = new HeldTarget(
+    this,
+    "bar",
+    () => this.barTargets,
+    (bar) => this.#barHidden.return(bar),
+  );
+  readonly #alls = new HeldTarget(this, "all", () => this.allTargets);
+  readonly #counts = new HeldTarget(this, "count", () => this.countTargets);
+  readonly #items = new HeldTargets(this, "item", () => this.itemTargets);
 
   /** Delegated `change` handler covering the select-all box and every row. */
   readonly #onChange = (event: Event): void => {
     const target = event.target as HTMLElement | null;
     if (!target) return;
-    if (this.hasAllTarget && target === this.allTarget) {
-      this.#applyAll();
-    } else if (this.itemTargets.some((item) => item === target)) {
+    const all = this.#alls.resolve();
+    if (target === all) {
+      this.#applyAll(all.checked);
+    } else if (this.#items.includes(target)) {
       this.#exitAllPages();
       this.#reportChange(this.#recompute());
     }
@@ -129,15 +153,28 @@ export class BulkSelectController extends Controller<HTMLElement> {
   readonly #listeners = new ListenerSet();
 
   override connect(): void {
-    this.#allPagesMode = this.element.dataset.allPages === "true";
+    // An instance that connects again kept its mode, unless a morph rendered another list.
+    if (!this.#allPagesMode) this.#readMode();
+    this.#followMode();
+    this.#bars.connect();
+    this.#alls.connect();
+    this.#counts.connect();
+    this.#items.connect();
+    const isResuming = this.#reconcile.isResuming(this.element);
     this.#reconcile.observe(this.element);
+    this.#itemFocus.observe(this.element);
     this.#listeners.add(this.element, "change", this.#onChange);
+    // As a morph moves the list, the pass it resumes reads the rows and reports.
+    if (isResuming) return;
+    // A page can render the mode alone, without checking its rows.
+    if (this.#allPagesMode) this.#checkEveryRow();
     this.#recompute();
   }
 
   override disconnect(): void {
     this.#listeners.dispose();
     this.#reconcile.disconnect();
+    this.#itemFocus.disconnect();
   }
 
   /** Repairs the figures for a row that arrived at runtime. */
@@ -146,7 +183,8 @@ export class BulkSelectController extends Controller<HTMLElement> {
   }
 
   /** Repairs the figures after a row leaves, so a removed selection stops counting. */
-  itemTargetDisconnected(): void {
+  itemTargetDisconnected(item: HTMLInputElement): void {
+    this.#items.depart(item);
     this.#reconcile.schedule();
   }
 
@@ -156,7 +194,8 @@ export class BulkSelectController extends Controller<HTMLElement> {
   }
 
   /** Repairs the figures after the select-all box leaves. */
-  allTargetDisconnected(): void {
+  allTargetDisconnected(all: HTMLInputElement): void {
+    this.#alls.depart(all);
     this.#reconcile.schedule();
   }
 
@@ -170,7 +209,7 @@ export class BulkSelectController extends Controller<HTMLElement> {
    * and repaints the bar that stays.
    */
   barTargetDisconnected(bar: HTMLElement): void {
-    if (!this.barTargets.includes(bar)) this.#barHidden.return(bar);
+    this.#bars.depart(bar);
     this.#reconcile.schedule();
   }
 
@@ -180,7 +219,8 @@ export class BulkSelectController extends Controller<HTMLElement> {
   }
 
   /** Writes the shown figure into the count that stays after another leaves. */
-  countTargetDisconnected(): void {
+  countTargetDisconnected(count: HTMLElement): void {
+    this.#counts.depart(count);
     this.#reconcile.schedule();
   }
 
@@ -196,7 +236,7 @@ export class BulkSelectController extends Controller<HTMLElement> {
 
   /** Clears every selection (rows + select-all) and exits all-pages mode. */
   clear(): void {
-    for (const item of this.itemTargets) item.checked = false;
+    for (const item of this.#items.all) item.checked = false;
     this.#exitAllPages();
     this.#reportChange(this.#recompute());
   }
@@ -216,14 +256,12 @@ export class BulkSelectController extends Controller<HTMLElement> {
 
   /** Marks every row on this page selected. */
   #checkEveryRow(): void {
-    for (const item of this.itemTargets) item.checked = true;
+    for (const item of this.#items.all) item.checked = true;
   }
 
   /** Mirrors the select-all box to every row, then recomputes. */
-  #applyAll(): void {
-    if (!this.hasAllTarget) return;
-    const { checked } = this.allTarget;
-    for (const item of this.itemTargets) item.checked = checked;
+  #applyAll(checked: boolean): void {
+    for (const item of this.#items.all) item.checked = checked;
     this.#exitAllPages();
     this.#reportChange(this.#recompute());
   }
@@ -232,8 +270,19 @@ export class BulkSelectController extends Controller<HTMLElement> {
     this.#allPagesMode = false;
   }
 
+  /** Takes the mode the element carries. */
+  #readMode(): void {
+    this.#allPagesMode = this.element.getAttribute(ALL_PAGES_ATTRIBUTE) === "true";
+  }
+
+  /** Takes the mode a morph rendered over the one mirrored here, for another list or this one. */
+  #followMode(): void {
+    if (this.#allPages.displaced(this.element)) this.#readMode();
+  }
+
   /** Repairs the derived state after the page moved rows or a render input. */
   #reconcileNow(): void {
+    this.#followMode();
     // A row that arrives while the whole set is selected is one of the rows the
     // mode already claims, so it lands checked instead of contradicting the count.
     if (this.#allPagesMode) this.#checkEveryRow();
@@ -250,7 +299,11 @@ export class BulkSelectController extends Controller<HTMLElement> {
     this.#announce(detail);
   }
 
-  /** Hands the count to the shared announcer, worded by the consumer. */
+  /**
+   * Hands the count to the shared announcer, worded by the consumer.
+   *
+   * @stimeoRuntimeOnly `announceText` words the one announcement of this change.
+   */
   #announce(detail: SelectionDetail): void {
     announce(fillTemplate(this.announceTextValue, { count: detail.count }));
   }
@@ -261,6 +314,11 @@ export class BulkSelectController extends Controller<HTMLElement> {
     return declared;
   }
 
+  /** Whether the bar belongs on screen: something is selected. */
+  get #showsBar(): boolean {
+    return this.#allPagesMode || this.#items.all.some((item) => item.checked);
+  }
+
   /**
    * Recomputes the count, the select-all checked/indeterminate state, and the bar
    * visibility from the current DOM. Returns the figures when the emitted count or
@@ -269,32 +327,36 @@ export class BulkSelectController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #recompute(): SelectionDetail | null {
-    const items = this.itemTargets;
+    const bar = this.#bars.resolve();
+    dismissWithin(this.#showsBar ? this.#bars.earlier : [...this.#bars.earlier, bar]);
+    const items = this.#items.all;
     const total = items.length;
     const checked = items.filter((item) => item.checked).length;
     const allPages = this.#allPagesMode;
 
-    if (this.hasAllTarget) {
-      this.allTarget.checked = total > 0 && checked === total;
-      this.allTarget.indeterminate = checked > 0 && checked < total;
-    }
+    this.#alls.show((all) => {
+      all.checked = total > 0 && checked === total;
+      all.indeterminate = checked > 0 && checked < total;
+    });
 
     const count = allPages ? this.#totalCount : checked;
-    const show = allPages || checked > 0;
+    const show = this.#showsBar;
 
-    if (this.hasBarTarget) {
+    this.#bars.show((bar, isCurrent) => {
+      const shown = isCurrent && show;
       // Hand the Tab position over before the bar leaves, or focus falls to the
       // document and the keyboard user loses their place.
-      if (!show && this.hasAllTarget && this.barTarget.contains(document.activeElement)) {
-        this.allTarget.focus();
+      if (!shown && flatTreeContains(bar, deepActiveElement(document))) {
+        this.#alls.current?.focus();
       }
-      this.#barHidden.write(this.barTarget, show ? null : "");
-    }
-    if (this.hasCountTarget) this.countTarget.textContent = String(count);
+      this.#barHidden.write(bar, shown ? null : "");
+    });
+    this.#counts.show((slot) => {
+      slot.textContent = String(count);
+    });
 
     this.element.setAttribute("data-selected-count", String(checked));
-    if (allPages) this.element.setAttribute("data-all-pages", "true");
-    else this.element.removeAttribute("data-all-pages");
+    this.#allPages.write(this.element, allPages ? "true" : null);
 
     const changed = count !== this.#lastCount || allPages !== this.#lastAllPages;
     this.#lastCount = count;

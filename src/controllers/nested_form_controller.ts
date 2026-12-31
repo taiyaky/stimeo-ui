@@ -1,18 +1,24 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
 import { AttributeLease } from "../utils/attribute_lease";
-import { isTabStop, sequentialTabStops } from "../utils/focus_candidate";
+import { isTabStop, sequentialTabStops, type TabStopElement } from "../utils/focus_candidate";
+import { FocusedPart } from "../utils/focused_part";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { ListenerSet } from "../utils/listener_set";
+import { focusInPlace } from "../utils/morph_focus";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
 import { TabindexLoan } from "../utils/tabindex_loan";
 import { targetSelector } from "../utils/target_selector";
 
 /** Target name of the per-row remove buttons. */
 const REMOVE_PART = "remove";
-/** Target name of the hidden `_destroy` input. */
-const DESTROY_FLAG_PART = "destroyFlag";
+
+/** How a row the user added or removed hands on the focus: the page scrolls to where it goes. */
+const focusInView = (stop: TabStopElement): void => stop.focus();
 
 /**
  * `_destroy` values counted as destroyed: the `"1"` this controller writes and `"true"`.
@@ -58,7 +64,10 @@ const DESTROYED_VALUES = new Set(["1", "true"]);
  * counter, so the controller stays idempotent across Turbo swaps. A row counts as
  * destroyed when its own `_destroy` flag holds a truthy value — `hidden` is the
  * visual half the controller writes alongside the flag, so a consumer hiding rows
- * for other reasons does not affect the count. Remove buttons and destroy flags
+ * for other reasons does not affect the count. Rows and flags are form values: after
+ * a Turbo morph they are the server's, so a row added since is gone and one removed
+ * since is back, and focus in a row the morph takes out goes where a removal sends it.
+ * Remove buttons and destroy flags
  * are resolved by **delegation scoped to their nearest nested-form root**, so
  * dynamically-added rows work without per-row `data-action` and one instance
  * nested inside another never acts on the inner instance's buttons or flags.
@@ -93,11 +102,6 @@ export class NestedFormController extends Controller<HTMLElement> {
     return targetSelector(this.identifier, REMOVE_PART);
   }
 
-  /** Selects the hidden `_destroy` input a persisted row carries. */
-  get #destroyFlagSelector(): string {
-    return targetSelector(this.identifier, DESTROY_FLAG_PART);
-  }
-
   static override targets = ["list", "template", "add", "remove", "destroyFlag"];
   static override values = {
     min: { type: Number, default: 0 },
@@ -114,12 +118,10 @@ export class NestedFormController extends Controller<HTMLElement> {
   static actions = ["add"] as const;
   static events = ["add", "remove", "reconcile"] as const;
 
-  declare readonly listTarget: HTMLElement;
-  declare readonly templateTarget: HTMLTemplateElement;
-  declare readonly addTarget: HTMLButtonElement;
-  declare readonly hasListTarget: boolean;
-  declare readonly hasTemplateTarget: boolean;
-  declare readonly hasAddTarget: boolean;
+  declare readonly listTargets: HTMLElement[];
+  declare readonly templateTargets: HTMLTemplateElement[];
+  declare readonly addTargets: HTMLButtonElement[];
+  declare readonly destroyFlagTargets: HTMLInputElement[];
 
   declare minValue: number;
   declare maxValue: number;
@@ -139,9 +141,28 @@ export class NestedFormController extends Controller<HTMLElement> {
   /** Watches the list for row changes the controller did not perform itself. */
   #observer: MutationObserver | null = null;
 
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileNow());
-  /** Restores the authored add-button `disabled` when a lease ends. */
-  readonly #addDisabled = new AttributeLease<HTMLButtonElement>("disabled", this.identifier);
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileNow(), { acrossMoves: true });
+  /**
+   * Restores the authored add-button `disabled` when a lease ends.
+   *
+   * @stimeoFollowsServer The rows are the server's after a morph. Where it took the row in focus,
+   *   the focus can go to this button before the rows left are counted.
+   */
+  readonly #addDisabled = new AttributeLease<HTMLButtonElement>("disabled", this, {
+    afterMorph: "server",
+  });
+  /** The list the rows are in, and the template they are made from. */
+  readonly #lists = new HeldTarget(this, "list", () => this.listTargets);
+  readonly #templates = new HeldTarget(this, "template", () => this.templateTargets);
+  /** The add button, and the earlier ones still held. */
+  readonly #adds = new HeldTarget(
+    this,
+    "add",
+    () => this.addTargets,
+    (add) => this.#addDisabled.return(add),
+  );
+  /** The hidden `_destroy` inputs, by which a row is told to be persisted. */
+  readonly #destroyFlags = new HeldTargets(this, "destroyFlag", () => this.destroyFlagTargets);
   /** Makes the root a programmatic focus destination when no other candidate survives. */
   readonly #tabindex = new TabindexLoan("-1", this.identifier);
 
@@ -158,6 +179,16 @@ export class NestedFormController extends Controller<HTMLElement> {
     if (row) this.#removeRow(row);
   };
 
+  /** Sends the focus of a row a morph took on to another one. */
+  readonly #focusedRow = new FocusedPart(
+    () => this.#effectiveRows,
+    (at) => {
+      if (!this.#focusRow(this.#effectiveRows, at, focusInPlace)) {
+        this.#focusOutsideRows(focusInPlace);
+      }
+    },
+  );
+
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
 
@@ -165,20 +196,29 @@ export class NestedFormController extends Controller<HTMLElement> {
     this.#tabindex.reclaim(this.element);
     this.#warnedMissing = false;
     this.#warnedTemplate = false;
+    this.#lists.connect();
+    this.#templates.connect();
+    this.#adds.connect();
+    this.#destroyFlags.connect();
     this.#listeners.add(this.element, "click", this.#onClick);
+    const isResuming = this.#reconcile.isResuming(this.element);
     this.#reconcile.observe(this.element);
-    if (!this.hasListTarget || !this.hasTemplateTarget) this.#warnMissing();
+    this.#focusedRow.observe(this.element);
+    if (!this.#list || !this.#template) this.#warnMissing();
+    // As a morph moves the form, the pass it resumes counts the rows and reports them.
+    if (isResuming) return;
+    this.#published = null;
     this.#refresh();
   }
 
   override disconnect(): void {
     this.#listeners.dispose();
+    this.#focusedRow.disconnect();
     this.#observer?.disconnect();
     this.#observer = null;
     this.#reconcile.disconnect();
     this.#addDisabled.returnAll();
     this.#tabindex.returnAll();
-    this.#published = null;
   }
 
   /** Follows an arriving or swapped-in list: rebind to the primary, then reconcile. */
@@ -188,9 +228,41 @@ export class NestedFormController extends Controller<HTMLElement> {
   }
 
   /** Follows a departing list the same way — the primary may have changed. */
-  listTargetDisconnected(): void {
+  listTargetDisconnected(list: HTMLElement): void {
+    this.#lists.depart(list);
     this.#rebindObserver();
     this.#reconcile.schedule();
+  }
+
+  /** Takes hold of the template a row is made from when it arrives. */
+  templateTargetConnected(): void {
+    this.#templates.resolve();
+  }
+
+  /** Lets go of a template that no longer resolves as the target. */
+  templateTargetDisconnected(template: HTMLTemplateElement): void {
+    this.#templates.depart(template);
+  }
+
+  /** Counts a row whose destroy flag arrived after it as what the flag says. */
+  destroyFlagTargetConnected(): void {
+    this.#reconcile.schedule();
+  }
+
+  /** Lets go of a destroy flag that no longer resolves as the target. */
+  destroyFlagTargetDisconnected(flag: HTMLInputElement): void {
+    this.#destroyFlags.depart(flag);
+    this.#reconcile.schedule();
+  }
+
+  /** The list that is first, or the current one while none resolves. */
+  get #list(): HTMLElement | null {
+    return this.#lists.resolve();
+  }
+
+  /** The template that is first, or the current one while none resolves. */
+  get #template(): HTMLTemplateElement | null {
+    return this.#templates.resolve();
   }
 
   /**
@@ -202,9 +274,10 @@ export class NestedFormController extends Controller<HTMLElement> {
   #rebindObserver(): void {
     this.#observer?.disconnect();
     this.#observer = null;
-    if (!this.hasListTarget) return;
+    const list = this.#list;
+    if (!list) return;
     this.#observer = new MutationObserver(() => this.#reconcile.schedule());
-    this.#observer.observe(this.listTarget, {
+    this.#observer.observe(list, {
       childList: true,
       subtree: true,
       attributes: true,
@@ -214,11 +287,12 @@ export class NestedFormController extends Controller<HTMLElement> {
 
   /** Returns the lease with a departing add button; a new one re-arms on refresh. */
   addTargetDisconnected(target: HTMLButtonElement): void {
-    this.#addDisabled.return(target);
+    this.#adds.depart(target);
     this.#reconcile.schedule();
   }
 
   addTargetConnected(): void {
+    this.#adds.resolve();
     this.#reconcile.schedule();
   }
 
@@ -240,18 +314,16 @@ export class NestedFormController extends Controller<HTMLElement> {
    * (also named once; the insertion is rolled back so nothing accumulates).
    */
   add(): void {
-    if (!this.hasListTarget || !this.hasTemplateTarget) {
+    const list = this.#list;
+    const template = this.#template;
+    if (!list || !template) {
       this.#warnMissing();
       return;
     }
     if (this.#atMax) return;
 
     const index = this.#nextIndex();
-    const markup = this.templateTarget.innerHTML.replaceAll(
-      this.indexPlaceholderValue,
-      String(index),
-    );
-    const list = this.listTarget;
+    const markup = template.innerHTML.replaceAll(this.indexPlaceholderValue, String(index));
     const beforeNodes = list.childNodes.length;
     const beforeElements = list.childElementCount;
     list.insertAdjacentHTML("beforeend", markup);
@@ -284,20 +356,26 @@ export class NestedFormController extends Controller<HTMLElement> {
    * is dropped from the DOM. Returns focus to a surviving row. No-ops at `min`.
    */
   #removeRow(row: HTMLElement): void {
-    const rows = this.#effectiveRows;
+    const stays = () =>
+      !row.isConnected || (!this.#destroyed(row) && this.#effectiveRows.length <= this.#safeMin);
+    if (stays()) return;
+    dismissWithin([row]);
+    // Focus goes ahead of the row, whose removal would drop it to `body`. With no row to go to it
+    // waits for the add button, which a full list has disabled until the row is gone.
+    const isFocused = this.#focusRowBeside(row);
+    // A listener of a modal closed there, or of that focus move, can remove rows, this one included.
+    if (stays()) return;
     if (this.#destroyed(row)) {
       // An already-destroyed row left visible (a server re-render keeps the
       // flag but not the hiding): complete the visual half. The effective
       // state does not move, so no event, no announcement, and no min gate.
       row.hidden = true;
-      this.#focusAfterRemove(this.#positionAmong(rows, row));
+      if (!isFocused) this.#focusOutsideRows();
       return;
     }
-    if (rows.length <= this.#safeMin) return;
 
-    const position = rows.indexOf(row);
     const flag = this.#destroyFlagOf(row);
-    const persisted = flag !== null;
+    const persisted = flag !== undefined;
     if (flag) {
       flag.value = "1";
       row.hidden = true;
@@ -306,44 +384,51 @@ export class NestedFormController extends Controller<HTMLElement> {
     }
 
     this.#refresh();
-    this.#focusAfterRemove(Math.max(0, position));
+    if (!isFocused) this.#focusOutsideRows();
     this.dispatch("remove", { detail: { element: row, persisted } });
     this.#announce();
   }
 
-  /**
-   * The index of the first effective row following `row` in document order.
-   * -1 (no following row) feeds the focus slices as a negative index, which
-   * yields the same fully-reversed nearest-first order as `rows.length` would.
-   */
-  #positionAmong(rows: HTMLElement[], row: HTMLElement): number {
-    return rows.findIndex(
+  /** Focuses the row that stays nearest to `row`, following rows first; says whether one did. */
+  #focusRowBeside(row: HTMLElement): boolean {
+    const rows = this.#effectiveRows.filter((candidate) => candidate !== row);
+    // With no row behind `row`, -1 stands for the last one: the slices read from the end then.
+    const position = rows.findIndex(
       (candidate) =>
         (row.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
     );
+    return this.#focusRow(rows, position);
   }
 
   /**
-   * Moves focus to the first tab stop of the nearest surviving row — following
-   * rows first, then preceding ones — falling back to the add button and finally
-   * to the root via a temporary `tabindex`.
+   * Focuses the first tab stop of the nearest of `rows` to `position` — following rows first,
+   * then preceding ones — and says whether there was one.
    */
-  #focusAfterRemove(position: number): void {
-    const rows = this.#effectiveRows;
+  #focusRow(
+    rows: readonly HTMLElement[],
+    position: number,
+    focus: (stop: TabStopElement) => void = focusInView,
+  ): boolean {
     const ordered = [...rows.slice(position), ...rows.slice(0, position).reverse()];
     for (const row of ordered) {
       const [stop] = sequentialTabStops(row);
       if (stop) {
-        stop.focus();
-        return;
+        focus(stop);
+        return true;
       }
     }
-    if (this.hasAddTarget && isTabStop(this.addTarget)) {
-      this.addTarget.focus();
+    return false;
+  }
+
+  /** Focuses the add button, or the root via a temporary `tabindex`. */
+  #focusOutsideRows(focus: (stop: TabStopElement) => void = focusInView): void {
+    const add = this.#adds.resolve();
+    if (add && isTabStop(add)) {
+      focus(add);
       return;
     }
     this.#tabindex.lend(this.element);
-    this.element.focus();
+    focus(this.element);
   }
 
   /**
@@ -352,19 +437,23 @@ export class NestedFormController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #refresh(): void {
-    if (!this.hasListTarget) return;
+    if (!this.#list) return;
     const count = this.#effectiveRows.length;
     const atMin = count <= this.#safeMin;
     const atMax = this.#safeMax > 0 && count >= this.#safeMax;
     this.element.setAttribute("data-nested-count", String(count));
     this.#reflect("data-nested-at-max", atMax);
     this.#reflect("data-nested-at-min", atMin);
-    if (this.hasAddTarget) {
+    this.#adds.show((add) => {
       // The button's disabled is controller state only while a max exists;
       // without one there is nothing to derive and the authored value stands.
-      if (this.#safeMax > 0) this.#addDisabled.write(this.addTarget, atMax ? "" : null);
-      else this.#addDisabled.return(this.addTarget);
-    }
+      // Focus on it goes to the last row, as it does to the one the button has just added.
+      if (this.#safeMax > 0) {
+        const last = this.#effectiveRows.at(-1);
+        const leave = () => retreatFocus(add, last ? sequentialTabStops(last) : []);
+        this.#addDisabled.write(add, atMax ? "" : null, atMax ? leave : undefined);
+      } else this.#addDisabled.return(add);
+    });
     this.#published = { count, atMin, atMax };
   }
 
@@ -407,8 +496,8 @@ export class NestedFormController extends Controller<HTMLElement> {
     if (this.#warnedMissing) return;
     this.#warnedMissing = true;
     const missing = [
-      this.hasListTarget ? null : 'a "list" target',
-      this.hasTemplateTarget ? null : 'a "template" target',
+      this.#list ? null : 'a "list" target',
+      this.#template ? null : 'a "template" target',
     ]
       .filter((part): part is string => part !== null)
       .join(" and ");
@@ -437,28 +526,24 @@ export class NestedFormController extends Controller<HTMLElement> {
   }
 
   /**
-   * Direct child rows of the list whose own destroy flag is not set. Callers
-   * reach this only behind a list-presence gate (`add`, `#refresh`, and the
-   * click path through `#rowContaining`).
+   * Direct child rows of the list whose own destroy flag is not set; none without a list.
    */
   get #effectiveRows(): HTMLElement[] {
-    return (Array.from(this.listTarget.children) as HTMLElement[]).filter(
-      (row) => !this.#destroyed(row),
+    const flags = this.#destroyFlags.all;
+    return (Array.from(this.#list?.children ?? []) as HTMLElement[]).filter(
+      (row) => !this.#destroyed(row, flags),
     );
   }
 
   /** Whether `row` is flagged for destruction; the flag value is the truth source. */
-  #destroyed(row: HTMLElement): boolean {
-    const flag = this.#destroyFlagOf(row);
-    return flag !== null && DESTROYED_VALUES.has(flag.value);
+  #destroyed(row: HTMLElement, flags = this.#destroyFlags.all): boolean {
+    const flag = this.#destroyFlagOf(row, flags);
+    return flag !== undefined && DESTROYED_VALUES.has(flag.value);
   }
 
-  /** The row's own destroy flag, skipping flags owned by a nested inner form. */
-  #destroyFlagOf(row: HTMLElement): HTMLInputElement | null {
-    for (const flag of row.querySelectorAll<HTMLInputElement>(this.#destroyFlagSelector)) {
-      if (this.#ownerOf(flag) === this.element) return flag;
-    }
-    return null;
+  /** The row's own destroy flag among `flags`, which leave out those of a nested inner form. */
+  #destroyFlagOf(row: HTMLElement, flags = this.#destroyFlags.all): HTMLInputElement | undefined {
+    return flags.find((flag) => row.contains(flag));
   }
 
   /** The nearest nested-form root that owns `el`. */
@@ -468,9 +553,10 @@ export class NestedFormController extends Controller<HTMLElement> {
 
   /** The nearest ancestor of `el` that is a direct child of the list, else null. */
   #rowContaining(el: Element): HTMLElement | null {
-    if (!this.hasListTarget) return null;
+    const list = this.#list;
+    if (!list) return null;
     let node: Element | null = el;
-    while (node && node.parentElement !== this.listTarget) {
+    while (node && node.parentElement !== list) {
       node = node.parentElement;
     }
     return node as HTMLElement | null;

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TabindexLoan } from "../../src/utils/tabindex_loan";
+import { leaseHost } from "../helpers/lease_host";
+import { changedAttributes } from "../helpers/mutations";
+import { morphAttributes, morphElement } from "../helpers/turbo_morph";
 
 /**
  * Tests for {@link TabindexLoan}: the borrow guard (never overwrite an authored
@@ -590,6 +593,19 @@ describe("TabindexLoan records", () => {
     expect(element.getAttribute(RECORD)).toBe("0");
   });
 
+  it("takes over a recorded loan of its own value, not another its owner recorded", () => {
+    const element = document.createElement("div");
+    element.setAttribute("tabindex", "0");
+    element.setAttribute(RECORD, "0");
+
+    expect(new TabindexLoan("-1", OWNER).return(element)).toBe(false);
+    expect(element.getAttribute("tabindex")).toBe("0");
+    expect(element.getAttribute(RECORD)).toBe("0");
+
+    expect(new TabindexLoan("0", OWNER).return(element)).toBe(true);
+    expect(element.getAttributeNames()).toEqual([]);
+  });
+
   it("keeps a live loan through turbo:before-cache, which also fires on a page that stays", () => {
     const add = vi.spyOn(document, "addEventListener");
     const element = document.createElement("div");
@@ -600,8 +616,160 @@ describe("TabindexLoan records", () => {
     document.dispatchEvent(new Event("turbo:before-cache"));
 
     expect(element.getAttribute("tabindex")).toBe("0");
-    expect(add).not.toHaveBeenCalled();
+    expect(add.mock.calls.map(([type]) => type)).not.toContain("turbo:before-cache");
     add.mockRestore();
     loan.returnAll();
+  });
+});
+
+describe("TabindexLoan through a Turbo morph", () => {
+  const RECORD = "data-stimeo--probe-tabindex-loan";
+  let element: HTMLElement;
+
+  beforeEach(() => {
+    element = document.createElement("div");
+    element.id = "host";
+    document.body.append(element);
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("keeps a loan the server renders no tabindex over, and the focus it carries", async () => {
+    const loan = new TabindexLoan("-1", "stimeo--probe");
+    loan.lend(element);
+    element.focus();
+
+    const changed = await changedAttributes(element, () => morphAttributes(element));
+
+    expect(changed).toEqual([]);
+    expect(document.activeElement).toBe(element);
+    loan.return(element);
+    expect(element.getAttributeNames()).toEqual(["id"]);
+  });
+
+  it("keeps the loan shown over another, and hands down to that one", () => {
+    const lower = new TabindexLoan("-1", "stimeo--lower");
+    const upper = new TabindexLoan("0", "stimeo--upper");
+    lower.lend(element);
+    upper.lend(element);
+
+    morphAttributes(element);
+
+    expect(element.getAttribute("tabindex")).toBe("0");
+    upper.return(element);
+    expect(element.getAttribute("tabindex")).toBe("-1");
+    lower.return(element);
+    expect(element.getAttributeNames()).toEqual(["id"]);
+  });
+
+  it.each(["0", "-1"])(
+    "leaves a tabindex of %s the server came to render to its author",
+    (sent) => {
+      const loan = new TabindexLoan("-1", "stimeo--probe");
+      loan.lend(element);
+
+      morphAttributes(element, { tabindex: sent });
+      expect(element.getAttribute("tabindex")).toBe(sent);
+      expect(element.hasAttribute(RECORD)).toBe(false);
+      loan.return(element);
+
+      expect(element.getAttribute("tabindex")).toBe(sent);
+    },
+  );
+
+  it("takes a tabindex the page wrote over the loan off with the server's page", () => {
+    const loan = new TabindexLoan("-1", "stimeo--probe");
+    loan.lend(element);
+    element.setAttribute("tabindex", "0");
+
+    morphAttributes(element);
+
+    expect(element.hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("lends again after it returned a loan a morph had kept", () => {
+    const loan = new TabindexLoan("-1", "stimeo--probe");
+    loan.lend(element);
+    morphAttributes(element);
+    loan.return(element);
+    morphAttributes(element);
+    expect(element.hasAttribute("tabindex")).toBe(false);
+
+    loan.lend(element);
+
+    expect(element.getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("lets go of a loan a copy records that nobody has taken", () => {
+    new TabindexLoan("-1", "stimeo--probe").lend(element);
+    const copy = element.cloneNode(true) as HTMLElement;
+    element.replaceWith(copy);
+    const other = new TabindexLoan("-1", "stimeo--other");
+    other.lend(copy);
+    other.return(copy);
+    expect(copy.getAttribute("tabindex")).toBe("-1");
+
+    morphAttributes(copy);
+
+    expect(copy.hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("keeps its loan where the new element is a copy that shows one", () => {
+    const loan = new TabindexLoan("-1", "stimeo--probe");
+    loan.lend(element);
+    const copy = element.cloneNode(true) as HTMLElement;
+
+    morphElement(element, copy);
+    loan.return(element);
+
+    expect(element.getAttributeNames()).toEqual(["id"]);
+  });
+
+  describe("for a controller that disconnects without returning it", () => {
+    const lend = () => {
+      const host = leaseHost();
+      const loan = new TabindexLoan("-1", "stimeo--probe", { acrossMorphs: host });
+      loan.lend(element);
+      return { host, loan };
+    };
+
+    it("stays while the controller is connected, and goes with the next morph after", () => {
+      const { host, loan } = lend();
+      morphAttributes(element);
+      expect(element.getAttribute("tabindex")).toBe("-1");
+
+      host.leave();
+      expect(element.getAttribute("tabindex")).toBe("-1");
+      morphAttributes(element);
+
+      expect(element.getAttributeNames()).toEqual(["id"]);
+      loan.return(element);
+      expect(element.getAttributeNames()).toEqual(["id"]);
+    });
+
+    it("gives its place to the owner's next loan", () => {
+      const { host, loan } = lend();
+      host.leave();
+      const next = lend().loan;
+
+      loan.return(element);
+      expect(element.getAttribute("tabindex")).toBe("-1");
+      morphAttributes(element);
+      expect(element.getAttribute("tabindex")).toBe("-1");
+      next.return(element);
+
+      expect(element.getAttributeNames()).toEqual(["id"]);
+    });
+
+    it("is returned by the owner's next loan that only takes it back", () => {
+      const { host } = lend();
+      host.leave();
+
+      expect(new TabindexLoan("-1", "stimeo--probe").return(element)).toBe(true);
+
+      expect(element.getAttributeNames()).toEqual(["id"]);
+    });
   });
 });

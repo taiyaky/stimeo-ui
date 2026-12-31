@@ -442,6 +442,30 @@ const CONTROLLER_CONTRACT_SCHEMA: ToolOutputSchema = {
         required: ["opens", "whenTriggeredBy", "closedBy", "suggestion"],
       },
     },
+    expectedActions: {
+      type: "array",
+      description:
+        "Actions some element of the scope has to run, whichever element and event that is. " +
+        "The controller offers no other way to reach them, so leaving one unwired draws an " +
+        "unwired-action warning.",
+      items: {
+        type: "object",
+        properties: {
+          action: { type: "string", description: "Action method that has to be wired." },
+          reveals: {
+            type: "string",
+            description: "Target the action reveals; a control inside it cannot run the action.",
+          },
+          whenButtonIn: {
+            type: "array",
+            items: { type: "string" },
+            description: "The rule applies only where one of these targets holds a button.",
+          },
+          suggestion: { type: "string" },
+        },
+        required: ["action", "suggestion"],
+      },
+    },
     a11y: {
       type: "array",
       description: "Author-supplied ARIA the controller relies on but never sets itself.",
@@ -572,6 +596,38 @@ const CONTROLLER_CONTRACT_SCHEMA: ToolOutputSchema = {
           suggestion: { type: "string" },
         },
         required: ["target", "coController", "require", "suggestion"],
+      },
+    },
+    eventConflicts: {
+      type: "array",
+      description:
+        "Events of this controller that must not run the listed actions of another one while " +
+        "its values are set as described. Such wiring draws a composition-mismatch warning.",
+      items: {
+        type: "object",
+        properties: {
+          event: { type: "string", description: "Event name, without the identifier." },
+          runs: {
+            type: "object",
+            additionalProperties: STRING_ARRAY,
+            description: "Actions the event must not run, by receiving controller.",
+          },
+          when: VALUE_CONDITION_SCHEMA,
+          whenListed: {
+            type: "object",
+            description:
+              "JSON string-list value that names one of anyOf; a list that is absent or " +
+              "malformed counts as naming one.",
+            properties: { value: { type: "string" }, anyOf: STRING_ARRAY },
+            required: ["value", "anyOf"],
+          },
+          exceptInside: {
+            ...STRING_ARRAY,
+            description: "Targets of this controller inside which a receiver is no conflict.",
+          },
+          suggestion: { type: "string" },
+        },
+        required: ["event", "runs", "when", "whenListed", "exceptInside", "suggestion"],
       },
     },
     companions: {
@@ -764,7 +820,8 @@ export const TOOL_DESCRIPTORS: readonly ToolDescriptor[] = [
       "Statically check HTML or ERB source that uses Stimeo UI (stimeo--*) controllers — " +
       "the headless, accessible Stimulus UI component library for Rails. " +
       "Returns a CheckReport with diagnostics — unknown controllers/targets/values/action " +
-      "methods, missing required targets, missing or invalid author-supplied ARIA, " +
+      "methods, missing required targets, actions nothing wires, missing or invalid " +
+      "author-supplied ARIA, " +
       "keyboard-focusability prerequisites, incompatible interactive hosts, and misaligned " +
       "cross-controller composition values — each with a fix suggestion when available. " +
       "Call this to validate any Rails view, ERB template, or HTML you write or edit with " +

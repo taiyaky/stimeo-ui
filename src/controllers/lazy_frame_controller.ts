@@ -44,6 +44,13 @@ import { ListenerSet } from "../utils/listener_set";
  * is the mode that asked to keep re-fetching). An empty `url` arms nothing and is never
  * written to `src`. The `IntersectionObserver` and focus listener are released once loaded
  * (when `once`) and on `disconnect()` (Turbo navigation included).
+ *
+ * **A loaded frame stays loaded across a Turbo morph.** The server renders the page as it is
+ * before the load, so a morph would put the placeholder back and take `src` away. The frame
+ * is left out of a morph that renders it with the same `id` and `url`, its own attributes
+ * included. Another `url` is another content: the frame shows what the server rendered and
+ * waits for its turn again. Turbo itself reloads a frame with `refresh="morph"` as it
+ * refreshes the page.
  */
 export class LazyFrameController extends Controller<HTMLElement> {
   static override values = {
@@ -75,6 +82,19 @@ export class LazyFrameController extends Controller<HTMLElement> {
   readonly #onFocus = (): void => this.#load();
   /** The focus fallback, held from arming until the first load or the watch stops. */
   readonly #focusListeners = new ListenerSet();
+
+  /** Follows the morphs of the page. */
+  readonly #morphListeners = new ListenerSet();
+  readonly #onBeforeMorph = (event: Event): void => {
+    const { newElement } = (event as CustomEvent<{ newElement?: Element }>).detail;
+    if (event.target === this.element && this.#loaded && this.#isRenderedAgain(newElement)) {
+      event.preventDefault();
+    }
+  };
+  /** Waits for the next load where a morph took the last one off the frame. */
+  readonly #onMorph = (): void => {
+    if (this.#loaded && !this.element.hasAttribute("data-lazy-loaded")) this.#start();
+  };
 
   /**
    * Follows the held URL at runtime: one that arrives arms the frame, one that is
@@ -116,18 +136,35 @@ export class LazyFrameController extends Controller<HTMLElement> {
   }
 
   override connect(): void {
+    this.#connected = true;
+    this.#morphListeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
+    this.#morphListeners.add(this.element, "turbo:morph-element", this.#onMorph);
+    this.#start();
+  }
+
+  /** Begins from what the frame shows: loaded or yet to load. */
+  #start(): void {
     // `data-lazy-loaded` is the truth source across a cache restore, and `once`
     // decides whether a restored frame still has anything to watch for.
     this.#loaded = this.element.hasAttribute("data-lazy-loaded");
     this.#inside = null;
-    this.#connected = true;
     if (this.#loaded && this.onceValue) return;
     this.#arm();
   }
 
   override disconnect(): void {
     this.#connected = false;
+    this.#morphListeners.dispose();
     this.#stopObserving();
+  }
+
+  /** Whether the server renders this frame, still in this controller's hands, for the same URL. */
+  #isRenderedAgain(rendered: Element | undefined): boolean {
+    const url = `data-${this.identifier}-url-value`;
+    return (
+      rendered?.matches(`[data-controller~="${this.identifier}"]`) === true &&
+      ["id", url].every((name) => rendered.getAttribute(name) === this.element.getAttribute(name))
+    );
   }
 
   /** Attaches the triggers that still have a job to do. */

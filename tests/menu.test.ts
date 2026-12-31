@@ -486,10 +486,9 @@ describe("MenuController", () => {
       copy.setAttribute("aria-expanded", "false");
       return copy;
     };
-    /** A server-rendered copy of the menu with `hidden` as given and items of its own. */
+    /** A server-rendered copy of the menu with `hidden` as given: the same item by its id. */
     const staleMenu = (hidden: boolean): HTMLElement => {
       const copy = menu().cloneNode(true) as HTMLElement;
-      copy.id = "menu-successor";
       copy.hidden = hidden;
       return copy;
     };

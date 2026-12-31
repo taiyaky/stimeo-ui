@@ -1,10 +1,14 @@
 import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
 import { ownerIndex } from "../utils/event_owner";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { StylePropertyLease } from "../utils/style_property_lease";
 import { TabindexLoan } from "../utils/tabindex_loan";
 
 /** Value defaults, reused when a declaration cannot be read as a percentage. */
@@ -13,11 +17,14 @@ const DEFAULT_MAX = 100;
 const DEFAULT_VALUE = 50;
 const DEFAULT_STEP = 1;
 
+/** The custom property that carries the position. */
+const FRACTION = "--stimeo--resizable-fraction";
+
 /**
  * Headless, highly accessible Window Splitter / Resizable panes logic.
  *
  * Markup contract (identifier: `stimeo--resizable`):
- *   <div data-controller="stimeo--resizable"
+ *   <div id="editor-split" data-controller="stimeo--resizable"
  *        data-stimeo--resizable-min-value="20"
  *        data-stimeo--resizable-max-value="80"
  *        data-stimeo--resizable-step-value="1"
@@ -64,10 +71,16 @@ const DEFAULT_STEP = 1;
  * without moving, a drag released where it started. When a Value the page
  * changes at runtime — a Turbo morph or application code — moves the position,
  * `reconcile` reports it once per batch with the same detail, so a consumer can
- * tell its user's move from the page's. Connecting reports neither. The
- * position last confirmed is the one connecting published, moved by each
- * `change` and `reconcile`; the positions a drag paints on the way do not move
- * it.
+ * tell its user's move from the page's. Connecting reports neither, except a
+ * position that a morph changed as it moved the splitter. The position last
+ * confirmed is the one connecting published, or the one before where a morph
+ * moved the splitter, moved by each `change` and `reconcile`; the positions a
+ * drag paints on the way do not move it.
+ *
+ * **A Turbo morph leaves the position where the user moved it**, and a drag going, where the
+ * element keeps an authored `id` or `data-value`, every present key matches, and the server renders
+ * the same `value`. The panes and separator need no keys. A `value` the server changed is the
+ * page's move, and so is the server's on an element with neither identity key.
  *
  * `aria-orientation` is the author's, and its absence means `horizontal` — the
  * value ARIA gives a separator that does not say. Reading any other default here
@@ -94,13 +107,9 @@ export class ResizableController extends Controller<HTMLElement> {
   static actions = ["onKeydown", "onPointerDown", "toggle"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly primaryTarget: HTMLElement;
-  declare readonly secondaryTarget: HTMLElement;
-  declare readonly separatorTarget: HTMLElement;
+  declare readonly primaryTargets: HTMLElement[];
+  declare readonly secondaryTargets: HTMLElement[];
   declare readonly separatorTargets: HTMLElement[];
-  declare readonly hasPrimaryTarget: boolean;
-  declare readonly hasSecondaryTarget: boolean;
-  declare readonly hasSeparatorTarget: boolean;
 
   declare minValue: number;
   declare maxValue: number;
@@ -117,9 +126,9 @@ export class ResizableController extends Controller<HTMLElement> {
   #painted = DEFAULT_VALUE;
 
   /**
-   * The position last confirmed: the one connecting published, then moved by
-   * each `change` and `reconcile`. A drag moves the painted position step by
-   * step and this one only when it ends.
+   * The position last confirmed: the one connecting published, unless a morph
+   * moved the splitter, then moved by each `change` and `reconcile`. A drag moves
+   * the painted position step by step and this one only when it ends.
    */
   #confirmed = DEFAULT_VALUE;
 
@@ -133,6 +142,31 @@ export class ResizableController extends Controller<HTMLElement> {
     readonly abort: AbortController;
   } | null = null;
 
+  /** The panes `F6` moves the focus between. */
+  readonly #primaries = new HeldTarget(this, "primary", () => this.primaryTargets);
+  readonly #secondaries = new HeldTarget(this, "secondary", () => this.secondaryTargets);
+
+  /** The separator that shows the position, and the earlier ones still held. */
+  readonly #separators = new HeldTarget(
+    this,
+    "separator",
+    () => this.separatorTargets,
+    (separator) => {
+      for (const lease of [this.#now, this.#min, this.#max]) lease.return(separator);
+    },
+  );
+
+  /** Owns the `value` Value the user's moves write. */
+  readonly #moved = new AttributeLease<HTMLElement>(`data-${this.identifier}-value-value`, this);
+  /** Owns the `data-dragging` of the drag in progress. */
+  readonly #dragging = new AttributeLease<HTMLElement>("data-dragging", this);
+  /** Owns the fraction consumer CSS multiplies a pane by. */
+  readonly #fraction = new StylePropertyLease(FRACTION, this);
+  /** Own what the separator says of the position and its range. */
+  readonly #now = new AttributeLease<HTMLElement>("aria-valuenow", this);
+  readonly #min = new AttributeLease<HTMLElement>("aria-valuemin", this);
+  readonly #max = new AttributeLease<HTMLElement>("aria-valuemax", this);
+
   /** `tabindex` lent to a pane so `F6` can put focus on it; panes carry none. */
   readonly #paneTabindex = new TabindexLoan("-1", this.identifier);
 
@@ -140,17 +174,21 @@ export class ResizableController extends Controller<HTMLElement> {
   readonly #listeners = new ListenerSet();
 
   /** Folds the range and position inputs of one morph batch into a single paint. */
-  readonly #repaint = new MorphRenderWatcher(() => this.#render());
+  readonly #repaint = new MorphRenderWatcher(() => this.#render(), { acrossMoves: true });
 
   override connect(): void {
     this.#paneTabindex.reclaimWithin(this.element);
+    for (const held of [this.#primaries, this.#secondaries, this.#separators]) held.connect();
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
     // Stimulus fires the value callbacks before connect, where the coalescer
     // ignores them, so the first paint has to be asked for directly. The
     // position it publishes is taken as reported first, so connecting reports
-    // nothing.
-    this.#confirmed = this.#position;
-    this.#render();
+    // nothing. As a morph moves the splitter, both are left to the pass it resumes.
+    if (!isResuming) {
+      this.#confirmed = this.#position;
+      this.#render();
+    }
     // Bound on the root rather than the panes so the cycle continues once focus
     // has left the separator — the panes hold consumer markup and the next F6
     // arrives from inside one of them.
@@ -163,6 +201,11 @@ export class ResizableController extends Controller<HTMLElement> {
     this.#listeners.dispose();
     this.#repaint.disconnect();
     this.#paneTabindex.returnAll();
+    // What leaves the document keeps the position, for when the user comes back to it.
+    if (this.element.isConnected && DetachGate.isDetached(this)) {
+      this.#moved.return(this.element);
+      this.#fraction.return(this.element);
+    }
   }
 
   /** Moves focus to the next pane on `F6`, wrapping; entering at the first one. */
@@ -178,10 +221,9 @@ export class ResizableController extends Controller<HTMLElement> {
     // OS's (Ctrl+F6 cycles frames in several browsers).
     if (hasModifierChord(event)) return;
 
-    const panes: HTMLElement[] = [];
-    if (this.hasPrimaryTarget) panes.push(this.primaryTarget);
-    if (this.hasSecondaryTarget) panes.push(this.secondaryTarget);
-
+    const panes = [this.#primaries.resolve(), this.#secondaries.resolve()].filter(
+      (pane) => pane !== null,
+    );
     const current = ownerIndex(panes, event.target);
     // With no panes the modulo is NaN and the read is undefined, which is the
     // same "nowhere to go" this guard answers for a cycle that has ends.
@@ -208,6 +250,26 @@ export class ResizableController extends Controller<HTMLElement> {
     this.#repaint.schedule();
   }
 
+  /** Takes hold of the first pane when it arrives. */
+  primaryTargetConnected(): void {
+    this.#primaries.resolve();
+  }
+
+  /** Lets go of a first pane that no longer resolves as the target. */
+  primaryTargetDisconnected(pane: HTMLElement): void {
+    this.#primaries.depart(pane);
+  }
+
+  /** Takes hold of the second pane when it arrives. */
+  secondaryTargetConnected(): void {
+    this.#secondaries.resolve();
+  }
+
+  /** Lets go of a second pane that no longer resolves as the target. */
+  secondaryTargetDisconnected(pane: HTMLElement): void {
+    this.#secondaries.depart(pane);
+  }
+
   /** Re-publishes range and position onto a separator swapped in after connect. */
   separatorTargetConnected(): void {
     this.#repaint.schedule();
@@ -219,6 +281,7 @@ export class ResizableController extends Controller<HTMLElement> {
    * only moved inside the element, and its drag goes on.
    */
   separatorTargetDisconnected(separator: HTMLElement): void {
+    this.#separators.depart(separator);
     if (this.#drag?.separator === separator && !this.separatorTargets.includes(separator)) {
       this.#endDrag();
     }
@@ -234,19 +297,19 @@ export class ResizableController extends Controller<HTMLElement> {
    *   ends, before the next drag starts, and on disconnect.
    */
   onPointerDown(event: PointerEvent): void {
-    if (!this.hasSeparatorTarget || event.button !== 0) return;
+    const first = this.#separators.resolve();
+    if (!first || event.button !== 0) return;
 
     event.preventDefault();
 
-    const separators = this.separatorTargets;
-    const separator = separators[ownerIndex(separators, event.target)] ?? this.separatorTarget;
+    const separator = this.#separators.ownerOf(event.target) ?? first;
     separator.setPointerCapture(event.pointerId);
     // preventDefault() above suppresses the implicit focus, so move focus
     // explicitly — otherwise keyboard (arrow) adjustments never reach the
     // separator after a pointer interaction (WCAG 2.1.1).
     separator.focus();
 
-    this.element.setAttribute("data-dragging", "true");
+    this.#dragging.write(this.element, "true");
 
     this.#drag?.abort.abort();
     const abort = new AbortController();
@@ -260,7 +323,7 @@ export class ResizableController extends Controller<HTMLElement> {
   onKeydown(event: KeyboardEvent): void {
     if (isReservedArrowChord(event)) return;
     if ((event.key === "Home" || event.key === "End") && hasModifierChord(event)) return;
-    if (!this.hasSeparatorTarget) return;
+    if (!this.#separators.resolve()) return;
 
     const { min, max } = this.#range;
     const isVertical = this.#isVertical;
@@ -334,7 +397,7 @@ export class ResizableController extends Controller<HTMLElement> {
   }
 
   readonly #onPointerMove = (event: PointerEvent): void => {
-    if (!this.hasSeparatorTarget) return;
+    if (!this.element.contains(this.#separators.resolve())) return;
 
     const rect = this.element.getBoundingClientRect();
     const raw = this.#isVertical
@@ -359,7 +422,7 @@ export class ResizableController extends Controller<HTMLElement> {
    * mid-drag cannot strand the hook or the listeners.
    */
   #endDrag(): void {
-    this.element.removeAttribute("data-dragging");
+    this.#showNoDrag();
     const drag = this.#drag;
     this.#drag = null;
     if (!drag) return;
@@ -386,7 +449,7 @@ export class ResizableController extends Controller<HTMLElement> {
   #move(raw: number): void {
     const { min, max } = this.#range;
     const position = Math.max(min, Math.min(raw, max));
-    this.valueValue = position;
+    this.#moved.write(this.element, String(position));
     this.#painted = position;
     this.#paint();
   }
@@ -400,6 +463,10 @@ export class ResizableController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #render(): void {
+    // Where another position took the user's place, there is none to go back to.
+    if (this.#moved.displaced(this.element) || this.#moved.isOther(this.element)) {
+      this.#valueBeforeCollapse = null;
+    }
     this.#paint();
     const position = this.#position;
     if (position === this.#painted) return;
@@ -414,18 +481,24 @@ export class ResizableController extends Controller<HTMLElement> {
    * the range assistive tech reads off the separator.
    */
   #paint(): void {
-    if (this.#drag) this.element.setAttribute("data-dragging", "true");
-    else this.element.removeAttribute("data-dragging");
+    if (this.#drag) this.#dragging.write(this.element, "true");
+    else this.#showNoDrag();
     const { min, max } = this.#range;
     const position = this.#position;
 
-    this.element.style.setProperty("--stimeo--resizable-fraction", String(position / 100));
+    this.#fraction.write(this.element, String(position / 100));
 
-    if (this.hasSeparatorTarget) {
-      this.separatorTarget.setAttribute("aria-valuenow", String(position));
-      this.separatorTarget.setAttribute("aria-valuemin", String(min));
-      this.separatorTarget.setAttribute("aria-valuemax", String(max));
-    }
+    this.#separators.show((separator) => {
+      this.#now.write(separator, String(position));
+      this.#min.write(separator, String(min));
+      this.#max.write(separator, String(max));
+    });
+  }
+
+  /** Takes `data-dragging` off, also one nobody here wrote: it says that a drag is under way. */
+  #showNoDrag(): void {
+    this.#dragging.return(this.element);
+    this.element.removeAttribute("data-dragging");
   }
 
   /**
@@ -468,10 +541,7 @@ export class ResizableController extends Controller<HTMLElement> {
 
   /** Whether the divider runs vertically; a separator that does not say is horizontal. */
   get #isVertical(): boolean {
-    return (
-      this.hasSeparatorTarget &&
-      this.separatorTarget.getAttribute("aria-orientation") === "vertical"
-    );
+    return this.#separators.resolve()?.getAttribute("aria-orientation") === "vertical";
   }
   /** Current `min` declaration resolved against its numeric contract. */
   get #safeMin(): number {

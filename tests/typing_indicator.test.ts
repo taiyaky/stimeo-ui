@@ -4,9 +4,11 @@ import type { CableSubscriptionMixin } from "../src/cable/consumer";
 import { setCableConsumer } from "../src/cable/consumer";
 import { TypingIndicatorController } from "../src/cable/typing_indicator_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { listens, says } from "./helpers/cable";
 import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { delay } from "./helpers/timing";
 
 /**
@@ -255,11 +257,13 @@ describe("TypingIndicatorController", () => {
       expect(root().hasAttribute("data-typing")).toBe(false);
     });
 
-    it("joins multiple typers and counts them", async () => {
-      await mount();
-      receive("Bob");
+    it("lists the typers in arrival order in the English fallback copy", async () => {
+      await mount(`<section lang="en-US">${fixture}</section>`);
       receive("Carol");
-      expect(status().textContent).toBe("Bob, Carol are typing…");
+      receive("Bob");
+      expect(status().textContent).toBe("Carol and Bob are typing…");
+      receive("Dana");
+      expect(status().textContent).toBe("Carol, Bob, and Dana are typing…");
     });
 
     it("clears a typer after timeout ms of silence, keeping the rest", async () => {
@@ -285,13 +289,13 @@ describe("TypingIndicatorController", () => {
     });
 
     it("localizes the copy via data-one / data-many templates", async () => {
-      await mount();
-      status().setAttribute("data-one", "{name} が入力中…");
-      status().setAttribute("data-many", "{count} 人（{names}）が入力中…");
+      await mount(`<div lang="en"><section lang="ja">${fixture}</section></div>`);
+      status().setAttribute("data-one", "「{name}」が入力中…");
+      status().setAttribute("data-many", "{count}人（{names}）が入力中…");
       receive("Bob");
-      expect(status().textContent).toBe("Bob が入力中…");
+      expect(status().textContent).toBe("「Bob」が入力中…");
       receive("Carol");
-      expect(status().textContent).toBe("2 人（Bob, Carol）が入力中…");
+      expect(status().textContent).toBe("2人（Bob、Carol）が入力中…");
     });
 
     it("dispatches change with the typer names on add and clear", async () => {
@@ -360,11 +364,11 @@ describe("TypingIndicatorController", () => {
     });
 
     it("does not re-substitute a name that contains a token", async () => {
-      await mount();
+      await mount(`<section lang="en">${fixture}</section>`);
       status().setAttribute("data-many", "{names} ({count})");
       receive("{count}");
       receive("Bob");
-      expect(status().textContent).toBe("{count}, Bob (2)");
+      expect(status().textContent).toBe("{count} and Bob (2)");
     });
 
     it("leaves a placeholder it has no value for as authored", async () => {
@@ -634,10 +638,11 @@ describe("TypingIndicatorController", () => {
     it("keeps the hook when its only status target leaves", async () => {
       await mount();
       receive("Bob");
-      status().remove();
+      const slot = status();
+      slot.remove();
       await vi.advanceTimersByTimeAsync(20);
 
-      expect(() => controller()?.statusTargetDisconnected()).not.toThrow();
+      expect(() => controller()?.statusTargetDisconnected(slot)).not.toThrow();
       expect(root().getAttribute("data-typing")).toBe("true");
     });
 
@@ -650,7 +655,7 @@ describe("TypingIndicatorController", () => {
       // delivers after `disconnect()` must leave it and the cleared hook alone.
       status().textContent = "Written by the page";
 
-      instance.statusTargetDisconnected();
+      instance.statusTargetDisconnected(status());
       instance.statusTargetConnected();
 
       expect(status().textContent).toBe("Written by the page");
@@ -737,12 +742,36 @@ describe("TypingIndicatorController", () => {
     });
 
     it("sends one announcement for a burst of arrivals", async () => {
-      await mount(announcing(`${ONE} ${MANY}`));
+      await mount(announcing(`lang="en" ${ONE} ${MANY}`));
       const messages = await announcements(() => {
         receive("Bob");
         receive("Carol");
       });
-      expect(messages).toEqual(["2 people are typing: Bob, Carol"]);
+      expect(messages).toEqual(["2 people are typing: Bob and Carol"]);
+    });
+
+    it("announces the inherited Japanese list without a visible status target", async () => {
+      const markup = announcing(
+        'data-stimeo--typing-indicator-announce-many-text-value="{count}人（{names}）"',
+      );
+      await mount(`<div lang="en"><section lang="ja">${markup}</section></div>`);
+      status().remove();
+      const messages = await announcements(() => {
+        receive("乙{count}");
+        receive("太郎 $&");
+        receive("葵");
+      });
+      expect(messages).toEqual(["3人（乙{count}、太郎 $&、葵）"]);
+    });
+
+    it("falls back to an English list for a malformed language tag", async () => {
+      await mount(announcing(`lang="bad_tag" ${MANY}`));
+      const messages = await announcements(() => {
+        receive("Bob");
+        receive("Carol");
+      });
+      expect(status().textContent).toBe("Bob and Carol are typing…");
+      expect(messages).toEqual(["2 people are typing: Bob and Carol"]);
     });
 
     it("announces nothing when the wording is not declared", async () => {
@@ -1105,4 +1134,33 @@ describe("TypingIndicatorController", () => {
       expect(log).toEqual(["0:unsubscribe"]);
     });
   });
+});
+
+/** What TypingIndicatorController writes, or reads, while the token of one of its targets is briefly away. */
+describe("TypingIndicatorController with a target that is briefly not one", () => {
+  let typers = 0;
+  /** Someone new starts typing, which changes the text every time. */
+  const joins = () => says({ name: `Typer ${++typers}` })();
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "typing-indicator",
+      TypingIndicatorController,
+      (part) => `<p ${part("status")}></p>`,
+      'data-stimeo--typing-indicator-channel-value="Room"',
+      {
+        status: {
+          setup: () => {
+            typers = 0;
+            listens();
+          },
+          open: joins,
+          close: joins,
+          attributes: [".textContent"],
+          former: "authored",
+          kept: true,
+        },
+      },
+    ),
+  ]);
 });

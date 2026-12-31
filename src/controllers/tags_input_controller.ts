@@ -1,16 +1,21 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
 import { isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
-import { AttributeLease } from "../utils/attribute_lease";
 import { ChipRow } from "../utils/chip_row";
 import { CompositionTracker } from "../utils/composition_tracker";
 import { matchingPart, writeLabel } from "../utils/element_part";
-import { commitField, writeFields } from "../utils/field_mirror";
+import { ExitCover } from "../utils/exit_cover";
+import { commitField, mirrorValues } from "../utils/field_mirror";
+import { FocusedPart } from "../utils/focused_part";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { dismissWithin } from "../utils/retreat_focus";
 import { TemplateRow } from "../utils/template_row";
+import { TextDraft } from "../utils/text_draft";
 
 /**
  * Headless, accessible free-input tags / chips field.
@@ -73,6 +78,10 @@ import { TemplateRow } from "../utils/template_row";
  * one; focus in a row becoming inert moves to the input first. A row's authored
  * inert value is returned when it becomes current or leaves the target scope.
  * Hidden state and ARIA on later rows are left with the page.
+ *
+ * The tags are form values, so a Turbo morph shows the server's, and focus in a chip
+ * the server left out goes to the input. The text being typed is a draft. Keeping it requires an
+ * authored `id` or `data-value` on the input, with every present key matching.
  */
 export class TagsInputController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -98,18 +107,13 @@ export class TagsInputController extends Controller<HTMLElement> {
   static actions = ["onKeydown"] as const;
   static events = ["change", "reconcile", "reject"] as const;
 
-  declare readonly inputTarget: HTMLInputElement;
-  declare readonly tagsTarget: HTMLElement;
+  declare readonly inputTargets: HTMLInputElement[];
   declare readonly tagsTargets: HTMLElement[];
   declare readonly tagTargets: HTMLElement[];
-  declare readonly tagTemplateTarget: HTMLTemplateElement;
+  declare readonly tagTemplateTargets: HTMLTemplateElement[];
   declare readonly labelTargets: HTMLElement[];
   declare readonly removeTargets: HTMLButtonElement[];
-  declare readonly fieldsTarget: HTMLElement;
-  declare readonly hasFieldsTarget: boolean;
-  declare readonly hasTagTemplateTarget: boolean;
-  declare readonly hasInputTarget: boolean;
-  declare readonly hasTagsTarget: boolean;
+  declare readonly fieldsTargets: HTMLElement[];
 
   declare delimiterValue: string;
   declare maxValue: number;
@@ -131,9 +135,24 @@ export class TagsInputController extends Controller<HTMLElement> {
     noun: "chip template",
   });
   /** Collapses one target/Value mutation batch into one final-DOM repair pass. */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileTags());
-  /** Borrows inert while a tags container stands behind the current row. */
-  readonly #rowInert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileTags(), { acrossMoves: true });
+  /** Keeps each tags container behind the current one out of use. */
+  readonly #rowCover = new ExitCover(this.identifier);
+  /** The row the chips are in. */
+  readonly #tagsRows = new HeldTarget(
+    this,
+    "tags",
+    () => this.tagsTargets,
+    (row) => this.#rowCover.release(row),
+  );
+  readonly #tags = new HeldTargets(this, "tag", () => this.tagTargets);
+  /** The input a tag is typed into and the template a chip is made from. */
+  readonly #inputs = new HeldTarget(this, "input", () => this.inputTargets);
+  readonly #templates = new HeldTarget(this, "tagTemplate", () => this.tagTemplateTargets);
+  /** The text of the tag being typed. */
+  readonly #draft = new TextDraft(() => this.inputTargets);
+  /** The container that submits the tags, and the earlier ones still held. */
+  readonly #fieldSets = new HeldTarget(this, "fields", () => this.fieldsTargets);
   readonly #chipRow = new ChipRow({
     getDirectionElement: () => this.#chipDirectionElement,
     getItems: () => this.#chips,
@@ -144,33 +163,75 @@ export class TagsInputController extends Controller<HTMLElement> {
   });
   /** Owns IME lifecycle state for commit-key guarding. */
   readonly #composition = new CompositionTracker();
+  /** Whether the controller is between `connect()` and `disconnect()`. */
+  #connected = false;
+
+  /** Sends the focus of a chip a morph took to the input. */
+  readonly #focusedChip = new FocusedPart(
+    () => this.#chips,
+    () => this.#focusInput(true),
+  );
 
   /** Wires tag-list keyboard navigation and removal, and seeds the single Tab stop. */
   override connect(): void {
+    this.#connected = true;
     this.#rows.connect();
-    if (this.hasInputTarget) this.#composition.observe(this.inputTarget);
+    for (const held of [
+      this.#tagsRows,
+      this.#tags,
+      this.#inputs,
+      this.#templates,
+      this.#fieldSets,
+    ]) {
+      held.connect();
+    }
+    dismissWithin(this.#rowsBehind);
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
+    const input = this.#inputs.current;
+    if (input) this.#composition.observe(input);
     this.#settleTagsRows();
     const tags = this.#values;
     this.#syncState(tags);
-    this.#tagValues = tags;
+    // As a morph moves the input, the pass it resumes compares with the tags before.
+    if (!this.#reconcile.isResuming(this.element)) this.#tagValues = tags;
     this.#reconcile.observe(this.element);
+    this.#draft.observe(this.element);
+    this.#focusedChip.observe(this.element);
+    this.#coverRowsBehind();
   }
 
   /** Releases the delegated listeners so no handler outlives the element. */
   override disconnect(): void {
+    this.#connected = false;
     this.#reconcile.disconnect();
+    this.#draft.disconnect();
+    this.#focusedChip.disconnect();
     this.#composition.disconnect();
     this.#chipRow.disconnect();
+    this.#rowCover.handOver();
   }
 
   /** Tracks an input added initially or after connect. */
   inputTargetConnected(input: HTMLInputElement): void {
+    this.#inputs.resolve();
     this.#composition.observe(input);
   }
 
   /** Removes composition listeners when the active input is replaced or removed. */
   inputTargetDisconnected(input: HTMLInputElement): void {
     this.#composition.unobserve(input);
+    this.#inputs.depart(input);
+  }
+
+  /** Takes hold of the template a chip is made from when it arrives. */
+  tagTemplateTargetConnected(): void {
+    this.#templates.resolve();
+  }
+
+  /** Lets go of a template that no longer resolves as the target. */
+  tagTemplateTargetDisconnected(template: HTMLTemplateElement): void {
+    this.#templates.depart(template);
   }
 
   /** Rebinds delegation and derived state when the tags container is replaced. */
@@ -180,9 +241,7 @@ export class TagsInputController extends Controller<HTMLElement> {
 
   /** Releases only the row that disconnected, leaving a newer target intact. */
   tagsTargetDisconnected(tags: HTMLElement): void {
-    if (!this.scope.containsElement(tags) || !this.tagsTargets.includes(tags)) {
-      this.#rowInert.return(tags);
-    }
+    this.#tagsRows.depart(tags);
     this.#chipRow.disconnect(tags);
     this.#reconcile.schedule();
   }
@@ -193,7 +252,8 @@ export class TagsInputController extends Controller<HTMLElement> {
   }
 
   /** Reconciles a tag removed by Turbo, a server render, or another controller. */
-  tagTargetDisconnected(_tag: HTMLElement): void {
+  tagTargetDisconnected(tag: HTMLElement): void {
+    this.#tags.depart(tag);
     this.#reconcile.schedule();
   }
 
@@ -203,7 +263,8 @@ export class TagsInputController extends Controller<HTMLElement> {
   }
 
   /** Brings the fields target that stays to the current tags when an earlier one leaves. */
-  fieldsTargetDisconnected(): void {
+  fieldsTargetDisconnected(fields: HTMLElement): void {
+    this.#fieldSets.depart(fields);
     this.#reconcile.schedule();
   }
 
@@ -228,7 +289,8 @@ export class TagsInputController extends Controller<HTMLElement> {
     // or reach into the chips — composition depends on this yield.
     if (event.defaultPrevented) return;
     if (isReservedArrowChord(event)) return;
-    if (!this.hasInputTarget) return;
+    const input = this.#input;
+    if (!input) return;
     // Ignore keys fired during IME composition: the `Enter` that confirms a
     // candidate (and arrows that move within it) must not commit/navigate the
     // chip list. Controller-owned lifecycle state covers confirming events that
@@ -236,10 +298,10 @@ export class TagsInputController extends Controller<HTMLElement> {
     if (this.#composition.isComposing(event)) return;
     if (event.key === "Enter" || event.key === this.delimiterValue) {
       event.preventDefault();
-      this.#commitInput();
+      this.#commitInput(input);
       return;
     }
-    if (event.key === "Backspace" && this.inputTarget.value === "") {
+    if (event.key === "Backspace" && input.value === "") {
       const last = this.#chipRow.lastIndex;
       if (last >= 0) {
         event.preventDefault();
@@ -250,7 +312,7 @@ export class TagsInputController extends Controller<HTMLElement> {
     // The tags container defines the same logical boundary as its chip buttons.
     if (
       logicalArrowKey(event.key, this.#chipDirectionElement) === "ArrowLeft" &&
-      this.inputTarget.value === ""
+      input.value === ""
     ) {
       if (this.#chipRow.length > 0) {
         event.preventDefault();
@@ -264,8 +326,8 @@ export class TagsInputController extends Controller<HTMLElement> {
    *
    * @stimeoRuntimeOnly `max` and `allowDuplicates` decide whether this one entry is taken.
    */
-  #commitInput(): void {
-    const value = this.inputTarget.value.trim();
+  #commitInput(input: HTMLInputElement): void {
+    const value = input.value.trim();
     if (value === "") {
       this.#reject(value, "empty");
       return;
@@ -279,7 +341,8 @@ export class TagsInputController extends Controller<HTMLElement> {
       return;
     }
     if (!this.#appendTag(value)) return;
-    this.inputTarget.value = "";
+    input.value = "";
+    this.#draft.settle();
     const tags = this.#values;
     this.#publishTags(tags, true, value);
   }
@@ -292,96 +355,120 @@ export class TagsInputController extends Controller<HTMLElement> {
    * row reports why on the console once per connection.
    */
   #appendTag(value: string): boolean {
-    if (!this.hasTagsTarget) return false;
-    if (!this.hasTagTemplateTarget) {
+    const chips = this.#tagsRow;
+    if (!chips) return false;
+    const template = this.#templates.resolve();
+    if (!template) {
       this.#rows.report('a "tagTemplate" target');
       return false;
     }
-    const row = this.#rows.instantiate(this.tagTemplateTarget, { label: value, value });
+    const row = this.#rows.instantiate(template, { label: value, value });
     if (!row) return false;
     row.root.dataset.value = value;
     writeLabel(row.slots.label, value);
     // Chip buttons are a single Tab stop the roving helper hands out.
     row.button.tabIndex = -1;
-    this.tagsTarget.appendChild(row.root);
+    chips.appendChild(row.root);
     return true;
   }
 
-  /** Removes the tag at `index`, then applies the interaction-origin focus policy. */
+  /**
+   * Closes the modals open inside the tag at `index`, moves focus where the interaction asks,
+   * and removes the tag.
+   */
   #removeAt(index: number, focus: "neighbor" | "input" = "neighbor"): void {
     const tag = this.#chips[index];
     if (!tag) return;
+    dismissWithin([tag]);
+    // A listener of a modal closed there can remove tags, this one included.
+    const at = this.#chips.indexOf(tag);
+    if (at === -1) return;
+    if (focus === "neighbor" && !this.#chipRow.focusBeside(at)) this.#focusInput();
     const value = tag.dataset.value ?? "";
     tag.remove();
     const tags = this.#values;
-    const afterFocus = focus === "neighbor" && tags.length === 0 && this.hasInputTarget;
+    const afterFocus = focus === "neighbor" && tags.length === 0 && this.#input !== null;
     if (!this.#publishTags(tags, false, value, afterFocus)) return;
-    if (focus === "input") {
-      this.#focusInput();
-      return;
-    }
-    if (!this.#chipRow.focusAfterRemoval(index)) this.#focusInput();
+    if (focus === "input") this.#focusInput();
   }
 
   /** The chips in the first container, or the declared chips while no row exists. */
   get #chips(): HTMLElement[] {
-    if (!this.hasTagsTarget) return this.tagTargets;
-    const row = this.tagsTarget;
-    const selector = this.#rows.selector("tags");
-    return this.tagTargets.filter((tag) => tag.closest(selector) === row);
+    const row = this.#tagsRow;
+    return this.#tags.all.filter((tag) => !row || row.contains(tag));
   }
 
-  /** Settles one interactive row, returning its inert before binding chip interaction. */
+  /** Settles one interactive row, releasing it before binding chip interaction. */
   #settleTagsRows(): void {
-    const [current, ...behind] = this.tagsTargets;
-    if (!current) {
-      this.#chipRow.disconnect();
-      return;
-    }
-    this.#rowInert.return(current);
+    const current = this.#tagsRow;
+    if (!current) return;
+    this.#rowCover.release(current);
     this.#chipRow.connect(current);
-    for (const row of behind) {
+  }
+
+  /**
+   * Covers every row behind the current one once focus has left it for the input. It is the last
+   * step of `connect()`: a listener of that focus move can turn the controller off.
+   */
+  #coverRowsBehind(): void {
+    for (const row of this.#rowsBehind) {
       if (row.contains(document.activeElement)) this.#focusInput();
-      this.#rowInert.write(row, "");
+      if (!this.#connected) return;
+      this.#rowCover.cover(row);
     }
   }
 
   /** Current tags container, or the root while the target is absent. */
   get #chipDirectionElement(): HTMLElement {
-    return this.hasTagsTarget ? this.tagsTarget : this.element;
+    return this.#tagsRow ?? this.element;
+  }
+
+  /** The row that is first, or the current one while none resolves. */
+  get #tagsRow(): HTMLElement | null {
+    return this.#tagsRows.resolve();
+  }
+
+  /** The rows behind the current one. */
+  get #rowsBehind(): HTMLElement[] {
+    const current = this.#tagsRow;
+    return this.tagsTargets.filter((row) => row !== current);
+  }
+
+  /** The input that is first, or the current one while none resolves. */
+  get #input(): HTMLInputElement | null {
+    return this.#inputs.resolve();
   }
 
   /** Moves focus to the current input when one exists. */
-  #focusInput(): void {
-    if (this.hasInputTarget) this.inputTarget.focus();
+  #focusInput(preventScroll = false): void {
+    this.#input?.focus({ preventScroll });
   }
 
   /**
-   * Rebuilds the hidden form fields, the `full` flag, and the roving Tab stop.
+   * Rebuilds the hidden form fields, the `full` flag, and the roving Tab stop. An earlier
+   * container that is still held is emptied, so the tags are submitted once.
    *
+   * @returns The container whose fields moved, or `null`.
    * @stimeoRenderRoot
    */
-  #syncState(values: readonly string[]): boolean {
-    let fieldChanged = false;
-    if (this.hasFieldsTarget) {
-      const options = { name: this.nameValue, form: this.formValue };
-      fieldChanged = writeFields(this.fieldsTarget, values, options);
-    }
+  #syncState(values: readonly string[]): HTMLElement | null {
+    const options = { name: this.nameValue, form: this.formValue };
+    const moved = mirrorValues(this.#fieldSets, values, options);
     const full = this.#safeMax > 0 && values.length >= this.#safeMax;
     this.element.toggleAttribute(`data-${this.identifier}-full`, full);
     // Keep exactly one remove button tabbable so the chip list is a single stop.
     this.#chipRow.ensureTabStop();
-    return fieldChanged;
+    return moved;
   }
 
   /** Writes the whole tag state before notifying observers of a real transition. */
   #publishTags(tags: string[], added: boolean, value: string, afterFocus = false): boolean {
     const changed = !this.#sameTags(this.#tagValues, tags);
-    const fieldChanged = this.#syncState(tags);
+    const fields = this.#syncState(tags);
     this.#tagValues = tags;
     if (!changed) return true;
     const token = this.#moves.record();
-    if (fieldChanged) commitField(this.fieldsTarget);
+    if (fields) commitField(fields);
     if (!this.#moves.isLatest(token)) return false;
     this.#announceTransition(added, value, tags.length, afterFocus);
     if (!this.#moves.isLatest(token)) return false;
@@ -391,14 +478,19 @@ export class TagsInputController extends Controller<HTMLElement> {
 
   /** Repairs derived state after DOM/Turbo changes and reports a changed tag order. */
   #reconcileTags(): void {
+    dismissWithin(this.#rowsBehind);
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
     this.#settleTagsRows();
     const tags = this.#values;
     this.#syncState(tags);
     const changed = !this.#sameTags(this.#tagValues, tags);
     this.#tagValues = tags;
-    if (changed) {
-      this.dispatch("reconcile", { detail: { tags } });
-    }
+    const token = this.#moves.record();
+    this.#coverRowsBehind();
+    // A listener of that focus move can turn the controller off, or report other tags itself.
+    if (!changed || !this.#connected || !this.#moves.isLatest(token)) return;
+    this.dispatch("reconcile", { detail: { tags } });
   }
 
   /**

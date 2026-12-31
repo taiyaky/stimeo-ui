@@ -1,11 +1,21 @@
-<%# The toggle button sits outside the panel and calls the controller through
-    window.Stimulus. The controller manages the enter and leave classes, data-transition-state,
-    and hidden. The stylesheet defines the timing and the start and end states. %>
-<div class="transition-demo">
+<%# demos--transition is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/transition.
+    Save it as app/javascript/controllers/demos/transition_controller.js.
+    The button starts disabled and stays so until that controller has reached the panel's.
+    autocomplete="off" keeps Firefox from enabling it early on a reload.
+    The stimeo--transition controller manages hidden, data-transition-state, and the
+    enter and leave classes on the panel. %>
+<div class="transition-demo"
+     data-controller="demos--transition"
+     data-demos--transition-stimeo--transition-outlet="#transition-demo-panel">
   <button
     type="button"
     class="demo-trigger"
-    data-transition-demo-toggle
+    disabled
+    autocomplete="off"
+    data-demos--transition-target="button"
+    data-action="click->demos--transition#toggle
+                 turbo:morph-element->demos--transition#updateButton"
     aria-expanded="false"
     aria-controls="transition-demo-panel">
     <%= t("components.transition.demo.toggle") %>

@@ -3,17 +3,19 @@ import { announce, fillTemplate } from "../utils/announce";
 import { AttributeLease } from "../utils/attribute_lease";
 import { DetachGate } from "../utils/detach_gate";
 import { matchingPart, writeLabel } from "../utils/element_part";
-import { ownerOf } from "../utils/event_owner";
+import { ExitCover } from "../utils/exit_cover";
 import {
   canTakeFocus,
   deepActiveElement,
   flatTreeContains,
   inheritsFieldsetDisabled,
 } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { dismissWithin } from "../utils/retreat_focus";
 import { TabindexLoan } from "../utils/tabindex_loan";
 import { TemplateRow } from "../utils/template_row";
 
@@ -182,18 +184,10 @@ export class FileDropzoneController extends Controller<HTMLElement> {
   static actions = ["onChange", "onDragLeave", "onDragOver", "onDrop", "openDialog"] as const;
   static events = ["change", "reject", "reconcile"] as const;
 
-  declare readonly inputTarget: HTMLInputElement;
   declare readonly inputTargets: HTMLInputElement[];
-  declare readonly listTarget: HTMLElement;
   declare readonly listTargets: HTMLElement[];
-  declare readonly triggerTarget: HTMLElement;
-  declare readonly itemTemplateTarget: HTMLTemplateElement;
-  declare readonly hasInputTarget: boolean;
-  declare readonly hasListTarget: boolean;
-  declare readonly hasTriggerTarget: boolean;
-  declare readonly hasItemTemplateTarget: boolean;
-  declare readonly hasZoneTarget: boolean;
-  declare readonly zoneTarget: HTMLElement;
+  declare readonly triggerTargets: HTMLElement[];
+  declare readonly itemTemplateTargets: HTMLTemplateElement[];
   declare readonly zoneTargets: HTMLElement[];
 
   declare maxSizeValue: number;
@@ -214,9 +208,9 @@ export class FileDropzoneController extends Controller<HTMLElement> {
   /** Whether the last batch turned a file away; the source for the invalid hook. */
   #invalid = false;
   /** Borrows `data-dragover` on the zone, to give back when an element stops being the zone. */
-  readonly #dragoverHook = new AttributeLease<HTMLElement>(DRAGOVER_ATTRIBUTE, this.identifier);
+  readonly #dragoverHook = new AttributeLease<HTMLElement>(DRAGOVER_ATTRIBUTE, this);
   /** Borrows the invalid hook on the zone, for the same return. */
-  readonly #invalidHook = new AttributeLease<HTMLElement>(this.#invalidAttribute, this.identifier);
+  readonly #invalidHook = new AttributeLease<HTMLElement>(this.#invalidAttribute, this);
   /** Builds one preview item from the authored template and owns its diagnostic. */
   readonly #rows = new TemplateRow({
     identifier: this.identifier,
@@ -228,10 +222,14 @@ export class FileDropzoneController extends Controller<HTMLElement> {
     noun: "item template",
   });
   readonly #gate = new DetachGate();
-  /** Only the first list owns preview interaction; every following list is inert. */
-  readonly #listInert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  /** Only the first list owns preview interaction; every following list is out of use. */
+  readonly #listCover = new ExitCover(this.identifier);
   readonly #listListeners = new ListenerSet();
-  readonly #listMorph = new MorphRenderWatcher(() => this.#settleLists());
+  /** A morph can take the hooks off a zone, and the previews out of a list. */
+  readonly #listMorph = new MorphRenderWatcher(() => {
+    this.#settleLists();
+    this.#paintZone();
+  });
   readonly #focusLoan = new TabindexLoan("-1", this.identifier);
   #currentList: HTMLElement | null = null;
   /**
@@ -248,6 +246,28 @@ export class FileDropzoneController extends Controller<HTMLElement> {
     this.#rehome();
     this.#paintZone();
   });
+  /** The zone that shows the drag and the rejection, and the earlier ones still held. */
+  readonly #zones = new HeldTarget(
+    this,
+    "zone",
+    () => this.zoneTargets,
+    (zone) => {
+      this.#dragoverHook.return(zone);
+      this.#invalidHook.return(zone);
+    },
+  );
+  /** The input that carries the accepted set, and the earlier ones still held. */
+  readonly #inputs = new HeldTarget(this, "input", () => this.inputTargets);
+  /** The list the previews are in. */
+  readonly #lists = new HeldTarget(
+    this,
+    "list",
+    () => this.listTargets,
+    (list) => this.#listCover.release(list),
+  );
+  /** The template a preview is made from, and the button focus goes to after the last one. */
+  readonly #templates = new HeldTarget(this, "itemTemplate", () => this.itemTemplateTargets);
+  readonly #triggers = new HeldTarget(this, "trigger", () => this.triggerTargets);
   /** Whether the controller is between `connect()` and `disconnect()`. */
   #connected = false;
 
@@ -261,8 +281,13 @@ export class FileDropzoneController extends Controller<HTMLElement> {
     const moved = this.#gate.pending;
     this.#gate.cancel();
     this.#connected = true;
+    for (const held of [this.#zones, this.#inputs, this.#lists, this.#templates, this.#triggers]) {
+      held.connect();
+    }
     this.#rows.connect();
     if (!moved) this.#discardInherited();
+    // A listener of the report made there can turn the controller off.
+    if (!this.#connected) return;
     this.#focusLoan.reclaim(this.element);
     this.#listMorph.observe(this.element);
     this.#settleLists();
@@ -321,7 +346,7 @@ export class FileDropzoneController extends Controller<HTMLElement> {
 
   /** Releases the list that disconnected and moves the previews into the list that stays. */
   listTargetDisconnected(list: HTMLElement): void {
-    if (!this.listTargets.includes(list)) this.#listInert.return(list);
+    this.#lists.depart(list);
     if (this.#connected) this.#settleLists();
   }
 
@@ -331,7 +356,8 @@ export class FileDropzoneController extends Controller<HTMLElement> {
   }
 
   /** Mirrors the accepted set onto the input left once an earlier one departs. */
-  inputTargetDisconnected(): void {
+  inputTargetDisconnected(input: HTMLInputElement): void {
+    this.#inputs.depart(input);
     if (this.#connected) this.#syncInput();
   }
 
@@ -346,16 +372,34 @@ export class FileDropzoneController extends Controller<HTMLElement> {
    * and, while connected, writes them onto the zone left.
    */
   zoneTargetDisconnected(zone: HTMLElement): void {
-    if (this.zoneTargets.includes(zone)) return;
-    this.#dragoverHook.return(zone);
-    this.#invalidHook.return(zone);
+    this.#zones.depart(zone);
     if (this.#connected) this.#paintZone();
+  }
+
+  /** Takes hold of the template a preview is made from when it arrives. */
+  itemTemplateTargetConnected(): void {
+    this.#templates.resolve();
+  }
+
+  /** Lets go of a template that no longer resolves as the target. */
+  itemTemplateTargetDisconnected(template: HTMLTemplateElement): void {
+    this.#templates.depart(template);
+  }
+
+  /** Takes hold of the button focus goes to once the last preview is gone when it arrives. */
+  triggerTargetConnected(): void {
+    this.#triggers.resolve();
+  }
+
+  /** Lets go of a trigger that no longer resolves as the target. */
+  triggerTargetDisconnected(trigger: HTMLElement): void {
+    this.#triggers.depart(trigger);
   }
 
   /** Opens the native file dialog. Bound via `data-action` (trigger click). */
   openDialog(): void {
     if (this.#isDisabled) return;
-    this.inputTarget.click();
+    this.#input?.click();
   }
 
   /**
@@ -366,7 +410,7 @@ export class FileDropzoneController extends Controller<HTMLElement> {
    * the input in use once the batch is validated.
    */
   onChange(event?: Event): void {
-    const files = (ownerOf(this.inputTargets, event?.target) ?? this.inputTarget).files;
+    const files = (this.#inputs.ownerOf(event?.target) ?? this.#input)?.files;
     if (files) this.#addFiles(files);
   }
 
@@ -394,7 +438,7 @@ export class FileDropzoneController extends Controller<HTMLElement> {
    */
   onDragLeave(event: DragEvent): void {
     const next = event.relatedTarget;
-    if (this.hasZoneTarget && next instanceof Node && this.zoneTarget.contains(next)) return;
+    if (next instanceof Node && this.#zones.resolve()?.contains(next)) return;
     this.#endDrag();
   }
 
@@ -420,8 +464,8 @@ export class FileDropzoneController extends Controller<HTMLElement> {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
       `button${this.#rows.selector("remove")}`,
     );
-    const index = this.#entries.findIndex((entry) => entry.item.contains(button));
-    if (index !== -1) this.#removeAt(index);
+    const entry = this.#entries.find(({ item }) => item.contains(button));
+    if (entry) this.#remove(entry);
   };
 
   /**
@@ -506,15 +550,17 @@ export class FileDropzoneController extends Controller<HTMLElement> {
    * why on the console once per connection.
    */
   #appendFile(file: File): boolean {
-    if (!this.hasListTarget) {
+    const list = this.#lists.current;
+    if (!list) {
       this.#rows.report('a "list" target to render into');
       return false;
     }
-    if (!this.hasItemTemplateTarget) {
+    const template = this.#templates.resolve();
+    if (!template) {
       this.#rows.report('an "itemTemplate" target');
       return false;
     }
-    const row = this.#rows.instantiate(this.itemTemplateTarget, { name: file.name });
+    const row = this.#rows.instantiate(template, { name: file.name });
     if (!row) return false;
     const item = row.root;
     item.setAttribute(this.#generatedAttribute, "");
@@ -532,34 +578,42 @@ export class FileDropzoneController extends Controller<HTMLElement> {
       thumb.hidden = true;
     }
 
-    this.listTarget.appendChild(item);
+    list.appendChild(item);
     this.#entries.push({ file, item, url });
     return true;
   }
 
-  /** Removes entry `index`, revokes its preview, and re-homes focus. */
-  #removeAt(index: number): void {
-    const entry = this.#entries[index];
-    if (!entry) return;
+  /**
+   * Closes the modals open inside `entry`'s row, re-homes focus, removes the row, and
+   * revokes its preview.
+   */
+  #remove(entry: Entry): void {
+    dismissWithin([entry.item]);
+    // A listener of a modal closed there can remove rows, this one included.
+    if (!this.#entries.includes(entry)) return;
+    this.#focusBeside(entry);
+    // So can a listener of that focus move.
+    const index = this.#entries.indexOf(entry);
+    if (index === -1) return;
     if (entry.url) URL.revokeObjectURL(entry.url);
     entry.item.remove();
     this.#entries.splice(index, 1);
     this.#syncInput();
     this.#announce(this.announceRemovedTextValue, entry.file.name, 1);
     this.dispatch("change", { detail: { files: this.#files } });
+  }
 
+  /** Focuses the remove button after that of `entry`, or the one before it, or the trigger. */
+  #focusBeside(entry: Entry): void {
     const buttons = this.#removeButtons;
-    if (buttons.length === 0) {
-      if (this.hasTriggerTarget) this.triggerTarget.focus();
-    } else {
-      (buttons[index] ?? buttons[buttons.length - 1])?.focus();
-    }
+    const at = buttons.findIndex((button) => entry.item.contains(button));
+    (buttons[at + 1] ?? buttons[at - 1] ?? this.#triggers.resolve())?.focus();
   }
 
   /** Whether `file` satisfies the input's `accept` list (empty accepts all). */
   #matchesAccept(file: File): boolean {
-    const accept = this.inputTarget.accept.trim();
-    if (accept === "") return true;
+    const accept = this.#input?.accept.trim();
+    if (!accept) return true;
     const name = file.name.toLowerCase();
     const type = file.type.toLowerCase();
     return accept.split(",").some((raw) => {
@@ -598,16 +652,15 @@ export class FileDropzoneController extends Controller<HTMLElement> {
    * Mirrors the accepted set onto the native input, so a plain form submit carries
    * the dropped files. Skipped where `DataTransfer` cannot be constructed: the
    * widget keeps working and the consumer still receives every `File` on `change`.
+   * An earlier input that is still held is emptied, so the files are submitted once.
    */
   #syncInput(): void {
-    // A morph can take the input target away before a teardown or a restored
-    // page's discard reaches here, and the departure of the only input reaches
-    // here with no input left as well.
-    if (!this.hasInputTarget) return;
-    const transfer = this.#newTransfer();
-    if (!transfer) return;
-    for (const entry of this.#entries) transfer.items.add(entry.file);
-    this.inputTarget.files = transfer.files;
+    this.#inputs.show((input, isCurrent) => {
+      const transfer = this.#newTransfer();
+      if (!transfer) return;
+      for (const entry of isCurrent ? this.#entries : []) transfer.items.add(entry.file);
+      input.files = transfer.files;
+    });
   }
 
   /** A usable empty `DataTransfer`, or `null` where the platform has none. */
@@ -627,47 +680,64 @@ export class FileDropzoneController extends Controller<HTMLElement> {
    * rather than forgotten.
    */
   #rehome(): void {
-    if (!this.hasListTarget) return;
+    const list = this.#lists.current;
+    if (!list) return;
     const focused = deepActiveElement(this.element.ownerDocument);
     const restore = this.#entries.some((entry) => flatTreeContains(entry.item, focused));
     for (const entry of this.#entries) {
-      if (!this.listTarget.contains(entry.item)) this.listTarget.appendChild(entry.item);
+      if (!list.contains(entry.item)) list.appendChild(entry.item);
     }
     if (restore && focused instanceof HTMLElement) {
-      if (canTakeFocus(focused)) focused.focus();
+      if (canTakeFocus(focused)) focused.focus({ preventScroll: true });
       if (deepActiveElement(this.element.ownerDocument) !== focused) this.#rescueListFocus();
     }
   }
 
-  /** Returns the first list's lease, moves previews, then disables every following list. */
+  /**
+   * Releases the first list, moves the previews to it, then covers every following list. The
+   * modals open inside a following list close first: moving a preview takes it off the page for
+   * an instant, which a modal open in it does not survive.
+   */
   #settleLists(): void {
-    const [current, ...behind] = this.listTargets;
-    if (current) this.#listInert.return(current);
-    if (this.#currentList !== (current ?? null)) {
+    dismissWithin(this.#listsBehind);
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
+    const current = this.#lists.resolve();
+    if (current) this.#listCover.release(current);
+    if (this.#currentList !== current) {
       this.#listListeners.dispose();
       this.#listWatch.disconnect();
-      this.#currentList = current ?? null;
+      this.#currentList = current;
       if (current) {
         this.#listListeners.add(current, "click", this.#onItemClick);
         this.#listWatch.observe(current, { childList: true });
       }
     }
     this.#rehome();
-    for (const list of behind) {
+    for (const list of this.#listsBehind) {
       if (flatTreeContains(list, deepActiveElement(this.element.ownerDocument)))
         this.#rescueListFocus();
-      this.#listInert.write(list, "");
+      // A listener of a focus move, here or as the previews moved, can turn the controller
+      // off, or put another list first.
+      if (!this.#connected) return;
+      if (this.#lists.resolve() !== current) {
+        this.#settleLists();
+        return;
+      }
+      this.#listCover.cover(list);
     }
+  }
+
+  /** The lists behind the one the previews are in. */
+  get #listsBehind(): HTMLElement[] {
+    const current = this.#lists.resolve();
+    return this.listTargets.filter((list) => list !== current);
   }
 
   /** Keeps focus on the file field when authored contents become inactive. */
   #rescueListFocus(): void {
-    const candidates = [
-      ...(this.hasTriggerTarget ? [this.triggerTarget] : []),
-      ...(this.hasInputTarget ? [this.inputTarget] : []),
-    ];
-    for (const candidate of candidates) {
-      if (!canTakeFocus(candidate)) continue;
+    for (const candidate of [this.#triggers.resolve(), this.#input]) {
+      if (!candidate || !canTakeFocus(candidate)) continue;
       candidate.focus();
       if (deepActiveElement(this.element.ownerDocument) === candidate) return;
     }
@@ -683,9 +753,10 @@ export class FileDropzoneController extends Controller<HTMLElement> {
 
   /** Writes the drag and rejection hooks onto the zone from the controller's state. */
   #paintZone(): void {
-    if (!this.hasZoneTarget) return;
-    this.#dragoverHook.write(this.zoneTarget, this.#dragging ? "" : null);
-    this.#invalidHook.write(this.zoneTarget, this.#invalid ? "" : null);
+    this.#zones.show((zone, isCurrent) => {
+      this.#dragoverHook.write(zone, isCurrent && this.#dragging ? "" : null);
+      this.#invalidHook.write(zone, isCurrent && this.#invalid ? "" : null);
+    });
   }
 
   /**
@@ -706,19 +777,31 @@ export class FileDropzoneController extends Controller<HTMLElement> {
 
   /** Releases the selection once the disconnect is known to be a real detach. */
   #teardown(): void {
-    this.#listInert.returnAll();
+    this.#listCover.releaseAll();
+    // An input the identifier was taken off keeps its files: it is the page's by now.
+    const input = this.#inputs.current;
+    if (input) this.#inputs.depart(input);
     this.#reset();
   }
 
-  /** Whether the field refuses input, natively or through an ancestor `fieldset`. */
+  /** The input that is first, or the current one while none resolves. */
+  get #input(): HTMLInputElement | null {
+    return this.#inputs.resolve();
+  }
+
+  /**
+   * Whether the field refuses input, natively or through an ancestor `fieldset`. One without an
+   * input refuses it too: nothing could carry the files.
+   */
   get #isDisabled(): boolean {
-    return this.inputTarget.disabled || inheritsFieldsetDisabled(this.inputTarget);
+    const input = this.#input;
+    return !input || input.disabled || inheritsFieldsetDisabled(input);
   }
 
   /** Effective file cap: `maxFiles`, or 1 when the input is single-select. */
   get #effectiveMaxFiles(): number {
     if (this.#safeMaxFiles > 0) return this.#safeMaxFiles;
-    return this.inputTarget.multiple ? 0 : 1;
+    return this.#input?.multiple ? 0 : 1;
   }
 
   /** The declared remove button of each rendered item, in selection order. */

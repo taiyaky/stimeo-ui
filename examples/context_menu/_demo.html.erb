@@ -2,62 +2,78 @@
     A right-click opens the menu at the pointer. The ContextMenu key or Shift+F10
     opens it at the center of the region. The menu follows the APG Menu pattern.
     The named group advertises its opening shortcut with aria-keyshortcuts. The demo
-    CSS positions the menu using --stimeo--context-menu-x and --stimeo--context-menu-y. %>
-<div class="context-menu" data-controller="stimeo--context-menu">
-  <div
-    class="context-menu__region"
-    data-stimeo--context-menu-target="region"
-    tabindex="0"
-    role="group"
-    aria-label="<%= t("components.context_menu.demo.region_label") %>"
-    aria-keyshortcuts="Shift+F10"
-    aria-controls="context-menu-list"
-    data-action="
-      contextmenu->stimeo--context-menu#open
-      keydown->stimeo--context-menu#onRegionKeydown">
-    <%= t("components.context_menu.demo.region") %>
+    CSS positions the menu using --stimeo--context-menu-x and --stimeo--context-menu-y,
+    and demos--context-menu keeps it inside the viewport.
+    demos--context-menu and demos--event-readout are controllers of the demos, not part
+    of stimeo-ui. The source of both files is in the JS tab at
+    https://stimeo-labs.com/components/context_menu.
+    Save them as app/javascript/controllers/demos/context_menu_controller.js and
+    app/javascript/controllers/demos/event_readout_controller.js. %>
+<div data-controller="demos--event-readout"
+     data-action="stimeo--context-menu:open->demos--event-readout#show
+                  stimeo--context-menu:close->demos--event-readout#show">
+  <div class="context-menu" data-controller="stimeo--context-menu demos--context-menu"
+       data-action="stimeo--context-menu:open->demos--context-menu#place
+                    stimeo--context-menu:close->demos--context-menu#place
+                    contextmenu->demos--context-menu#place">
+    <div
+      class="context-menu__region"
+      data-stimeo--context-menu-target="region"
+      tabindex="0"
+      role="group"
+      aria-label="<%= t("components.context_menu.demo.region_label") %>"
+      aria-keyshortcuts="Shift+F10"
+      aria-controls="context-menu-list"
+      data-action="
+        contextmenu->stimeo--context-menu#open
+        keydown->stimeo--context-menu#onRegionKeydown">
+      <%= t("components.context_menu.demo.region") %>
+    </div>
+
+    <ul
+      class="context-menu__list"
+      id="context-menu-list"
+      role="menu"
+      aria-label="<%= t("components.context_menu.demo.label") %>"
+      data-stimeo--context-menu-target="menu"
+      data-demos--context-menu-target="menu"
+      data-action="turbo:morph-element->demos--context-menu#place"
+      hidden>
+      <li role="none">
+        <button type="button" class="demo-menuitem" role="menuitem" tabindex="-1"
+                data-stimeo--context-menu-target="item"
+                data-action="
+                  click->stimeo--context-menu#activate
+                  keydown->stimeo--context-menu#onItemKeydown">
+          <%= t("components.context_menu.demo.copy") %>
+        </button>
+      </li>
+      <li role="none">
+        <button type="button" class="demo-menuitem" role="menuitem" tabindex="-1"
+                data-stimeo--context-menu-target="item"
+                data-action="
+                  click->stimeo--context-menu#activate
+                  keydown->stimeo--context-menu#onItemKeydown">
+          <%= t("components.context_menu.demo.paste") %>
+        </button>
+      </li>
+      <li role="none">
+        <button type="button" class="demo-menuitem" role="menuitem" tabindex="-1"
+                data-stimeo--context-menu-target="item"
+                data-action="
+                  click->stimeo--context-menu#activate
+                  keydown->stimeo--context-menu#onItemKeydown">
+          <%= t("components.context_menu.demo.delete") %>
+        </button>
+      </li>
+    </ul>
   </div>
 
-  <ul
-    class="context-menu__list"
-    id="context-menu-list"
-    role="menu"
-    aria-label="<%= t("components.context_menu.demo.label") %>"
-    data-stimeo--context-menu-target="menu"
-    hidden>
-    <li role="none">
-      <button type="button" class="demo-menuitem" role="menuitem" tabindex="-1"
-              data-stimeo--context-menu-target="item"
-              data-action="
-                click->stimeo--context-menu#activate
-                keydown->stimeo--context-menu#onItemKeydown">
-        <%= t("components.context_menu.demo.copy") %>
-      </button>
-    </li>
-    <li role="none">
-      <button type="button" class="demo-menuitem" role="menuitem" tabindex="-1"
-              data-stimeo--context-menu-target="item"
-              data-action="
-                click->stimeo--context-menu#activate
-                keydown->stimeo--context-menu#onItemKeydown">
-        <%= t("components.context_menu.demo.paste") %>
-      </button>
-    </li>
-    <li role="none">
-      <button type="button" class="demo-menuitem" role="menuitem" tabindex="-1"
-              data-stimeo--context-menu-target="item"
-              data-action="
-                click->stimeo--context-menu#activate
-                keydown->stimeo--context-menu#onItemKeydown">
-        <%= t("components.context_menu.demo.delete") %>
-      </button>
-    </li>
-  </ul>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--event-readout-target="output"
+          data-action="turbo:morph-element->demos--event-readout#keepText">—</span>
+  </p>
 </div>
-
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout>—</span>
-</p>

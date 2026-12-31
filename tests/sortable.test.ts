@@ -9,7 +9,9 @@ import { press, typeKey } from "./helpers/keyboard";
 import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { delay, flushMicrotasks } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /*
  * Behavioral tests for `SortableController` driven through the real
@@ -229,11 +231,31 @@ describe("SortableController", () => {
       key("i2", "ArrowUp");
       key("i2", " ");
       expect(order()).toEqual(["i1", "i2", "i3"]);
-      // "Silent" is the reorder contract: no callback fires when the net
-      // position is unchanged. The drop is still announced — a screen-reader
-      // user must hear that they let go — so status is not frozen.
+      /** An unchanged position emits no reorder, while the drop is still announced. */
       expect(reorders).toHaveLength(0);
       expect(announced()).toBe("Dropped Card B at position 2 of 3");
+    });
+
+    it("reads the layout between the move of a row and its focus, whose scroll needs it", async () => {
+      await mount();
+      const row = document.querySelector<HTMLElement>("#i1") as HTMLElement;
+      const grip = handle("i1");
+      grip.focus();
+      key("i1", " ");
+      const steps: string[] = [];
+      const [measure, focus] = [row.getBoundingClientRect.bind(row), grip.focus.bind(grip)];
+      vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => {
+        steps.push(`layout as ${order().join()}`);
+        return measure();
+      });
+      vi.spyOn(grip, "focus").mockImplementation((options) => {
+        steps.push("focus");
+        focus(options);
+      });
+
+      key("i1", "ArrowDown");
+
+      expect(steps.slice(-2)).toEqual(["layout as i2,i1,i3", "focus"]);
     });
 
     it("restores the pickup position on Escape and announces the cancel", async () => {
@@ -544,14 +566,16 @@ describe("SortableController", () => {
         root(),
         "stimeo--sortable",
       ) as SortableController;
-      controller.itemTargetDisconnected(document.querySelector("#i2") as HTMLElement);
+      controller.itemTargetDisconnected();
       const cancel = vi.spyOn(MicrotaskCoalescer.prototype, "cancel");
 
       controller.disconnect();
       const cancelled = cancel.mock.calls.length;
       cancel.mockRestore();
 
-      expect(cancelled).toBe(1);
+      // The check, and the pass after a morph.
+      expect(cancelled).toBe(2);
+      await flushMicrotasks();
       expect(root().hasAttribute("data-sortable-dragging")).toBe(false);
     });
 
@@ -596,6 +620,21 @@ describe("SortableController", () => {
       );
       expect(root().hasAttribute("data-sortable-dragging")).toBe(false);
     });
+
+    it("follows the server's order where one of the items has no name of its own", async () => {
+      const page = fixture.replace('id="i3" ', "");
+      await mount(page);
+      key("i1", " ");
+      key("i1", "ArrowDown");
+      key("i1", " ");
+      expect(order()).toEqual(["i2", "i1", ""]);
+
+      const rendered = document.createElement("div");
+      rendered.innerHTML = page;
+      morphElement(root(), rendered.querySelector("#root") as Element);
+      await flushMicrotasks();
+      expect(order()).toEqual(["i1", "i2", ""]);
+    });
   });
 
   describe("session lifetime", () => {
@@ -605,14 +644,19 @@ describe("SortableController", () => {
       // controller can recognise, so the session has to end instead of holding
       // the one-at-a-time slot for the rest of the page's life.
       await mount();
+      handle("i2").focus();
+      const focus = vi.spyOn(handle("i2"), "focus");
       press(handle("i2"), " ");
       press(handle("i2"), "ArrowUp");
       expect(order()).toEqual(["i2", "i1", "i3"]);
+      // The user's own move brings the row into view.
+      expect(focus.mock.lastCall).toEqual([{}]);
 
       (document.querySelector("#i2") as HTMLElement).removeAttribute(
         "data-stimeo--sortable-target",
       );
       await delay(0);
+      expect(focus.mock.lastCall).toEqual([{ preventScroll: true }]);
       expect(root().hasAttribute("data-sortable-dragging")).toBe(false);
       // The element is still in the document, so the half-finished move is
       // undone — it goes back to the slot it was picked up from.
@@ -669,7 +713,7 @@ describe("SortableController", () => {
       try {
         // The check waits for the mutation batch to settle; the drop ends the
         // session before it runs.
-        controller.itemTargetDisconnected(document.querySelector("#i2") as HTMLElement);
+        controller.itemTargetDisconnected();
         press(handle("i2"), " ");
         await flushMicrotasks();
       } finally {
@@ -1151,4 +1195,32 @@ describe("SortableController", () => {
     const after = await captureSpeech({ container: list, steps: 18 });
     expect(after).toEqual(listSpeech(["Card B", "Card A", "Card C"]));
   });
+});
+
+/** What SortableController reads while the token of one of its targets is briefly away. */
+describe("SortableController with a target that is briefly not one", () => {
+  const item = (id: string) => `<li id="${id}" data-stimeo--sortable-target="item">${id}</li>`;
+  /** Grabs the item "two", steps it by one arrow press to the right or the left, and drops it. */
+  const steps = (dx: number) => () => {
+    const says = (type: string, detail = {}) =>
+      document
+        .getElementById("two")
+        ?.dispatchEvent(new CustomEvent(`stimeo--pointer-drag:${type}`, { bubbles: true, detail }));
+    says("start");
+    says("move", { pointerType: "keyboard", dx, dy: 0 });
+    says("end");
+  };
+
+  gap.describeTargetGap(
+    gap.gapCases(
+      "sortable",
+      SortableController,
+      (part) => `
+    <ul ${part("list")} aria-label="Cards" style="direction: rtl">
+      ${item("one")}${item("two")}${item("three")}
+    </ul>`,
+      'data-stimeo--sortable-orientation-value="horizontal"',
+      { list: gap.read(steps(8), steps(-8)) },
+    ),
+  );
 });

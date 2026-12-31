@@ -4,12 +4,14 @@ import { CurrencyInputController } from "../src/controllers/currency_input_contr
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { composeDraft } from "./helpers/ime";
 import { keyEvent } from "./helpers/keyboard";
+import { reportLeaving } from "./helpers/removal_reports";
 import { captureSpeech } from "./helpers/speech";
 import {
   disconnectAndStopApplication,
   reconnectKeepingFocus,
   restoreFromCache,
 } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 // Grouping and decimal marks come from the resolved locale, so a case that
@@ -204,18 +206,17 @@ describe("CurrencyInputController", () => {
     return events;
   };
 
-  it("cancels a queued morph before reconnecting into an uncommitted display", async () => {
+  it("reads the display once for a queued morph that it reconnects with", async () => {
     await mount({ value: "12" });
     root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
     controller().disconnect();
     controller().connect();
     display().value = "34";
+    const events = record();
     await tick();
-    expect(display().value).toBe("34");
-    expect(field().value).toBe("12");
-    root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
-    await tick();
+    expect(display().value).toBe("34.00");
     expect(field().value).toBe("34");
+    expect(events).toEqual([{ type: "reconcile", detail: { value: 34, formatted: "34.00" } }]);
   });
 
   it("groups digits as the user types and keeps the field unformatted", async () => {
@@ -281,6 +282,20 @@ describe("CurrencyInputController", () => {
     blur();
     expect(display().value).toBe("1.24");
     expect(field().value).toBe("1.24");
+  });
+
+  it("does not round for a display that a morph moves, which the user has not left", async () => {
+    await mount();
+    const leave = () => {
+      display().focus();
+      reportLeaving(display(), null);
+      return display().value;
+    };
+    typeKeys("1.239");
+    root().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+    expect(leave()).toBe("1.239");
+    await tick();
+    expect(leave()).toBe("1.24");
   });
 
   it("keeps a decimal entry intact at precision 0 and rounds it away on blur", async () => {
@@ -691,6 +706,21 @@ describe("CurrencyInputController", () => {
 
     expect(display().value).toBe("1,50");
     expect(field().value).toBe("1.5");
+  });
+
+  it("leaves the text of a display alone that stopped being one while the controller was away", async () => {
+    await mount({ value: "1" });
+    const element = root();
+    const former = display();
+
+    element.remove();
+    await tick();
+    former.removeAttribute("data-stimeo--currency-input-target");
+    former.value = "1234.5";
+    document.body.append(element);
+    await tick();
+
+    expect(former.value).toBe("1234.5");
   });
 
   it("reads text the page wrote while the controller was away with the declared locale", async () => {
@@ -1598,12 +1628,13 @@ describe("CurrencyInputController", () => {
 
   it("keeps the display when its only field and span leave", async () => {
     await mount({ value: "1234.5" });
-    field().remove();
-    srValue().remove();
+    const [formerField, formerSpan] = [field(), srValue()];
+    formerField.remove();
+    formerSpan.remove();
     await tick();
 
-    expect(() => controller().fieldTargetDisconnected()).not.toThrow();
-    expect(() => controller().srValueTargetDisconnected()).not.toThrow();
+    expect(() => controller().fieldTargetDisconnected(formerField)).not.toThrow();
+    expect(() => controller().srValueTargetDisconnected(formerSpan)).not.toThrow();
     expect(display().value).toBe("1,234.50");
   });
 
@@ -1615,8 +1646,8 @@ describe("CurrencyInputController", () => {
     // Stimulus delivers after `disconnect()` must not mirror it.
     display().value = "99";
 
-    instance.fieldTargetDisconnected();
-    instance.srValueTargetDisconnected();
+    instance.fieldTargetDisconnected(field());
+    instance.srValueTargetDisconnected(srValue());
 
     expect(field().value).toBe("1234.5");
     expect(srValue().textContent).toBe("1,234.50");
@@ -4274,4 +4305,38 @@ describe("CurrencyInputController — the display in charge", () => {
       expect(input("a").value).toBe("1.234,005");
     });
   });
+});
+
+/** What CurrencyInputController writes, or reads, while the token of one of its targets is briefly away. */
+describe("CurrencyInputController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "currency-input",
+      CurrencyInputController,
+      (part) => `
+    <input ${part("display")} aria-label="Amount" value="1"
+           data-action="input->stimeo--currency-input#onInput">
+    <input ${part("field")} type="hidden">
+    <span ${part("srValue")}></span>`,
+      `data-stimeo--currency-input-locale-value="en"
+   data-stimeo--currency-input-currency-value="USD"`,
+      {
+        display: {
+          open: gap.types("currency-input", "display", "1234"),
+          close: gap.types("currency-input", "display", "56"),
+          attributes: [],
+        },
+        field: gap.mirrored(
+          ".value",
+          gap.types("currency-input", "display", "1234"),
+          gap.types("currency-input", "display", "56"),
+        ),
+        srValue: gap.mirrored(
+          ".textContent",
+          gap.types("currency-input", "display", "1234"),
+          gap.types("currency-input", "display", "56"),
+        ),
+      },
+    ),
+  ]);
 });

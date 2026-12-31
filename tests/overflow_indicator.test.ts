@@ -2,8 +2,11 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OverflowIndicatorController } from "../src/controllers/overflow_indicator_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { press } from "./helpers/keyboard";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { captureSpeech } from "./helpers/speech";
-import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 const markup = `
@@ -35,34 +38,6 @@ const setReducedMotion = (reduce: boolean) => {
     onchange: null,
   })) as unknown as typeof window.matchMedia;
 };
-
-/** Controllable ResizeObserver double for viewport/content resize coverage. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-
-  disconnect(): void {
-    this.observed.clear();
-  }
-
-  trigger(): void {
-    this.#callback([], this);
-  }
-}
 
 /**
  * Behavioral tests for {@link OverflowIndicatorController}: the
@@ -142,7 +117,7 @@ describe("OverflowIndicatorController", () => {
     root().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
     await tick();
     expect(changes).not.toHaveBeenCalled();
-    expect(retained.getAttribute("data-overflow-end")).toBe("true");
+    expect(retained.hasAttribute("data-overflow-end")).toBe(false);
     retained.setAttribute("data-stimeo--overflow-indicator-target", "viewport");
     await tick();
     layout({ scrollLeft: 700, scrollWidth: 1000, clientWidth: 300 });
@@ -229,21 +204,6 @@ describe("OverflowIndicatorController", () => {
     expect(button("start").disabled).toBe(true);
   });
 
-  it("returns stale pending ARIA before disabling an unfocused boundary button", async () => {
-    document.body.innerHTML = markup;
-    const restored = button("end");
-    restored.setAttribute("data-overflow-indicator-pending-disabled", "");
-    restored.setAttribute("data-overflow-indicator-aria-disabled", "false");
-    restored.setAttribute("aria-disabled", "true");
-    application = Application.start();
-    application.register("stimeo--overflow-indicator", OverflowIndicatorController);
-    await tick();
-    expect(restored.disabled).toBe(true);
-    expect(restored.getAttribute("aria-disabled")).toBe("false");
-    expect(restored.hasAttribute("data-overflow-indicator-pending-disabled")).toBe(false);
-    expect(restored.hasAttribute("data-overflow-indicator-aria-disabled")).toBe(false);
-  });
-
   it("retains the authored ARIA value across repeated pending boundary measurements", async () => {
     await start();
     layout({ scrollLeft: 300, scrollWidth: 1000, clientWidth: 300 });
@@ -251,9 +211,8 @@ describe("OverflowIndicatorController", () => {
     pending.setAttribute("aria-disabled", "false");
     pending.focus();
     layout({ scrollLeft: 700, scrollWidth: 1000, clientWidth: 300 });
-    expect(pending.getAttribute("data-overflow-indicator-aria-disabled")).toBe("false");
     layout({ scrollLeft: 700, scrollWidth: 1000, clientWidth: 300 });
-    expect(pending.getAttribute("data-overflow-indicator-aria-disabled")).toBe("false");
+    expect(pending.getAttribute("aria-disabled")).toBe("true");
     expect(pending.disabled).toBe(false);
     viewport().focus();
     expect(pending.disabled).toBe(true);
@@ -433,46 +392,46 @@ describe("OverflowIndicatorController", () => {
     expect(pending.hasAttribute("data-overflow-indicator-pending-disabled")).toBe(false);
   });
 
-  it("reconciles a pending marker carried in by a restored snapshot", async () => {
-    // A snapshot Turbo takes while the controller is still connected — a render held
-    // by a paused `turbo:before-render`, a new stylesheet or a view transition, a
-    // promoted frame navigation, or a page that stays — carries the pending markers,
-    // and a restored visit brings them back while the fresh instance has no in-memory
-    // record of them. The marker itself must be enough to undo the displaced
-    // `aria-disabled`; otherwise the button keeps announcing itself as disabled while
-    // staying focusable.
-    document.body.innerHTML = markup;
-    const restored = button("end");
-    restored.setAttribute("data-overflow-indicator-pending-disabled", "");
-    restored.setAttribute("data-overflow-indicator-aria-disabled", "");
-    restored.setAttribute("aria-disabled", "true");
+  it.each([null, "false"])(
+    "gives back an author's aria-disabled of %j on a page restored from the cache",
+    async (authored) => {
+      // A snapshot Turbo takes while the controller is still connected — a render held
+      // by a paused `turbo:before-render`, a new stylesheet or a view transition, a
+      // promoted frame navigation, or a page that stays — shows the button as one that
+      // waits for its blur, which the instance on the restored page never sees.
+      await start();
+      if (authored !== null) button("end").setAttribute("aria-disabled", authored);
+      layout({ scrollLeft: 300, scrollWidth: 1000, clientWidth: 300 });
+      button("end").focus();
+      layout({ scrollLeft: 700, scrollWidth: 1000, clientWidth: 300 });
+      expect(button("end").getAttribute("aria-disabled")).toBe("true");
 
-    application = Application.start();
-    application.register("stimeo--overflow-indicator", OverflowIndicatorController);
-    await tick();
+      application = await restoreFromCache(application, (restored) =>
+        restored.register("stimeo--overflow-indicator", OverflowIndicatorController),
+      );
+      // Without a box there is no room on either side.
+      expect(button("end").disabled).toBe(true);
+      expect(button("end").getAttribute("aria-disabled")).toBe(authored);
+      layout({ scrollLeft: 300, scrollWidth: 1000, clientWidth: 300 });
+
+      expect(button("end").disabled).toBe(false);
+      expect(button("end").getAttribute("aria-disabled")).toBe(authored);
+      expect(button("end").hasAttribute("data-overflow-indicator-pending-disabled")).toBe(false);
+    },
+  );
+
+  it("measures the button an earlier instance disabled on a page restored from the cache", async () => {
+    await start();
+    layout({ scrollLeft: 700, scrollWidth: 1000, clientWidth: 300 });
+    expect(button("end").disabled).toBe(true);
+
+    application = await restoreFromCache(application, (restored) =>
+      restored.register("stimeo--overflow-indicator", OverflowIndicatorController),
+    );
+    expect(button("end").disabled).toBe(true);
     layout({ scrollLeft: 300, scrollWidth: 1000, clientWidth: 300 });
 
-    expect(restored.hasAttribute("aria-disabled")).toBe(false);
-    expect(restored.hasAttribute("data-overflow-indicator-pending-disabled")).toBe(false);
-    expect(restored.hasAttribute("data-overflow-indicator-aria-disabled")).toBe(false);
-  });
-
-  it("gives back an author's aria-disabled recorded in a restored marker", async () => {
-    // Same restore path, but the author had their own `aria-disabled="false"` when
-    // the marker was created: the marker carries that value, so it comes back.
-    document.body.innerHTML = markup;
-    const restored = button("end");
-    restored.setAttribute("data-overflow-indicator-pending-disabled", "");
-    restored.setAttribute("data-overflow-indicator-aria-disabled", "false");
-    restored.setAttribute("aria-disabled", "true");
-
-    application = Application.start();
-    application.register("stimeo--overflow-indicator", OverflowIndicatorController);
-    await tick();
-    layout({ scrollLeft: 300, scrollWidth: 1000, clientWidth: 300 });
-
-    expect(restored.getAttribute("aria-disabled")).toBe("false");
-    expect(restored.hasAttribute("data-overflow-indicator-pending-disabled")).toBe(false);
+    expect(button("end").disabled).toBe(false);
   });
 
   it("drops pending focus state and its aria-disabled on teardown", async () => {
@@ -489,7 +448,6 @@ describe("OverflowIndicatorController", () => {
 
     expect(pending.hasAttribute("aria-disabled")).toBe(false);
     expect(pending.hasAttribute("data-overflow-indicator-pending-disabled")).toBe(false);
-    expect(pending.hasAttribute("data-overflow-indicator-aria-disabled")).toBe(false);
 
     // And a late blur cannot resurrect it.
     pending.dispatchEvent(new FocusEvent("blur"));
@@ -578,6 +536,147 @@ describe("OverflowIndicatorController", () => {
     expect(scrollBy).toHaveBeenCalledWith({ left: 300, behavior: "smooth" });
     button("start").click();
     expect(scrollBy).toHaveBeenLastCalledWith({ left: -300, behavior: "smooth" });
+  });
+
+  it("adds a repeated page request to the in-flight destination", async () => {
+    await start();
+    layout({ scrollLeft: 0, scrollWidth: 1200, clientWidth: 300 });
+    const scroll = vi.fn();
+    viewport().scrollBy = scroll;
+    button("end").click();
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 600, behavior: "smooth" });
+    viewport().dispatchEvent(new Event("scrollend"));
+    layout({ scrollLeft: 450 });
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
+  });
+
+  it("adds to the in-flight destination while an unused viewport comes and goes", async () => {
+    await start();
+    layout({ scrollLeft: 0, scrollWidth: 1500, clientWidth: 300 });
+    const scroll = vi.fn();
+    viewport().scrollBy = scroll;
+    button("end").click();
+    const unused = viewport().cloneNode(true) as HTMLElement;
+    root().append(unused);
+    await tick();
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 600, behavior: "smooth" });
+    unused.remove();
+    await tick();
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 900, behavior: "smooth" });
+  });
+
+  it("retires a completed destination even without a scrollend event", async () => {
+    await start();
+    layout({ scrollLeft: 0, scrollWidth: 1500, clientWidth: 300 });
+    const scroll = vi.fn();
+    viewport().scrollBy = scroll;
+    button("end").click();
+    layout({ scrollLeft: 240 });
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 360, behavior: "smooth" });
+
+    layout({ scrollLeft: 600 });
+    layout({ scrollLeft: 80 });
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
+  });
+
+  it("keeps a page sequence for activation inside the viewport but resets on direct scrolling", async () => {
+    await start();
+    const vp = viewport();
+    const next = button("end");
+    const icon = document.createElement("span");
+    next.append(icon);
+    vp.prepend(next);
+    await tick();
+    layout({ scrollLeft: 0, scrollWidth: 2000, clientWidth: 300 });
+    const scroll = vi.fn();
+    vp.scrollBy = scroll;
+
+    next.click();
+    for (const [key, left] of [
+      ["Enter", 600],
+      [" ", 900],
+    ] as const) {
+      press(next, key);
+      next.click();
+      expect(scroll).toHaveBeenLastCalledWith({ left, behavior: "smooth" });
+    }
+    icon.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    next.click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 1200, behavior: "smooth" });
+
+    press(next, "End");
+    next.click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
+    vp.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    next.click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
+    press(vp, "Enter");
+    next.click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
+    const nested = document.createElement("div");
+    nested.dataset.controller = "stimeo--overflow-indicator";
+    nested.append(next.cloneNode(true));
+    vp.append(nested);
+    nested.firstElementChild?.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    next.click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
+    next.dispatchEvent(new Event("wheel", { bubbles: true }));
+    next.click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
+  });
+
+  it("starts a new page sequence on a replacement viewport", async () => {
+    await start();
+    layout({ scrollLeft: 0, scrollWidth: 1200, clientWidth: 300 });
+    viewport().scrollBy = vi.fn();
+    button("end").click();
+    viewport().replaceWith(viewport().cloneNode(true));
+    // The replacement already has room when the target observer discovers it.
+    layout({ scrollLeft: 0, scrollWidth: 1200, clientWidth: 300 });
+    await tick();
+    const scroll = vi.fn();
+    viewport().scrollBy = scroll;
+    button("end").click();
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ left: 300, behavior: "smooth" });
+  });
+
+  it("starts a new sequence when the paging axis changes", async () => {
+    await start();
+    // Both axes overflow, so the horizontal destination also fits on the vertical axis.
+    layout({
+      scrollLeft: 0,
+      scrollWidth: 1200,
+      clientWidth: 300,
+      scrollTop: 0,
+      scrollHeight: 1000,
+      clientHeight: 200,
+    });
+    const scroll = vi.fn();
+    viewport().scrollBy = scroll;
+    button("end").click();
+    root().setAttribute("data-stimeo--overflow-indicator-orientation-value", "vertical");
+    await tick();
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ top: 200, behavior: "smooth" });
+  });
+
+  it("does not carry an instant request into a later smooth scroll", async () => {
+    await start();
+    layout({ scrollLeft: 0, scrollWidth: 1200, clientWidth: 300 });
+    const scroll = vi.fn();
+    viewport().scrollBy = scroll;
+    setReducedMotion(true);
+    button("end").click();
+    setReducedMotion(false);
+    layout({ scrollLeft: 150 });
+    button("end").click();
+    expect(scroll).toHaveBeenLastCalledWith({ left: 300, behavior: "smooth" });
   });
 
   it("uses instant page scrolling when reduced motion is preferred", async () => {
@@ -720,7 +819,7 @@ describe("OverflowIndicatorController", () => {
 
     expect(viewport()).toBe(replacement);
     expect(replacement.getAttribute("data-overflow-end")).toBe("true");
-    const observed = FakeResizeObserver.instances[0]?.observed;
+    const observed = FakeResizeObserver.instances.at(-1)?.observed;
     expect(observed?.has(oldViewport)).toBe(false);
     expect(observed?.has(oldContent)).toBe(false);
     expect(observed?.has(replacement)).toBe(true);
@@ -736,7 +835,7 @@ describe("OverflowIndicatorController", () => {
     root().append(retained);
     await tick();
 
-    const observed = FakeResizeObserver.instances[0]?.observed;
+    const observed = FakeResizeObserver.instances.at(-1)?.observed;
     expect(observed?.has(retained)).toBe(true);
     expect(observed?.has(content)).toBe(true);
   });
@@ -928,7 +1027,7 @@ describe("OverflowIndicatorController", () => {
     await tick();
     // The measurement, not the attributes, is what tells a released listener from
     // a live one: a stale listener would re-measure the *current* viewport, whose
-    // geometry writes the same values the release already left behind.
+    // geometry writes the same values as before.
     const frames = vi.spyOn(globalThis, "requestAnimationFrame");
 
     Object.defineProperty(oldViewport, "scrollLeft", { configurable: true, value: 300 });
@@ -936,7 +1035,7 @@ describe("OverflowIndicatorController", () => {
     await tick();
 
     expect(frames).not.toHaveBeenCalled();
-    expect(oldViewport.getAttribute("data-overflow-start")).toBe("false");
+    expect(oldViewport.hasAttribute("data-overflow-start")).toBe(false);
     expect(replacement.getAttribute("data-overflow-start")).toBe("false");
   });
 
@@ -1105,5 +1204,87 @@ describe("OverflowIndicatorController", () => {
       "›",
       "end of button, Next",
     ]);
+  });
+});
+
+/** What OverflowIndicatorController writes, or reads, while the token of one of its targets is briefly away. */
+describe("OverflowIndicatorController with a target that is briefly not one", () => {
+  const scrolls = (direction: string) => (controller: gap.Actions) =>
+    void controller.scrollByPage?.({ params: { direction } });
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "overflow-indicator",
+      OverflowIndicatorController,
+      (part) => `<div ${part("viewport")} tabindex="0" aria-label="Photos">…</div>`,
+      "",
+      {
+        viewport: {
+          ...gap.read(scrolls("end"), scrolls("start")),
+          attributes: ["data-scrolled"],
+          former: "before",
+          kept: true,
+          carries: true,
+          setup: () => {
+            for (const [name, size] of [
+              ["scrollWidth", 500],
+              ["clientWidth", 100],
+              ["scrollLeft", 200],
+            ] as const) {
+              vi.spyOn(HTMLElement.prototype, name, "get").mockReturnValue(size);
+            }
+            vi.spyOn(HTMLElement.prototype, "scrollBy").mockImplementation(function (
+              this: HTMLElement,
+              to,
+            ) {
+              this.dataset.scrolled = String((to as ScrollToOptions).left);
+            } as typeof HTMLElement.prototype.scrollBy);
+          },
+        },
+      },
+    ),
+  ]);
+});
+
+describe("a measurement while the attribute of the viewport is away", () => {
+  let application: Application;
+
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.innerHTML = "";
+    vi.unstubAllGlobals();
+  });
+
+  it("reaches the viewport that is observed", async () => {
+    let frame: FrameRequestCallback = () => undefined;
+    vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+      frame = run;
+      return 1;
+    });
+    document.body.innerHTML = `
+      <div data-controller="stimeo--overflow-indicator"
+           data-stimeo--overflow-indicator-orientation-value="vertical">
+        <div id="viewport" tabindex="0" role="region" aria-label="Log"
+             data-stimeo--overflow-indicator-target="viewport">Text</div>
+      </div>`;
+    const viewport = document.getElementById("viewport") as HTMLElement;
+    Object.defineProperties(viewport, {
+      scrollHeight: { value: 500 },
+      clientHeight: { value: 100 },
+    });
+    application = Application.start();
+    application.register("stimeo--overflow-indicator", OverflowIndicatorController);
+    await tick();
+    const room = () => [
+      viewport.getAttribute("data-overflow-start"),
+      viewport.getAttribute("data-overflow-end"),
+    ];
+    expect(room()).toEqual(["false", "true"]);
+
+    viewport.scrollTop = 400;
+    viewport.dispatchEvent(new Event("scroll"));
+    gap.withoutAttribute(viewport, "data-stimeo--overflow-indicator-target", () => frame(0));
+
+    expect(room()).toEqual(["true", "false"]);
   });
 });

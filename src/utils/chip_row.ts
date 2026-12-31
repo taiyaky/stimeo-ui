@@ -1,6 +1,6 @@
 import { isReservedArrowChord, logicalArrowKey } from "./arrow_step";
 import { matchingPart } from "./element_part";
-import { RovingTabindex } from "./roving_tabindex";
+import { focusedItem, RovingTabindex } from "./roving_tabindex";
 
 /** Consumer-owned behavior that differs between removable-chip widgets. */
 export interface ChipRowOptions {
@@ -83,15 +83,16 @@ export class ChipRow {
   }
 
   /**
-   * Keeps exactly one button tabbable, preferring the first authored Tab stop.
-   * A row that already has one zero-tabindex button receives no attribute writes.
+   * Keeps exactly one button tabbable, preferring the one with the focus, then the first authored
+   * Tab stop. A row where that is the one zero-tabindex button already receives no attribute
+   * writes.
    */
   ensureTabStop(): void {
     const buttons = this.#entries.map(({ button }) => button);
-    const active = buttons.findIndex((button) => button.tabIndex === 0);
-    const count = buttons.filter((button) => button.tabIndex === 0).length;
-    if (buttons.length > 0 && count !== 1) {
-      this.#roving.setActive(active === -1 ? 0 : active, { items: buttons });
+    const stops = buttons.filter((button) => button.tabIndex === 0);
+    const stop = focusedItem(buttons) ?? stops[0] ?? buttons[0];
+    if (stop && (stops.length !== 1 || stops[0] !== stop)) {
+      this.#roving.setActive((buttons as readonly HTMLElement[]).indexOf(stop), { items: buttons });
     }
   }
 
@@ -105,17 +106,17 @@ export class ChipRow {
   }
 
   /**
-   * Focuses the chip that followed a removed index, or the new last chip.
-   * Returns false when removal emptied the row so the consumer can rescue focus.
+   * Focuses the chip after the one at `index`, or the one before it: where focus goes ahead of a
+   * removal, which would drop it to `body`. Returns false with no other chip, so the consumer
+   * can send focus out of the row.
    */
-  focusAfterRemoval(index: number): boolean {
+  focusBeside(index: number): boolean {
     const entries = this.#entries;
-    if (entries.length === 0) return false;
-    const following = entries.findIndex((entry) => entry.itemIndex >= index);
-    this.#roving.setActive(following === -1 ? entries.length - 1 : following, {
-      focus: true,
-      items: entries.map(({ button }) => button),
-    });
+    const following = entries.findIndex((entry) => entry.itemIndex > index);
+    const preceding = entries.filter((entry) => entry.itemIndex < index).length - 1;
+    const next = following === -1 ? preceding : following;
+    if (next === -1) return false;
+    this.#roving.setActive(next, { focus: true, items: entries.map(({ button }) => button) });
     return true;
   }
 

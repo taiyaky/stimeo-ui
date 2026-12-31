@@ -123,9 +123,7 @@ describe("CountUpController", () => {
   });
 
   it("restores the authored value from a mid-animation cache snapshot", async () => {
-    // Turbo snapshots BEFORE the body swap, so the cached page can hold a
-    // ticking frame; the wrapper that outlived the run is the record connect()
-    // restores from, and its aria-label carries the authored text.
+    // The cached ticker shows an intermediate count. Its aria-label holds the original text.
     document.body.innerHTML = `
       <main>
         <p><span id="n" data-controller="stimeo--count-up"><span data-count-up-label="true"
@@ -202,14 +200,69 @@ describe("CountUpController", () => {
     expect(el().getAttribute("data-count-up-done")).toBe("true");
   });
 
+  /** Lets Stimulus answer what happened to the element, and the controller settle after it. */
+  const settled = async () => {
+    for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
+  };
+
   it("settles to the authored value when disconnected mid-run", async () => {
     await mount();
     controller()?.start();
     flush(0);
     flush(600); // mid-animation
     controller()?.disconnect();
+    await settled();
     expect(el().textContent).toBe("1,200 users");
     expect(el().hasAttribute("aria-label")).toBe(false);
+  });
+
+  it("goes on with the run when the element moves within the page", async () => {
+    await mount();
+    const values: number[] = [];
+    el().addEventListener("stimeo--count-up:end", (event) => {
+      values.push((event as CustomEvent<{ value: number }>).detail.value);
+    });
+    controller()?.start();
+    flush(0);
+    flush(600);
+    const ticker = el().querySelector("[role='img']");
+    const shown = el().textContent;
+
+    const box = document.createElement("section");
+    el().replaceWith(box);
+    box.append(ticker?.parentElement as HTMLElement);
+    await settled();
+
+    expect(el().parentElement).toBe(box);
+    expect(el().querySelector("[role='img']")).toBe(ticker);
+    expect(el().textContent).toBe(shown);
+    expect(el().hasAttribute("data-count-up-done")).toBe(false);
+    expect(frames).toHaveLength(1);
+    flush(1200);
+    expect(el().textContent).toBe("1,200 users");
+    expect(values).toEqual([1200]);
+  });
+
+  it.each([
+    ["left the page and came back", "", () => new Promise((resolve) => setTimeout(resolve, 0))],
+    ["was carried to the next page", "data-turbo-permanent", settled],
+  ])("shows the number of an element that %s", async (_, attributes, away) => {
+    await mount(attributes);
+    controller()?.start();
+    flush(0);
+    flush(600);
+    const host = el();
+    const page = host.parentElement as HTMLElement;
+
+    host.remove();
+    await away();
+    expect(host.textContent).toBe("1,200 users");
+    page.append(host);
+    await settled();
+
+    expect(host.textContent).toBe("1,200 users");
+    expect(host.getAttribute("data-count-up-done")).toBe("true");
+    expect(frames).toHaveLength(0);
   });
 
   // --- Edge cases of starting and ending a run ------------------------------
@@ -247,6 +300,7 @@ describe("CountUpController", () => {
     flush(0);
     expect(frames.length).toBe(1);
     controller()?.disconnect();
+    await settled();
     expect(frames.length).toBe(0); // the frame it queued is gone, not just orphaned
     flush(900); // inside the run: a surviving frame would repaint an intermediate value
     expect(el().textContent).toBe("1,200 users");
@@ -258,6 +312,7 @@ describe("CountUpController", () => {
     flush(0);
     flush(600); // mid-animation: the named wrapper is live
     controller()?.disconnect();
+    await settled();
     expect(el().getAttribute("aria-label")).toBe("Registered users"); // never borrowed
     expect(el().textContent).toBe("1,200 users");
     expect(el().querySelector("[role='img']")).toBeNull();

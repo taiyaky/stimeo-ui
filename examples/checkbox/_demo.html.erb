@@ -1,9 +1,14 @@
 <%# Markup for the checkbox (APG Checkbox / 3-state) demo.
     The parent ("select all") derives checked / indeterminate from the children's
     state, and a parent toggle sets all children at once. The aggregate state is
-    reflected on the root's data-state (all/partial/none); the look is the consumer's CSS. %>
+    reflected on the root's data-state (all/partial/none); the look is the consumer's CSS.
+    demos--checkbox is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/checkbox.
+    Save it as app/javascript/controllers/demos/checkbox_controller.js. %>
 <div class="checkbox-demo" role="group" aria-labelledby="cb-group-label"
-     data-controller="stimeo--checkbox">
+     data-controller="stimeo--checkbox demos--checkbox"
+     data-action="change->demos--checkbox#showCount
+                  stimeo--checkbox:reconcile->demos--checkbox#showCount">
   <span class="checkbox-demo__legend" id="cb-group-label">
     <%= t("components.checkbox.demo.group") %>
   </span>
@@ -17,23 +22,28 @@
   <div class="checkbox-demo__children">
     <label class="checkbox-demo__row">
       <input type="checkbox" checked data-stimeo--checkbox-target="child"
+             data-demos--checkbox-target="item"
              data-action="change->stimeo--checkbox#onChildChange" />
       <span><%= t("components.checkbox.demo.item_a") %></span>
     </label>
     <label class="checkbox-demo__row">
       <input type="checkbox" data-stimeo--checkbox-target="child"
+             data-demos--checkbox-target="item"
              data-action="change->stimeo--checkbox#onChildChange" />
       <span><%= t("components.checkbox.demo.item_b") %></span>
     </label>
     <label class="checkbox-demo__row">
       <input type="checkbox" data-stimeo--checkbox-target="child"
+             data-demos--checkbox-target="item"
              data-action="change->stimeo--checkbox#onChildChange" />
       <span><%= t("components.checkbox.demo.item_c") %></span>
     </label>
   </div>
 
-  <%# Show the selected count after individual edits and aggregate changes (updated by demo.js). %>
+  <%# Counts the selected items after individual edits and aggregate changes. %>
   <p class="checkbox-demo__status" aria-live="polite">
-    <span data-checkbox-count>1</span> <%= t("components.checkbox.demo.selected") %>
+    <span data-demos--checkbox-target="count"
+          data-action="turbo:morph-element->demos--checkbox#showCount">1</span>
+    <%= t("components.checkbox.demo.selected") %>
   </p>
 </div>

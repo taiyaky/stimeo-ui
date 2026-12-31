@@ -1,11 +1,17 @@
 import { Controller } from "@hotwired/stimulus";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { deepActiveElement, flatTreeContains } from "../utils/focus_candidate";
+import { isOwnTarget } from "../utils/held_target";
 import { LayoutObserver } from "../utils/layout_observer";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { prefersReducedMotion } from "../utils/reduced_motion";
+import { dismissWithin, focusRegions, retreatFromCopy } from "../utils/retreat_focus";
 import { StateRegions } from "../utils/state_regions";
+import { TabindexLoan } from "../utils/tabindex_loan";
 
 /** Distance from the bottom, in px, that still counts as pinned. */
 const DEFAULT_THRESHOLD = 80;
@@ -25,12 +31,12 @@ const countElements = (nodes: NodeList): number => {
  * never steals focus).
  *
  * Markup contract (identifier: `stimeo--stick-to-bottom`):
- *   <div data-controller="stimeo--stick-to-bottom"
+ *   <div id="log" data-controller="stimeo--stick-to-bottom"
  *        data-stimeo--stick-to-bottom-threshold-value="80"
  *        data-stimeo--stick-to-bottom-pin-on-connect-value="true" style="overflow:auto">
  *     <ul data-stimeo--stick-to-bottom-target="content"><!-- Turbo Stream appends --></ul>
- *     <button type="button" hidden data-stimeo--stick-to-bottom-target="hasNew"
- *             data-action="stimeo--stick-to-bottom#scrollToBottom">New messages</button>
+ *     <button id="jump" type="button" hidden data-stimeo--stick-to-bottom-target="hasNew"
+ *             data-action="click->stimeo--stick-to-bottom#scrollToBottom">New messages</button>
  *   </div>
  *
  * The container is "pinned" while it has a box to measure and its distance from the
@@ -42,9 +48,9 @@ const countElements = (nodes: NodeList): number => {
  *
  * `data-has-new` says which state the container is in; the optional `hasNew` targets are
  * the regions that belong to the flagged side — the affordance offering the jump back
- * down. They are shown while the flag is up and hidden while it is down, written wherever
- * the flag moves, so an authored `hidden` settles at the first reflection and a restored
- * DOM cannot leave the region contradicting the flag.
+ * down. They show while the flag is up. Before hiding a region containing focus, the
+ * controller moves focus to the log without interrupting its scroll. A log that needs
+ * a temporary `tabindex="-1"` keeps it until blur.
  *
  * A container that already overflows renders at `scrollTop` 0 — further than
  * `threshold` from the bottom, so unpinned — and flags the first append rather
@@ -75,6 +81,11 @@ const countElements = (nodes: NodeList): number => {
  * re-syncs after a Turbo Stream insert; reduced motion forces an instant jump
  * independently of consumer CSS; auto-scroll never moves focus; the observers and the
  * passive scroll listener are released on `disconnect()` (Turbo navigation included).
+ *
+ * **A Turbo morph preserves both states and the `hasNew` region**, including focus inside it,
+ * when the container and region each retain an authored `id` or `data-value` and all present keys
+ * match. A container that moves during a morph follows the bottom only if it was already
+ * following it.
  */
 export class StickToBottomController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -112,9 +123,21 @@ export class StickToBottomController extends Controller<HTMLElement> {
   #hasNew = false;
   /** Owns `hidden` on the regions declared for the has-new state. */
   readonly #hasNewRegion = new StateRegions(
-    { whenTrue: () => this.hasNewTargets },
-    this.identifier,
+    focusRegions(
+      () => this.hasNewTargets,
+      () => this.#connected,
+      (region) => this.#returnFocus(region),
+    ),
+    this,
   );
+  /** Own the two state hooks on the container. */
+  readonly #pinnedHook = new AttributeLease<HTMLElement>("data-pinned", this);
+  readonly #hasNewHook = new AttributeLease<HTMLElement>("data-has-new", this);
+  /** Tells an in-page move, which keeps the state, from a real detach. */
+  readonly #gate = new DetachGate();
+
+  /** Makes the log a programmatic destination without adding a Tab stop. */
+  readonly #tabindex = new TabindexLoan("-1", this.identifier);
 
   readonly #onScroll = (): void => this.#updatePinned();
 
@@ -127,19 +150,27 @@ export class StickToBottomController extends Controller<HTMLElement> {
   readonly #listeners = new ListenerSet();
 
   override connect(): void {
+    const moved = this.#gate.pending;
     this.#morphRender.observe(this.element);
     this.#connected = true;
+    this.#tabindex.reclaim(this.element);
+    this.#listeners.add(this.element, "blur", () => this.#tabindex.return(this.element));
     // Instant whatever `behavior` says, overriding a consumer's `scroll-behavior: smooth`:
     // an animated jump emits scroll events on the way down, each recomputing pinned from a
     // position still far from the bottom, so the container would unpin (and re-pin)
     // mid-flight before it ever settles.
-    if (this.pinOnConnectValue && this.#measurable()) this.#scrollToBottom("instant");
+    // A container that only moved goes to the bottom where it was following it.
+    const follows = moved ? this.#pinned : this.pinOnConnectValue;
+    if (follows && this.#measurable()) this.#scrollToBottom("instant");
     // Read the state back from where the container actually is, asked for a jump or not: a
     // request the engine does not honor must leave it unpinned, so the next append is
     // flagged rather than swallowed. Both hooks are re-derived here, so a stale data-pinned
     // or data-has-new a Turbo cache restore brought back is dropped: has-new records an
-    // arrival this connection has not seen, and nothing in the DOM can attest to one.
-    this.#setHasNew(false);
+    // arrival this connection has not seen, and nothing in the DOM can attest to one. The
+    // same instance after a move has seen it, and keeps it.
+    this.#setHasNew(moved && this.#hasNew);
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
     this.#pinned = this.#isPinned();
     this.#reflectPinned();
 
@@ -154,8 +185,15 @@ export class StickToBottomController extends Controller<HTMLElement> {
     this.#morphRender.disconnect();
     this.#connected = false;
     this.#listeners.dispose();
+    this.#tabindex.returnAll();
     this.#stopWatching();
     this.#stopWaitingForLayout();
+    this.#gate.disconnected(this, () => {
+      // What leaves the page keeps its state, for the cached copy to show.
+      if (!this.element.isConnected || !DetachGate.isDetached(this)) return;
+      this.#pinnedHook.return(this.element);
+      this.#hasNewHook.return(this.element);
+    });
   }
 
   /** Moves the append watch onto a `content` target that arrived at runtime. */
@@ -179,7 +217,16 @@ export class StickToBottomController extends Controller<HTMLElement> {
    */
   hasNewTargetConnected(): void {
     if (!this.#connected) return;
-    this.#hasNewRegion.reflect(this.element, this.#hasNew);
+    this.#reflectHasNew();
+  }
+
+  /**
+   * Gives a region that is no has-new region any more the author's `hidden` back. One that
+   * another owner shows for now stays with that owner, who moves focus out before hiding it.
+   */
+  hasNewTargetDisconnected(region: HTMLElement): void {
+    if (isOwnTarget(this, this.hasNewTargets, region) || region.hidden === this.#hasNew) return;
+    this.#hasNewRegion.depart(region);
   }
 
   /**
@@ -239,12 +286,8 @@ export class StickToBottomController extends Controller<HTMLElement> {
 
   /** Mirrors the current `#pinned` onto the state hooks (clearing has-new once pinned). */
   #reflectPinned(): void {
-    if (this.#pinned) {
-      this.element.setAttribute("data-pinned", "true");
-      this.#setHasNew(false); // caught up with the bottom
-    } else {
-      this.element.removeAttribute("data-pinned");
-    }
+    this.#pinnedHook.write(this.element, this.#pinned ? "true" : null);
+    if (this.#pinned) this.#setHasNew(false); // caught up with the bottom
   }
 
   /**
@@ -253,12 +296,28 @@ export class StickToBottomController extends Controller<HTMLElement> {
    */
   #setHasNew(hasNew: boolean): void {
     this.#hasNew = hasNew;
-    if (hasNew) {
-      this.element.setAttribute("data-has-new", "true");
-    } else {
-      this.element.removeAttribute("data-has-new");
+    this.#hasNewHook.write(this.element, hasNew ? "true" : null);
+    this.#reflectHasNew();
+  }
+
+  /** Reflects the flag even when another owner keeps the region visible. */
+  #reflectHasNew(): void {
+    this.#hasNewRegion.reflect(this.element, this.#hasNew);
+  }
+
+  /** Hands focus back only when this region is about to disappear. */
+  #returnFocus(region: HTMLElement): void {
+    dismissWithin([region]);
+    const log = this.element;
+    if (!flatTreeContains(region, deepActiveElement(log.ownerDocument))) return;
+    // Nothing returns a loan taken once a listener of a modal closed there turned this off.
+    if (!this.#connected) {
+      retreatFromCopy(region);
+      return;
     }
-    this.#hasNewRegion.reflect(this.element, hasNew);
+    this.#tabindex.lend(log, { onlyIfUnfocusable: true });
+    log.focus({ preventScroll: true });
+    if (deepActiveElement(log.ownerDocument) !== log) this.#tabindex.return(log);
   }
 
   /** Whether the container currently sits within `threshold` of its bottom. */
@@ -370,6 +429,7 @@ export class StickToBottomController extends Controller<HTMLElement> {
     if (prefersReducedMotion()) return "instant";
     return this.behaviorValue === "smooth" ? "smooth" : "auto";
   }
+
   /** Current `threshold` declaration resolved against its numeric contract. */
   get #safeThreshold(): number {
     return this.#numbers.read(

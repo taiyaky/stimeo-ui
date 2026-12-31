@@ -1,8 +1,15 @@
 import { AttributeLease, readAttributeLease } from "./attribute_lease";
 import { setAttributeIfChanged } from "./attribute_write";
+import type { LeaseHost } from "./element_morphs";
 
 /** A template's intent, its expected attribute value and whether the author took over. */
-type TemplateState = { source: string; expected: string | null; yielded: boolean };
+type TemplateState = {
+  source: string;
+  expected: string | null;
+  yielded: boolean;
+  /** The author's value beneath the last write or release; no record carries it. */
+  original?: string | null;
+};
 
 /**
  * A template-derived base attribute that yields to later author edits.
@@ -11,11 +18,11 @@ type TemplateState = { source: string; expected: string | null; yielded: boolean
  * template intent: a different source starts a new lease, while an unchanged source
  * keeps a yielded value until explicitly removed and set again. The intent record
  * travels with a copied element; live intent also survives a morph dropping records.
- * A morph that drops the intent record and puts the original value back has lost
- * derived output rather than taken it over, so rendering continues; one that writes
- * a different value yields like an author edit. Releasing returns the original value
- * without forgetting a yield. Attribute values are compared as strings, so an author's
- * identical write cannot be distinguished.
+ * A morph that sends the author's value again has lost derived output rather than taken
+ * it over, so rendering continues; one that sends a different value yields like an author
+ * edit, also while another owner's value covers it. Releasing returns the author's value
+ * without forgetting a yield. Attribute values are compared as strings, so an identical
+ * write by the author, or a server's value equal to the derived text, is no take-over.
  * With no intent or lease to return, an empty source leaves the element unchanged.
  */
 export class TemplateAttributeLease<T extends Element = Element> {
@@ -26,11 +33,11 @@ export class TemplateAttributeLease<T extends Element = Element> {
   readonly #states = new WeakMap<T, TemplateState>();
 
   /** Names the derived attribute and the controller owning its template. */
-  constructor(attribute: string, owner: string) {
+  constructor(attribute: string, host: LeaseHost) {
     this.#attribute = attribute;
-    this.#owner = owner;
-    this.#lease = new AttributeLease(attribute, owner, { base: true, preserveAuthor: true });
-    this.#record = `data-${owner}-${attribute}-template`;
+    this.#owner = host.identifier;
+    this.#lease = new AttributeLease(attribute, host, { base: true, preserveAuthor: true });
+    this.#record = `data-${host.identifier}-${attribute}-template`;
   }
 
   /** Renders a source's derived value; `null` suspends it and an empty source ends it. */
@@ -52,6 +59,7 @@ export class TemplateAttributeLease<T extends Element = Element> {
     if (!state.yielded && this.#continues(element, state)) {
       this.#lease.write(element, value);
       state.expected = value;
+      state.original = this.#view(element, value).original;
     } else {
       state.yielded = true;
       this.#lease.return(element);
@@ -64,22 +72,25 @@ export class TemplateAttributeLease<T extends Element = Element> {
     const state = this.#read(element);
     if (state && !state.yielded) {
       state.yielded = !this.#continues(element, state);
-      if (!state.yielded) state.expected = this.#view(element, null).original;
+      if (!state.yielded) state.expected = state.original = this.#view(element, null).original;
     }
     this.#lease.return(element);
     if (state) this.#mark(element, state);
   }
 
   /**
-   * Whether the attribute is still this writer's: it shows the last write, or a morph
-   * dropped the intent record and restored the original the hold keeps.
+   * Whether the attribute is still this writer's. The author's value is the one it wrote over,
+   * or the server has sent this writer's own text; and the attribute shows the last write or
+   * what a lease wrote on the page a morph brought a copy of, or a morph dropped the intent
+   * record and put the author's value there.
    */
   #continues(element: T, state: TemplateState): boolean {
     const view = this.#view(element, state.expected);
     return (
-      view.allowed ||
-      (!element.hasAttribute(this.#record) &&
-        element.getAttribute(this.#attribute) === view.original)
+      (view.original === state.original || view.original === state.expected) &&
+      (view.allowed ||
+        (!element.hasAttribute(this.#record) &&
+          element.getAttribute(this.#attribute) === view.original))
     );
   }
 
@@ -102,7 +113,7 @@ export class TemplateAttributeLease<T extends Element = Element> {
         typeof yielded !== "boolean"
       )
         return undefined;
-      return { source, expected, yielded };
+      return { source, expected, yielded, original: this.#view(element, expected).original };
     } catch {
       return undefined;
     }

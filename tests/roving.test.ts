@@ -515,6 +515,19 @@ describe("RovingController", () => {
     expect(tabindexes()).toEqual([-1, -1, 0]);
   });
 
+  it("reconciles the Tab stop to the focused item when the morph has moved the group", async () => {
+    await mount();
+    document.body.appendChild(document.createElement("section")).append(group());
+    // A morph moves the group with its focus in place, so no focus event follows it.
+    query("#c").focus();
+    query("#a").tabIndex = 0;
+    query("#c").tabIndex = -1;
+    group().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await tick();
+
+    expect(tabindexes()).toEqual([-1, -1, 0]);
+  });
+
   it("gives the first reachable item added to a disabled group the Tab stop", async () => {
     await mount("", ["-1", "-1", "-1"], ["disabled", "disabled", "disabled"]);
     const added = document.createElement("button");
@@ -526,9 +539,27 @@ describe("RovingController", () => {
     expect(tabindexes()).toEqual([-1, -1, -1]);
   });
 
-  it("keeps the authored tab stop on connect when focus sits on another item", async () => {
-    // Focus continuity belongs to reconciliation, not to the initial establishment:
-    // connect() reads the authored DOM back, so it must not follow focus instead.
+  it("starts at the item the user is on, not at the authored tab stop, and reports no change", async () => {
+    const changes: Event[] = [];
+    document.body.innerHTML = `
+      <div id="group" data-controller="stimeo--roving">
+        <button id="a" data-stimeo--roving-target="item" tabindex="-1">A</button>
+        <button id="b" data-stimeo--roving-target="item" tabindex="0">B</button>
+        <button id="c" data-stimeo--roving-target="item" tabindex="-1">C</button>
+      </div>`;
+    group().addEventListener("stimeo--roving:change", (event) => changes.push(event));
+    query("#a").focus();
+    application = Application.start();
+    application.register("stimeo--roving", RovingController);
+    await tick();
+    expect(tabindexes()).toEqual([0, -1, -1]);
+    expect(changes).toEqual([]);
+  });
+
+  it.each([
+    ["inert", { inert: true }],
+    ["hidden by a style alone", { checkVisibility: () => false }],
+  ])("starts at the authored tab stop when the item with the focus is %s", async (_, state) => {
     document.body.innerHTML = `
       <div id="group" data-controller="stimeo--roving">
         <button id="a" data-stimeo--roving-target="item" tabindex="-1">A</button>
@@ -536,9 +567,13 @@ describe("RovingController", () => {
         <button id="c" data-stimeo--roving-target="item" tabindex="-1">C</button>
       </div>`;
     query("#a").focus();
+    Object.assign(query("#a"), state);
+    // An engine goes on naming it as the active element until it next updates the rendering.
+    expect(document.activeElement).toBe(query("#a"));
     application = Application.start();
     application.register("stimeo--roving", RovingController);
     await tick();
+
     expect(tabindexes()).toEqual([-1, 0, -1]);
   });
 

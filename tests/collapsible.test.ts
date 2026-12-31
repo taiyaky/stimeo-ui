@@ -1,12 +1,14 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CollapsibleController } from "../src/controllers/collapsible_controller";
+import { isLeaving } from "../src/utils/retreat_focus";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
-import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphAttributes } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link CollapsibleController}: the APG Disclosure contract
@@ -241,7 +243,7 @@ describe("CollapsibleController", () => {
     replacement.hidden = true;
 
     content().replaceWith(replacement);
-    controller().contentTargetConnected(replacement);
+    controller().contentTargetConnected();
 
     expect(replacement.getAttribute("data-state")).toBe("open");
     expect(replacement.hidden).toBe(false);
@@ -490,7 +492,7 @@ describe("CollapsibleController", () => {
       expect(closingContent.getAttribute("data-state")).toBe("closed");
     });
 
-    it("cancels the old wait once a replacement content connects ahead of it", () => {
+    it("hides the closing content at once when another content connects ahead of it", () => {
       stubTransition("200ms");
       vi.useFakeTimers();
       trigger().click();
@@ -499,8 +501,15 @@ describe("CollapsibleController", () => {
       const replacement = document.createElement("div");
       replacement.setAttribute("data-stimeo--collapsible-target", "content");
 
+      expect(oldContent.hasAttribute("inert")).toBe(true);
+
       oldContent.before(replacement);
-      controller().contentTargetConnected(replacement);
+      controller().contentTargetConnected();
+
+      expect(oldContent.hidden).toBe(true);
+      expect(oldContent.hasAttribute("inert")).toBe(false);
+      // The wait is over with it: the page can show the element without losing it again.
+      oldContent.hidden = false;
       finishTransition(oldContent);
       vi.advanceTimersByTime(250);
 
@@ -637,6 +646,74 @@ describe("CollapsibleController", () => {
     expect(query("[data-stimeo--collapsible-target='collapsedLabel']", successor).hidden).toBe(
       false,
     );
+  });
+
+  it.each([
+    ["open", "its content after it"],
+    ["open", "its content before it"],
+    ["closed", "its content after it"],
+    ["closed", "its content before it"],
+  ])(
+    "starts a trigger and a content that are replaced together from what they say: %s, %s",
+    async (state, order) => {
+      const parts = (open: boolean) => {
+        const pair = [
+          `<button data-stimeo--collapsible-target="trigger" aria-expanded="${open}"></button>`,
+          '<div data-stimeo--collapsible-target="content"></div>',
+        ];
+        return (order === "its content after it" ? pair : pair.reverse()).join("");
+      };
+      await restart(`<div data-controller="stimeo--collapsible">${parts(state !== "open")}</div>`);
+      const root = query("[data-controller='stimeo--collapsible']");
+      root.innerHTML = parts(state === "open");
+      await tick();
+
+      expect(trigger().getAttribute("aria-expanded")).toBe(String(state === "open"));
+      expect(content().getAttribute("data-state")).toBe(state);
+      expect(content().hidden).toBe(state === "closed");
+    },
+  );
+
+  it("leaves what the page wrote on its trigger alone when only the content is another", async () => {
+    await restart(`
+      <div data-controller="stimeo--collapsible">
+        <button data-stimeo--collapsible-target="trigger"></button>
+        <div data-stimeo--collapsible-target="content"></div>
+      </div>`);
+    const button = trigger();
+    button.setAttribute("aria-expanded", "true");
+    const next = document.createElement("div");
+    next.setAttribute("data-stimeo--collapsible-target", "content");
+    content().replaceWith(next);
+    await tick();
+    expect(next.getAttribute("data-state")).toBe("open");
+
+    button.removeAttribute("data-stimeo--collapsible-target");
+    await tick();
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("closes a content that is behind another one when it connects again", async () => {
+    await restart(`
+      <div data-controller="stimeo--collapsible">
+        <button data-stimeo--collapsible-target="trigger" aria-expanded="true"></button>
+        <div id="former" data-stimeo--collapsible-target="content"></div>
+      </div>`);
+    const [root, former] = [query("[data-controller='stimeo--collapsible']"), query("#former")];
+    expect(former.getAttribute("data-state")).toBe("open");
+    root.remove();
+    await tick();
+    former.insertAdjacentHTML(
+      "beforebegin",
+      '<div id="ahead" data-stimeo--collapsible-target="content"></div>',
+    );
+    document.body.append(root);
+    await tick();
+
+    expect(query("#ahead").getAttribute("data-state")).toBe("open");
+    expect(query("#ahead").hidden).toBe(false);
+    expect(former.getAttribute("data-state")).toBe("closed");
+    expect(former.hidden).toBe(true);
   });
 
   it("keeps working when its only trigger leaves", async () => {
@@ -935,6 +1012,27 @@ describe("CollapsibleController", () => {
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("leaves the trigger and the content that stay as written once it is turned off", async () => {
+    await restart(`
+      <div data-controller="stimeo--collapsible">
+        <button data-stimeo--collapsible-target="trigger" aria-expanded="false">First</button>
+        <button data-stimeo--collapsible-target="trigger">Second</button>
+        <div data-stimeo--collapsible-target="content" hidden>First details</div>
+        <div data-stimeo--collapsible-target="content">Second details</div>
+      </div>`);
+
+    // Stimulus hears of both departures only as it disconnects the controller.
+    trigger().removeAttribute("data-stimeo--collapsible-target");
+    content().removeAttribute("data-stimeo--collapsible-target");
+    application.unload("stimeo--collapsible");
+    await tick();
+
+    expect(trigger().textContent).toBe("Second");
+    expect(trigger().hasAttribute("aria-expanded")).toBe(false);
+    expect(content().textContent).toBe("Second details");
+    expect(content().hidden).toBe(false);
+  });
+
   // --- Expanded / collapsed labels ---
 
   /**
@@ -1229,6 +1327,371 @@ describe("CollapsibleController", () => {
       } finally {
         spy.mockRestore();
       }
+    });
+  });
+
+  // --- Content on its way out ---
+
+  /**
+   * From the close until its transition ends the content is on screen as presentation only.
+   * The transition is declared on the element, so the rest of the page keeps its own computed
+   * style and focus can be moved for real.
+   */
+  describe("while the content is on its way out", () => {
+    const outgoing = (style = "transition-property: height; transition-duration: 200ms") => `
+      <button id="before">Before</button>
+      <div data-controller="stimeo--collapsible">
+        <button data-stimeo--collapsible-target="trigger"
+                data-action="stimeo--collapsible#toggle"
+                aria-expanded="true" aria-controls="more">
+          <span data-stimeo--collapsible-target="collapsedLabel" hidden>Show</span>
+          <span data-stimeo--collapsible-target="expandedLabel">Hide</span>
+        </button>
+        <div id="more" data-stimeo--collapsible-target="content" data-state="open"
+             style="${style}"><button id="inside">Inside</button></div>
+      </div>
+      <button id="next">Next</button>`;
+
+    const inside = () => query<HTMLButtonElement>("#inside");
+    const label = () => query("[data-stimeo--collapsible-target='expandedLabel']");
+    /** What one moment of the exit looks like to a listener. */
+    const moment = (name: string) =>
+      [
+        name,
+        trigger().getAttribute("aria-expanded"),
+        content().getAttribute("data-state"),
+        label().hidden ? "label swapped" : "label kept",
+        content().hasAttribute("inert") ? "inert" : "live",
+        content().hidden ? "hidden" : "shown",
+      ].join(" / ");
+    const expectShownAgain = () => {
+      expect(content().getAttribute("data-state")).toBe("open");
+      expect(content().hasAttribute("inert")).toBe(false);
+      vi.advanceTimersByTime(250);
+      expect(content().hidden).toBe(false);
+      expect(content().getAttributeNames()).not.toContain("data-stimeo--collapsible-inert-lease");
+    };
+
+    beforeEach(async () => {
+      await restart(outgoing());
+      vi.useFakeTimers();
+    });
+
+    it("writes the state, reports it, moves focus out, then makes the content inert until it hides", () => {
+      const seen: string[] = [];
+      document.addEventListener("stimeo--collapsible:close", () => seen.push(moment("close")), {
+        once: true,
+      });
+      trigger().addEventListener("focus", () => seen.push(moment("focus")));
+      inside().focus();
+
+      controller().toggle();
+
+      expect(seen).toEqual([
+        "close / false / closed / label swapped / live / shown",
+        "focus / false / closed / label swapped / live / shown",
+      ]);
+      expect(document.activeElement).toBe(trigger());
+      expect(content().getAttribute("inert")).toBe("");
+      expect(isLeaving(inside())).toBe(true);
+      vi.advanceTimersByTime(249);
+      expect(content().hidden).toBe(false);
+      expect(content().getAttribute("inert")).toBe("");
+
+      vi.advanceTimersByTime(1);
+
+      expect(content().hidden).toBe(true);
+      expect(content().hasAttribute("inert")).toBe(false);
+      expect(isLeaving(inside())).toBe(false);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("moves focus out before the content hides when nothing delays it", async () => {
+      vi.useRealTimers();
+      await restart(outgoing(""));
+      const seen: string[] = [];
+      document.addEventListener("stimeo--collapsible:close", () => seen.push(moment("close")), {
+        once: true,
+      });
+      trigger().addEventListener("focus", () => seen.push(moment("focus")));
+      inside().focus();
+
+      controller().toggle();
+
+      expect(seen).toEqual([
+        "close / false / closed / label swapped / live / shown",
+        "focus / false / closed / label swapped / live / shown",
+      ]);
+      expect(content().hidden).toBe(true);
+      expect(content().hasAttribute("inert")).toBe(false);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("moves focus to the next Tab stop when the trigger cannot take it", () => {
+      trigger().disabled = true;
+      inside().focus();
+
+      controller().toggle();
+
+      expect(document.activeElement).toBe(query("#next"));
+      expect(content().hasAttribute("inert")).toBe(true);
+    });
+
+    it("moves focus to the next Tab stop when there is no trigger", async () => {
+      vi.useRealTimers();
+      await restart(`
+        <button id="before">Before</button>
+        <div data-controller="stimeo--collapsible">
+          <div data-stimeo--collapsible-target="content" data-state="open">
+            <button id="inside">Inside</button></div>
+        </div>
+        <button id="next">Next</button>`);
+      inside().focus();
+
+      controller().toggle();
+
+      expect(content().hidden).toBe(true);
+      expect(document.activeElement).toBe(query("#next"));
+    });
+
+    it("leaves focus outside the content where it is", () => {
+      query("#before").focus();
+      const move = vi.spyOn(trigger(), "focus");
+
+      controller().toggle();
+
+      expect(move).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(query("#before"));
+      expect(content().hasAttribute("inert")).toBe(true);
+    });
+
+    it("moves no focus and hides nothing when a close listener opens it again", () => {
+      document.addEventListener("stimeo--collapsible:close", () => controller().toggle(), {
+        once: true,
+      });
+      inside().focus();
+      const move = vi.spyOn(trigger(), "focus");
+
+      controller().toggle();
+
+      expect(move).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(inside());
+      expectShownAgain();
+    });
+
+    it("hides nothing when the focus it moves out opens it again", () => {
+      trigger().addEventListener("focus", () => controller().toggle(), { once: true });
+      inside().focus();
+
+      controller().toggle();
+
+      expect(document.activeElement).toBe(trigger());
+      expectShownAgain();
+    });
+
+    it("covers nothing when a close listener takes the controller away", () => {
+      document.addEventListener(
+        "stimeo--collapsible:close",
+        () => application.unload("stimeo--collapsible"),
+        { once: true },
+      );
+      inside().focus();
+
+      controller().toggle();
+      vi.advanceTimersByTime(250);
+
+      expect(document.activeElement).toBe(inside());
+      expect(content().hasAttribute("inert")).toBe(false);
+      expect(content().hidden).toBe(false);
+    });
+
+    it("gives back a content that stops being one as its focus moves out", async () => {
+      const departing = content();
+      trigger().addEventListener("focus", () =>
+        departing.removeAttribute("data-stimeo--collapsible-target"),
+      );
+      inside().focus();
+
+      controller().toggle();
+
+      // It could be back within the task, so it goes with the region until its leave is reported.
+      expect(departing.hasAttribute("inert")).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(departing.hasAttribute("inert")).toBe(false);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(departing.hasAttribute("inert")).toBe(false);
+      expect(departing.hidden).toBe(false);
+      expect(departing.getAttribute("data-state")).toBe("open");
+    });
+
+    it("gives the content back before it reports a reopening", () => {
+      controller().toggle();
+      expect(content().hasAttribute("inert")).toBe(true);
+      const seen: string[] = [];
+      document.addEventListener("stimeo--collapsible:open", () => seen.push(moment("open")), {
+        once: true,
+      });
+
+      controller().toggle();
+
+      expect(seen).toEqual(["open / true / open / label kept / live / shown"]);
+      expectShownAgain();
+    });
+
+    it("keeps the content inert and closed through a morph that still renders it", async () => {
+      controller().toggle();
+      morphAttributes(content(), {
+        "data-stimeo--collapsible-target": "content",
+        style: "transition-property: height; transition-duration: 200ms",
+      });
+      // The control: the morph took both the inert and the state off.
+      expect(content().hasAttribute("inert")).toBe(false);
+      expect(content().hasAttribute("data-state")).toBe(false);
+
+      await flushMicrotasks();
+
+      expect(content().getAttribute("inert")).toBe("");
+      expect(content().getAttribute("data-state")).toBe("closed");
+      vi.advanceTimersByTime(250);
+      expect(content().hidden).toBe(true);
+      expect(content().hasAttribute("inert")).toBe(false);
+    });
+
+    it("ends the exit when a morph renders the region open", async () => {
+      controller().toggle();
+      morphAttributes(content(), {
+        "data-stimeo--collapsible-target": "content",
+        "data-state": "open",
+        style: "transition-property: height; transition-duration: 200ms",
+      });
+      trigger().setAttribute("aria-expanded", "true");
+
+      await flushMicrotasks();
+
+      expect(isLeaving(inside())).toBe(false);
+      expectShownAgain();
+    });
+
+    it("shows its state again on a morph while no exit runs, and holds nothing", async () => {
+      for (const state of ["open", "closed"]) {
+        if (state === "closed") {
+          controller().toggle();
+          vi.advanceTimersByTime(250);
+        }
+        morphAttributes(content(), { "data-stimeo--collapsible-target": "content" });
+        await flushMicrotasks();
+        expect(content().getAttribute("data-state")).toBe(state);
+        expect(content().hidden).toBe(state === "closed");
+        expect(content().inert).toBe(false);
+      }
+    });
+
+    it("repairs nothing once disconnected", async () => {
+      controller().toggle();
+      const instance = controller();
+      instance.disconnect();
+      morphAttributes(content(), { "data-stimeo--collapsible-target": "content" });
+      await flushMicrotasks();
+
+      expect(content().hasAttribute("inert")).toBe(false);
+      expect(content().hasAttribute("data-state")).toBe(false);
+    });
+
+    it("gives the inert back when it disconnects mid-exit", () => {
+      controller().toggle();
+      controller().disconnect();
+
+      expect(content().hasAttribute("inert")).toBe(false);
+      expect(isLeaving(inside())).toBe(false);
+    });
+
+    it("comes back closed and operable on a page restored from a copy taken mid-exit", async () => {
+      vi.useRealTimers();
+      controller().toggle();
+      expect(content().hasAttribute("inert")).toBe(true);
+
+      application = await restoreFromCache(application, (restored) =>
+        restored.register("stimeo--collapsible", CollapsibleController),
+      );
+
+      expect(content().hidden).toBe(true);
+      expect(content().hasAttribute("inert")).toBe(false);
+      trigger().click();
+      expect(content().hidden).toBe(false);
+      expect(content().hasAttribute("inert")).toBe(false);
+      expect(content().getAttributeNames()).not.toContain("data-stimeo--collapsible-inert-lease");
+    });
+
+    it("gives back the inert a replacement was copied with mid-exit", async () => {
+      controller().toggle();
+      const replacement = content().cloneNode(true) as HTMLElement;
+      expect(replacement.hasAttribute("inert")).toBe(true);
+      content().replaceWith(replacement);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(replacement.hidden).toBe(true);
+      expect(replacement.hasAttribute("inert")).toBe(false);
+      controller().toggle();
+      expect(replacement.hidden).toBe(false);
+      expect(replacement.hasAttribute("inert")).toBe(false);
+    });
+
+    it("leaves content on screen that the page marks open before the exit ends", () => {
+      controller().toggle();
+      content().setAttribute("data-state", "open");
+      vi.advanceTimersByTime(250);
+
+      expect(content().hidden).toBe(false);
+      expect(content().hasAttribute("inert")).toBe(false);
+    });
+
+    it("gives the inert back to a content that stops being one mid-exit", async () => {
+      controller().toggle();
+      const departing = content();
+      departing.removeAttribute("data-stimeo--collapsible-target");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(departing.hasAttribute("inert")).toBe(false);
+      expect(departing.hidden).toBe(false);
+      expect(departing.getAttribute("data-state")).toBe("open");
+    });
+
+    it("moves focus out of a content that arrives closed", async () => {
+      vi.useRealTimers();
+      trigger().click();
+      const arriving = document.createElement("div");
+      arriving.innerHTML = '<button id="arrived">Arrived</button>';
+      content().after(arriving);
+      query("#arrived").focus();
+      content().remove();
+      arriving.setAttribute("data-stimeo--collapsible-target", "content");
+      await tick();
+
+      expect(arriving.hidden).toBe(true);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("moves focus out of a closed content as it connects", async () => {
+      vi.useRealTimers();
+      document.body.innerHTML = outgoing("")
+        .replace('aria-expanded="true"', 'aria-expanded="false"')
+        .replace('data-state="open"', 'data-state="closed"');
+      inside().focus();
+      await tick();
+
+      expect(content().hidden).toBe(true);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("leaves the region as it is for a call that arrives after it disconnected", () => {
+      const instance = controller();
+      instance.disconnect();
+      instance.toggle();
+      vi.advanceTimersByTime(250);
+
+      expect(trigger().getAttribute("aria-expanded")).toBe("true");
+      expect(content().getAttribute("data-state")).toBe("open");
+      expect(content().hidden).toBe(false);
     });
   });
 

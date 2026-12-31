@@ -7,6 +7,7 @@ import { press as pressKey, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents, type StateEventCapture } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /**
@@ -623,7 +624,7 @@ describe("SwitchController", () => {
     expect(events.names()).toEqual([]);
     events.stop();
 
-    // The observer must re-arm after writing the first batch of defaults.
+    // The switch still observes page changes after restoring its defaults.
     sw().removeAttribute("aria-checked");
     await tick();
     expect(sw().getAttribute("aria-checked")).toBe("false");
@@ -771,9 +772,9 @@ describe("SwitchController", () => {
   // --- Page-driven moves ---
 
   /**
-   * `change` is the user's toggle; a checked state the page moves — a morph that
-   * writes or strips `aria-checked`, a host that stops supporting the switch —
-   * is `reconcile`, once per batch and never on connect.
+   * `change` describes a user toggle. When the page changes the checked state,
+   * `reconcile` reports it once per batch. Connecting is silent unless a morph moved
+   * the switch and changed its checked state.
    */
   describe("page-driven moves", () => {
     let events: StateEventCapture;
@@ -1002,9 +1003,10 @@ describe("SwitchController", () => {
       await withField("true");
       const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
-        field().remove();
+        const former = field();
+        former.remove();
         await tick();
-        expect(() => instance().fieldTargetDisconnected()).not.toThrow();
+        expect(() => instance().fieldTargetDisconnected(former)).not.toThrow();
         await tick();
         expect(errors).not.toHaveBeenCalled();
       } finally {
@@ -1067,8 +1069,8 @@ describe("SwitchController", () => {
       await tick();
       await tick();
 
-      // Observation resumes before the report, so the listener's write is a page
-      // change of its own: the next pass reports it and the field follows it.
+      // The listener's write is a separate page change. The next pass reports
+      // it and updates the field.
       expect(heard()).toEqual([
         { name: "reconcile", detail: { checked: true } },
         { name: "reconcile", detail: { checked: false } },
@@ -1256,4 +1258,23 @@ describe("SwitchController settled reports", () => {
     expect(seen).toEqual(["change:true"]);
     expect(submitted()).toBe("true");
   });
+});
+
+/** What SwitchController writes, or reads, while the token of one of its targets is briefly away. */
+describe("SwitchController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "switch",
+      SwitchController,
+      (part) => `<input ${part("field")} type="hidden">`,
+      'role="switch" aria-checked="false" aria-label="Alerts" tabindex="0"',
+      {
+        field: gap.mirrored(
+          ".value",
+          (controller) => void controller.toggle?.(),
+          (controller) => void controller.toggle?.(),
+        ),
+      },
+    ),
+  ]);
 });

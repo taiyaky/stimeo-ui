@@ -1,5 +1,8 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -61,18 +64,21 @@ const OWNED_STATUS = "owns-status";
  * milliseconds.
  *
  * @remarks
- * Behavior only — slot text is updated, not styled. Pause/resume shifts an
- * internal time anchor so the displayed amount is preserved across a pause, down
- * to the second actually on screen: resuming continues from that reading rather
- * than from the fraction behind it, so the first tick after a resume steps by one
- * unit like every other. The run state lives in `data-state` and the markup is its
- * source of truth — `autostart` only decides the state of a timer whose markup does
- * not carry one. The interval is owned by `SafeInterval` and torn down on
- * `disconnect()` (Turbo navigation included); nothing else needs carrying across,
- * because every reading is re-derived from `deadline` and the wall clock. A change to
- * `interval` while the timer runs re-arms the tick at the new period, keeping the run
- * state, the reading and the completion; a paused or completed timer picks it up when
- * it next runs.
+ * Behavior only — slot text is updated, not styled. Pause/resume shifts an internal time
+ * anchor so the displayed amount is preserved across a pause, down to the second actually on
+ * screen: resuming continues from that reading rather than from the fraction behind it, so the
+ * first tick after a resume steps by one unit like every other. The run state lives in `data-state`
+ * and the markup is its source of truth — `autostart` only decides the state of a timer whose
+ * markup does not carry one. The interval is owned by `SafeInterval` and torn down on
+ * `disconnect()` (Turbo navigation included). A new instance derives its reading from `deadline`
+ * and the wall clock. One that is connected again, as a morph that moves the element does, goes on
+ * from its own anchor and the amount it was paused at, for as long as the page declares the same
+ * `deadline`, `direction` and run state. A Turbo morph changes the run state where the server
+ * renders another `data-state` than the one it rendered last, or where the timer lacks a
+ * matching authored `id` or `data-value`. At least one key must be present, and all present
+ * keys must match. A state the server leaves out says nothing. A change to `interval` while
+ * the timer runs re-arms the tick at the new period, keeping the run state, the reading and
+ * the completion. A paused or completed timer picks it up when it next runs.
  */
 export class CountdownController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -99,17 +105,11 @@ export class CountdownController extends Controller<HTMLElement> {
   static actions = ["pause", "reset", "resume", "start"] as const;
   static events = ["complete", "tick"] as const;
 
-  declare readonly daysTarget: HTMLElement;
-  declare readonly hoursTarget: HTMLElement;
-  declare readonly minutesTarget: HTMLElement;
-  declare readonly secondsTarget: HTMLElement;
-  declare readonly statusTarget: HTMLElement;
+  declare readonly daysTargets: HTMLElement[];
+  declare readonly hoursTargets: HTMLElement[];
+  declare readonly minutesTargets: HTMLElement[];
+  declare readonly secondsTargets: HTMLElement[];
   declare readonly statusTargets: HTMLElement[];
-  declare readonly hasDaysTarget: boolean;
-  declare readonly hasHoursTarget: boolean;
-  declare readonly hasMinutesTarget: boolean;
-  declare readonly hasSecondsTarget: boolean;
-  declare readonly hasStatusTarget: boolean;
 
   declare deadlineValue: string;
   declare intervalValue: number;
@@ -133,6 +133,8 @@ export class CountdownController extends Controller<HTMLElement> {
 
   /** Epoch-ms anchor: the deadline (down) or the count-up origin (up). */
   #reference = 0;
+  /** The declaration that set the anchor; a resume moves the anchor away from it. */
+  #anchoredTo = "";
   /** Amount (ms) captured at pause, so resume can restore the same display. */
   #pausedAmount = 0;
   /**
@@ -142,43 +144,66 @@ export class CountdownController extends Controller<HTMLElement> {
    * makes the first tick after a resume step by two units.
    */
   #renderedAmount = 0;
-  #phase = "paused";
+  /** Owns the `data-state` that carries the phase. */
+  readonly #stateLease = new AttributeLease<HTMLElement>("data-state", this);
+  /** The phase last published, or `null` before the first connection settles one. */
+  #phase: string | null = null;
   #valuesDirty = false;
   readonly #statusText = new OwnedText(this.#ownedStatus);
+  /** The slots that show the reading, and the earlier ones still held. */
+  readonly #days = new HeldTarget(this, "days", () => this.daysTargets);
+  readonly #hours = new HeldTarget(this, "hours", () => this.hoursTargets);
+  readonly #minutes = new HeldTarget(this, "minutes", () => this.minutesTargets);
+  readonly #seconds = new HeldTarget(this, "seconds", () => this.secondsTargets);
+  /** The slot for the completion text, and the earlier ones still held. */
+  readonly #statuses = new HeldTarget(
+    this,
+    "status",
+    () => this.statusTargets,
+    (status) => {
+      if (this.#ownsStatus(status)) this.#statusText.forget(status);
+    },
+  );
 
   override connect(): void {
     this.#connected = true;
+    for (const held of [this.#days, this.#hours, this.#minutes, this.#seconds, this.#statuses]) {
+      held.connect();
+    }
     this.#resync.observe(this.element);
     this.#valuesDirty = false;
-    this.#initReference();
-    const amount = this.#currentAmount();
+    // A morph can take the attribute and move the element, which connects this instance again.
+    const authored = this.element.getAttribute("data-state") ?? this.#phase;
+    this.#settle(authored ?? "paused");
+    // With neither, this is the declarative first render, the only thing `autostart` governs.
+    if (authored === null && this.autostartValue) this.start();
+  }
+
+  /** Settles the reading and the run state on `authored`. */
+  #settle(authored: string): void {
+    // An instance connected again keeps its anchor and the amount it rests at: time passed
+    // while it was paused, and only another declaration or run state takes that back.
+    const isKept = this.#anchoredTo === this.#declaredAnchor;
+    if (!isKept) this.#initReference();
+    const rests = isKept && this.#phase === "paused" && authored === "paused";
+    const amount = rests ? this.#pausedAmount : this.#currentAmount();
     this.#render(amount);
     // Remember what is on screen so resume() continues from it instead of snapping
     // the anchor to now (which would settle a countdown at once).
     this.#pausedAmount = this.#renderedAmount;
 
-    const authored = this.element.getAttribute("data-state");
-    this.#phase = authored ?? "paused";
     // A completion that is still settled stands. Dropping it to the resting state
     // would let a later resume() cross zero a second time and announce the same
     // completion again; only a reading that no longer settles it — a deadline
     // moved forward, or a count turned `up` — re-arms it.
     const settled = authored === "complete" && this.#isSettled(amount);
-    if (authored === null) {
-      // Nothing to honor: this is the declarative first render, which is the only
-      // thing `autostart` governs.
-      if (this.autostartValue && this.#isValidDeadline) this.start();
-      else this.#setPhase("paused");
-    } else if (!settled) {
-      // A pause the user made survives the round trip, but nothing carries a live
-      // timer across it — a restored "running" has to be re-armed here or it renders
-      // once and freezes, because start() is a no-op while the attribute still says
-      // "running".
-      this.#setPhase("paused");
-      if (authored === "running") this.start();
-    }
-    // Value callbacks ran ahead of this, before the run state above was settled, so a
-    // status still holding this controller's text is brought up to date here.
+    // A pause the user made survives the round trip, but nothing carries a live timer
+    // across it — a restored "running" has to be re-armed here or it renders once and
+    // freezes, because start() is a no-op while the attribute still says "running".
+    this.#setPhase(settled ? "complete" : "paused");
+    if (authored === "running") this.start();
+    // Value callbacks run ahead of the run state settled here, so a status still holding
+    // this controller's text is brought up to date last.
     this.#syncStatus();
   }
 
@@ -187,6 +212,10 @@ export class CountdownController extends Controller<HTMLElement> {
     this.#resync.disconnect();
     this.#intervals.clearAll();
     this.#intervalId = null;
+    // The identifier has left an element that stays on the page.
+    if (this.element.isConnected && DetachGate.isDetached(this)) {
+      this.#stateLease.return(this.element);
+    }
   }
 
   /** Writes the reading on screen into a days slot that arrives at runtime. */
@@ -195,7 +224,8 @@ export class CountdownController extends Controller<HTMLElement> {
   }
 
   /** Writes the reading on screen into the days slot that stays after another leaves. */
-  daysTargetDisconnected(): void {
+  daysTargetDisconnected(slot: HTMLElement): void {
+    this.#days.depart(slot);
     this.#resync.schedule();
   }
 
@@ -205,7 +235,8 @@ export class CountdownController extends Controller<HTMLElement> {
   }
 
   /** Writes the reading on screen into the hours slot that stays after another leaves. */
-  hoursTargetDisconnected(): void {
+  hoursTargetDisconnected(slot: HTMLElement): void {
+    this.#hours.depart(slot);
     this.#resync.schedule();
   }
 
@@ -215,7 +246,8 @@ export class CountdownController extends Controller<HTMLElement> {
   }
 
   /** Writes the reading on screen into the minutes slot that stays after another leaves. */
-  minutesTargetDisconnected(): void {
+  minutesTargetDisconnected(slot: HTMLElement): void {
+    this.#minutes.depart(slot);
     this.#resync.schedule();
   }
 
@@ -225,7 +257,8 @@ export class CountdownController extends Controller<HTMLElement> {
   }
 
   /** Writes the reading on screen into the seconds slot that stays after another leaves. */
-  secondsTargetDisconnected(): void {
+  secondsTargetDisconnected(slot: HTMLElement): void {
+    this.#seconds.depart(slot);
     this.#resync.schedule();
   }
 
@@ -240,9 +273,7 @@ export class CountdownController extends Controller<HTMLElement> {
    * stays in line.
    */
   statusTargetDisconnected(status: HTMLElement): void {
-    if (!this.statusTargets.includes(status) && this.#ownsStatus(status)) {
-      this.#statusText.forget(status);
-    }
+    this.#statuses.depart(status);
     this.#resync.schedule();
   }
 
@@ -294,17 +325,20 @@ export class CountdownController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #syncStatus(): void {
-    if (!this.hasStatusTarget || !this.#ownsStatus(this.statusTarget)) return;
-    if (this.#state === "complete") this.#writeStatus(this.statusTarget, this.completeLabelValue);
-    else this.#releaseStatus(this.statusTarget);
+    this.#statuses.show((status) => {
+      if (!this.#ownsStatus(status)) return;
+      if (this.#state === "complete") this.#writeStatus(status, this.completeLabelValue);
+      else this.#releaseStatus(status);
+    });
   }
 
   /**
    * Points the anchor at the current `deadline` / `direction` and repaints.
    *
-   * Render only: it starts no interval and emits no event, so a morph cannot make a
-   * paused timer run or replay a milestone. A running one needs no restart either —
-   * every tick reads the anchor, so moving it is enough. A running one left without a
+   * Another run state of the server's that a morph brought is taken over as `connect()` takes
+   * the markup's. Everything else is render only: it starts no interval and emits no event, so
+   * a morph cannot make a paused timer run or replay a milestone. A running one needs no restart
+   * either — every tick reads the anchor, so moving it is enough. A running one left without a
    * parseable deadline stops instead and rests paused at zero, since `start()` and
    * `resume()` arm nothing on such an anchor; a parseable deadline declared later
    * repaints it and waits for `resume()`. While paused the stored amount follows the
@@ -317,6 +351,14 @@ export class CountdownController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #resyncToValues(): void {
+    const { element } = this;
+    const rendered = this.#stateLease.displaced(element) && element.getAttribute("data-state");
+    if (rendered) {
+      this.#valuesDirty = false;
+      this.#teardownInterval();
+      this.#settle(rendered);
+      return;
+    }
     this.#setPhase(this.#state);
     if (!this.#valuesDirty) {
       this.#render(this.#renderedAmount);
@@ -467,9 +509,9 @@ export class CountdownController extends Controller<HTMLElement> {
    * any other slot, the consumer's, alone.
    */
   #claimStatus(): void {
-    if (!this.hasStatusTarget) return;
-    const status = this.statusTarget;
     const label = this.completeLabelValue;
+    const status = this.#statuses.resolve();
+    if (!status) return;
     if (label === "" && !this.#isEmpty(status) && !this.#ownsStatus(status)) return;
     this.#writeStatus(status, label);
   }
@@ -520,7 +562,13 @@ export class CountdownController extends Controller<HTMLElement> {
 
   /** Sets the time anchor from the `deadline` value. */
   #initReference(): void {
+    this.#anchoredTo = this.#declaredAnchor;
     this.#reference = Date.parse(this.deadlineValue);
+  }
+
+  /** What the page declares of the anchor: which way to count, and the deadline. */
+  get #declaredAnchor(): string {
+    return `${this.#isDown ? "down" : "up"} ${this.deadlineValue}`;
   }
 
   /** Whether a reading of `amount` leaves nothing to count: only a countdown at zero. */
@@ -545,10 +593,17 @@ export class CountdownController extends Controller<HTMLElement> {
     const minutes = Math.floor((totalSeconds % 3600) / 60);
     const seconds = totalSeconds % 60;
 
-    if (this.hasDaysTarget) this.daysTarget.textContent = String(days);
-    if (this.hasHoursTarget) this.hoursTarget.textContent = this.#pad(hours);
-    if (this.hasMinutesTarget) this.minutesTarget.textContent = this.#pad(minutes);
-    if (this.hasSecondsTarget) this.secondsTarget.textContent = this.#pad(seconds);
+    this.#fill(this.#days, String(days));
+    this.#fill(this.#hours, this.#pad(hours));
+    this.#fill(this.#minutes, this.#pad(minutes));
+    this.#fill(this.#seconds, this.#pad(seconds));
+  }
+
+  /** Writes `text` into a slot. */
+  #fill(slots: HeldTarget, text: string): void {
+    slots.show((slot) => {
+      slot.textContent = text;
+    });
   }
 
   /** Zero-pads a unit to two digits. */
@@ -567,12 +622,12 @@ export class CountdownController extends Controller<HTMLElement> {
   /** Publishes the phase and retains it while a morph removes its output. */
   #setPhase(phase: string): void {
     this.#phase = phase;
-    this.element.setAttribute("data-state", phase);
+    this.#stateLease.write(this.element, phase);
   }
 
   /** Current lifecycle phase as reflected on `data-state`. */
   get #state(): string {
-    return this.element.getAttribute("data-state") ?? this.#phase;
+    return this.element.getAttribute("data-state") ?? this.#phase ?? "paused";
   }
   /** Current `interval` declaration resolved against its numeric contract. */
   get #safeInterval(): number {

@@ -1,8 +1,15 @@
 <%# The progress bar exposes aria-valuenow and --stimeo--progress-ratio (0–1).
-    The buttons dispatch progress:set to update the value. The controller sends a
-    completion message to the shared announcer when progress reaches the maximum. %>
-<div class="progress-demo">
+    The controller sends a completion message to the shared announcer when progress reaches
+    the maximum. The id keeps the value when a Turbo morph renders the page again.
+    demos--progress is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/progress.
+    Save it as app/javascript/controllers/demos/progress_controller.js.
+    The buttons start disabled and stay so until that controller has reached the bar's.
+    autocomplete="off" keeps Firefox from enabling them early on a reload. %>
+<div class="progress-demo" data-controller="demos--progress"
+     data-demos--progress-stimeo--progress-outlet="#progress-demo-bar">
   <div
+    id="progress-demo-bar"
     class="progress"
     data-controller="stimeo--progress"
     role="progressbar"
@@ -13,8 +20,7 @@
     data-stimeo--progress-value-value="40"
     data-stimeo--progress-value-text-value="<%= t('components.progress.demo.value_text') %>"
     data-stimeo--progress-announce-text-value="<%=
-      t('components.progress.demo.announce_complete') %>"
-    data-action="progress:set->stimeo--progress#setValue">
+      t('components.progress.demo.announce_complete') %>">
     <div class="progress__bar" data-stimeo--progress-target="bar"></div>
   </div>
 
@@ -26,7 +32,12 @@
       <button
         class="demo-trigger"
         type="button"
-        data-progress-amount="<%= amount %>">
+        disabled
+        autocomplete="off"
+        data-demos--progress-target="button"
+        data-demos--progress-amount-param="<%= amount %>"
+        data-action="click->demos--progress#setAmount
+                     turbo:morph-element->demos--progress#enableButtons">
         <%= amount %>%
       </button>
     <% end %>

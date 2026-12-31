@@ -1,10 +1,15 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { ExitTail } from "../utils/exit_tail";
 import { FocusTrap } from "../utils/focus_trap";
+import { HeldTarget } from "../utils/held_target";
 import { LivedMark } from "../utils/lived_mark";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { isConcealed, vacate } from "../utils/retreat_focus";
+import { ShownItem } from "../utils/shown_item";
 import { type StateReason, stateReasonFor } from "../utils/state_reason";
-import { TransitionCompletion } from "../utils/transition_completion";
+import { SurfaceLease } from "../utils/surface_lease";
 
 /** Edge a drawer slides from; reflected as `data-placement` for the consumer CSS. */
 type Placement = "left" | "right" | "top" | "bottom";
@@ -18,7 +23,7 @@ type Placement = "left" | "right" | "top" | "bottom";
  *             data-action="click->stimeo--drawer#open">Open panel</button>
  *     <div data-stimeo--drawer-target="overlay"
  *          data-action="click->stimeo--drawer#closeOnBackdrop" hidden>
- *       <div data-stimeo--drawer-target="panel" role="dialog" aria-modal="true"
+ *       <div id="cart" data-stimeo--drawer-target="panel" role="dialog" aria-modal="true"
  *            aria-labelledby="t" data-state="closed" hidden>
  *         <h2 id="t">…</h2>
  *         <button data-action="click->stimeo--drawer#close">Close</button>
@@ -30,7 +35,8 @@ type Placement = "left" | "right" | "top" | "bottom";
  * `stimeo--dialog`; what it adds is the state plumbing an enter/exit *slide*
  * needs: `data-state` (`open`/`closed`) is synced on the panel and overlay so CSS
  * can animate, and `hidden` is applied only *after* the close transition finishes
- * (so the exit animation can play). `placement` is reflected as `data-placement`
+ * (so the exit animation can play). The modal itself ends when closing starts; the
+ * exit transition is presentation only. `placement` is reflected as `data-placement`
  * for the CSS to read — the controller never computes coordinates.
  *
  * @remarks
@@ -42,10 +48,15 @@ type Placement = "left" | "right" | "top" | "bottom";
  * Behavior provided:
  * - {@link DrawerController.open | open}/{@link DrawerController.close | close}
  *   toggle `data-state` and (deferred) `hidden`.
- * - Panel replacements inherit the controller's held state. While no panel resolves, the
+ * - A panel that replaces one of the same item inherits the controller's held state. While no panel resolves, the
  *   overlay remains the modal boundary until a panel returns or the drawer is closed.
  * - On open, focus moves to the first focusable element in the panel.
  * - `Tab`/`Shift+Tab` cycle focus within the panel; `Escape` closes.
+ * - Closing ends the modal at once: the trap, its `Escape` layer, the background
+ *   `inert` and the scroll lock are released and focus returns to where the drawer was
+ *   opened from. Until the exit transition ends the panel and overlay stay rendered and
+ *   `inert`: they take no focus and no pointer input, `Escape` reaches the layer beneath,
+ *   and opening again is an opening like any other.
  * - {@link closeOnBackdrop} closes only when the overlay *itself* is clicked.
  * - Each move of the open state is reported: `stimeo--drawer:open` and
  *   `stimeo--drawer:close` dispatch `{ reason: StateReason }`, as soon as
@@ -54,6 +65,14 @@ type Placement = "left" | "right" | "top" | "bottom";
  *   that leaves the state where it already was, the normalization in
  *   {@link connect}, the reconciliation that follows panel or overlay churn,
  *   and {@link disconnect} are all silent.
+ * - A Turbo morph leaves the drawer open or closed as the user left it, also where it moves the
+ *   element of the controller on the page, while the panel stands for the same item: it has the
+ *   same `id` (or `data-value`), or neither before nor after and the same words, links and values
+ *   of the server's. The drawer follows the server where that renders it open (`data-state="open"`
+ *   or an `open` Value of `true`) after closed or the reverse, and starts over as on a page load
+ *   where the morph brings another item. A panel put in its place without a morph is told the same
+ *   way, and one of another item starts closed. The drawer closes at once then, without an exit
+ *   transition. Neither event reports any of it.
  * - After {@link disconnect} the actions do nothing until the controller
  *   connects again: no state is written, nothing is reported and the focus
  *   trap is not taken.
@@ -67,39 +86,59 @@ export class DrawerController extends Controller<HTMLElement> {
   static actions = ["close", "closeOnBackdrop", "open"] as const;
   static events = ["close", "open"] as const;
 
-  declare readonly triggerTarget: HTMLElement;
-  declare readonly overlayTarget: HTMLElement;
+  declare readonly triggerTargets: HTMLElement[];
   declare readonly overlayTargets: HTMLElement[];
-  declare readonly panelTarget: HTMLElement;
   declare readonly panelTargets: HTMLElement[];
-  declare readonly hasTriggerTarget: boolean;
-  declare readonly hasOverlayTarget: boolean;
-  declare readonly hasPanelTarget: boolean;
 
   declare placementValue: string;
   declare openValue: boolean;
 
-  /** Exact panel currently owned by the modal lifecycle (survives target churn safely). */
-  #activePanel: HTMLElement | null = null;
+  /** The panel that carries the state, and the earlier ones not given back yet. */
+  readonly #panels = new HeldTarget(
+    this,
+    "panel",
+    () => this.panelTargets,
+    (panel) => {
+      this.#hiddenLease.return(panel);
+      this.#stateLease.return(panel);
+      this.#placementLease.return(panel);
+    },
+  );
+  /** The overlay shown with the panel, and the earlier ones not given back yet. */
+  readonly #overlays = new HeldTarget(
+    this,
+    "overlay",
+    () => this.overlayTargets,
+    (overlay) => {
+      this.#hiddenLease.return(overlay);
+      this.#stateLease.return(overlay);
+      this.#exit.release(overlay);
+    },
+  );
+  /** The trigger focus falls back to. */
+  readonly #triggers = new HeldTarget(this, "trigger", () => this.triggerTargets);
   #openState = false;
 
-  /** Owns modal effects; the overlay holds the trap boundary while no panel resolves. */
+  /** Owns modal effects; the overlay holds the trap boundary while there is no panel. */
   readonly #trap = new FocusTrap(
     () =>
-      this.#activePanel ??
-      (this.hasPanelTarget
-        ? this.panelTarget
-        : this.hasOverlayTarget
-          ? this.overlayTarget
-          : this.element),
+      this.#panels.current ??
+      this.panelTargets[0] ??
+      this.#overlays.current ??
+      this.overlayTargets[0] ??
+      this.element,
     {
+      onDismiss: () => this.#close("container"),
       onEscape: () => this.#close("escape"),
-      fallbackFocus: () => (this.hasTriggerTarget ? this.triggerTarget : null),
+      fallbackFocus: () => this.#triggers.resolve(),
     },
   );
 
-  /** Owns the cancellable close-transition wait and its bounded fallback. */
-  readonly #transition = new TransitionCompletion();
+  /**
+   * Runs the exit transition of a drawer that has closed: the panel and overlay stay rendered
+   * and `inert` until it ends, then get `hidden`.
+   */
+  readonly #exit = new ExitTail(this.identifier);
   /** Distinguishes dynamic target churn from callbacks around controller teardown. */
   #connected = false;
 
@@ -112,14 +151,27 @@ export class DrawerController extends Controller<HTMLElement> {
    */
   readonly #lived = new LivedMark(this.identifier);
 
-  readonly #morphRender = new MorphRenderWatcher(() => this.#repair());
+  /** Settles once on what a Turbo morph or a new overlay brought. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle());
+  /** Starts the drawer over once Turbo made another item of its panel. */
+  readonly #item = new ShownItem(this.#panels, (isReplaced) =>
+    this.#follow(!isReplaced && this.#panels.current !== null && this.#readDeclared()),
+  );
+  /** Tells a move of the element within the page from its detach. */
+  readonly #gate = new DetachGate();
+  /** The state the server declared last: whether it renders the drawer open. */
+  #declared = false;
 
   /** Borrows `data-state` on each panel and overlay, to give back when one stops being a target. */
-  readonly #stateLease = new AttributeLease<HTMLElement>("data-state", this.identifier);
+  readonly #stateLease = new AttributeLease<HTMLElement>("data-state", this);
   /** Borrows `hidden` on each panel and overlay, for the same return. */
-  readonly #hiddenLease = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #hiddenLease = new SurfaceLease(this, (part) =>
+    vacate(this.#trap, this.#triggers.resolve(), part),
+  );
   /** Borrows `data-placement` on each panel, for the same return. */
-  readonly #placementLease = new AttributeLease<HTMLElement>("data-placement", this.identifier);
+  readonly #placementLease = new AttributeLease<HTMLElement>("data-placement", this);
+  /** Borrows the `open` Value, which follows the state, on the element. */
+  readonly #openLease = new AttributeLease<HTMLElement>(this.#openAttribute, this);
 
   /**
    * Reflects placement and establishes the initial open/closed state.
@@ -133,109 +185,178 @@ export class DrawerController extends Controller<HTMLElement> {
    * connection leaves `data-<identifier>-lived` on the element, a copy carries it, and a
    * new instance that finds it is on such a copy. The baseline is normalized closed first,
    * silently, so {@link DrawerController.open | open} runs its full reveal and takes the
-   * `FocusTrap` again.
+   * `FocusTrap` again. A copy taken during an exit transition carries that transition's
+   * `inert`, which is given back.
    */
   override connect(): void {
+    const isMoved = this.#gate.pending;
+    this.#gate.cancel();
     const restored = this.#lived.connect(this.element) === "restored";
     this.#trap.connect();
-    this.#morphRender.observe(this.element);
+    this.#morphs.observe(this.element);
+    if (!isMoved) this.#item.observe(this.element);
     this.#connected = true;
-    this.#activePanel = this.hasPanelTarget ? this.panelTarget : null;
+    this.#item.connect();
+    this.#overlays.connect();
+    this.#triggers.connect();
+    for (const element of [...this.panelTargets, ...this.overlayTargets]) {
+      this.#exit.release(element);
+    }
     this.#reflectPlacement();
-    const startsOpen = this.#activePanel
-      ? this.#activePanel.getAttribute("data-state") === "open"
-      : this.#openState;
+    if (isMoved) {
+      this.#settle();
+      // In content of the page that is away this closes the drawer, which is not reported yet.
+      if (this.#openState) this.#item.whenSame(() => this.#holdTrap());
+      this.#reporting = this.#connected;
+      return;
+    }
+    const panel = this.#panels.current;
+    const startsOpen = panel ? panel.getAttribute("data-state") === "open" : this.#openState;
     const shouldOpen = !restored && (startsOpen || this.openValue);
+    this.#clearParts();
+    // A listener of a modal closed there, or of the focus move, can turn the controller off.
+    if (!this.#connected) return;
     this.#applyClosedState();
-    if (restored) this.openValue = false;
-    if (shouldOpen) this.#open("api");
+    if (shouldOpen) this.#open(null);
+    // A copy starts closed, and so does a drawer in content of the page that is away.
+    if (this.openValue && !this.#openState) this.#writeOpenValue();
+    this.#declared = this.#readDeclared();
     this.#reporting = true;
   }
 
-  /** Reverts the modal side effects and pending hide if torn down while open. */
+  /**
+   * Reverts the modal side effects if torn down while open, and ends a running exit. The modal
+   * goes on where the element only moves within the page.
+   */
   override disconnect(): void {
     this.#lived.disconnect();
-    this.#morphRender.disconnect();
+    this.#morphs.disconnect();
     this.#connected = false;
     this.#reporting = false;
-    this.#transition.cancel();
+    this.#exit.stop();
+    // An element Turbo carries to the next page leaves the document on the way.
+    if (this.element.isConnected) this.#gate.disconnected(this, () => this.#end());
+    else this.#end();
+  }
+
+  /** Reverts the modal side effects with the connection, without moving focus. */
+  #end(): void {
+    this.#item.disconnect();
     this.#trap.disconnect(this);
-    this.#activePanel = null;
+    // The identifier has left an element that stays on the page.
+    if (this.element.isConnected && !this.scope.containsElement(this.element)) {
+      this.#openLease.return(this.element);
+    }
   }
 
   /**
-   * Adopts a panel target that arrives while no owned panel is on the page. The owned panel
-   * moving within the element arrives here too, and stays owned as it is.
+   * Whether the server renders the drawer open: on the panel, or by the `open` Value.
+   *
+   * @stimeoRuntimeOnly `open` is what the server declares, which seeds a first render and counts
+   *   again where a morph changes it; the drawer writes the state in between itself.
    */
-  panelTargetConnected(panel: HTMLElement): void {
-    if (!this.#connected || this.#activePanel?.isConnected) return;
-    this.#adoptPanel(panel);
+  #readDeclared(): boolean {
+    const panel = this.#panels.current;
+    if (!panel) return this.#declared;
+    const value = this.#openLease.served(this.element);
+    return (
+      this.#stateLease.served(panel) === "open" ||
+      (value === undefined ? this.openValue : value === "true")
+    );
+  }
+
+  /**
+   * Settles on what a Turbo morph brought: the state the server declares where that is another
+   * than before, and the one the drawer has otherwise.
+   */
+  #settle(): void {
+    const before = this.#declared;
+    this.#declared = this.#readDeclared();
+    if (this.#declared === before) this.#repair();
+    else this.#follow(this.#declared);
+  }
+
+  /** Moves the drawer to `open` at once, for the server: silently, with no exit transition. */
+  #follow(open: boolean): void {
+    this.#declared = this.#readDeclared();
+    if (open && this.#openState) {
+      // Shown again first: the trap closes a drawer whose panel is hidden.
+      this.#repair();
+      this.#holdTrap();
+      return;
+    }
+    if (open) this.#open(null);
+    else if (this.#openState) {
+      this.#trap.dismissWithin(this.#panels.current, this.#overlays.current);
+      if (!this.#connected || !this.#openState) return;
+      this.#applyClosedState();
+      this.#writeOpenValue();
+      this.#trap.deactivate();
+    }
+    this.#repair();
+  }
+
+  /** The attribute of the `open` Value. */
+  get #openAttribute(): string {
+    return `data-${this.identifier}-open-value`;
+  }
+
+  /** Writes the `open` Value from the state, through the lease that gives it back. */
+  #writeOpenValue(): void {
+    this.#openLease.write(this.element, String(this.#openState));
+  }
+
+  /** Takes hold of the trigger focus returns to when it arrives. */
+  triggerTargetConnected(): void {
+    this.#triggers.resolve();
+  }
+
+  /** Lets go of a trigger that no longer resolves. */
+  triggerTargetDisconnected(trigger: HTMLElement): void {
+    this.#triggers.depart(trigger);
+  }
+
+  /**
+   * Applies the retained state to a panel that arrives in front of the others. The current
+   * panel moving within the element arrives here too, and stays as it is.
+   */
+  panelTargetConnected(): void {
+    this.#adoptPanel();
   }
 
   /**
    * Gives a panel that no longer resolves as a target its own `data-state`, `hidden` and
    * `data-placement` back — after `disconnect()` too, since dropping the identifier leaves the
-   * element on the page. When the owned panel leaves, or a move puts another panel in front
+   * element on the page. An exit transition running on the current panel ends with it, which
+   * gives its `inert` back. When the current panel leaves, or a move puts another panel in front
    * of it, the controller's open state is retained and applied silently to the panel now first.
    * If no panel remains, an open drawer keeps its modal lifetime until a replacement arrives
-   * or it is closed. A move that keeps the owned panel first changes nothing. After
+   * or it is closed. A move that keeps the current panel first changes nothing. After
    * {@link disconnect} nothing is adopted because the modal lifetime has already ended.
    */
   panelTargetDisconnected(panel: HTMLElement): void {
-    const stays = this.panelTargets.includes(panel);
-    if (!stays) {
-      this.#stateLease.return(panel);
-      this.#hiddenLease.return(panel);
-      this.#placementLease.return(panel);
-    }
-    if (!this.#connected || panel !== this.#activePanel || (stays && this.panelTarget === panel))
-      return;
-    this.#transition.cancel();
-    this.#activePanel = null;
-
-    if (stays) {
-      this.#writeState(panel, "closed");
-      this.#writeHidden(panel, true);
-    }
-
-    // Handles morph implementations that add the replacement before removing
-    // the old target (its connected callback was intentionally ignored above).
-    if (this.hasPanelTarget) {
-      this.#adoptPanel(this.panelTarget);
-      return;
-    }
-
-    if (!this.#openState) {
-      this.#writeOverlayState("closed");
-      this.#writeOverlayHidden(true);
-      this.openValue = false;
-      this.#trap.deactivate();
-    } else {
-      this.#trap.refreshContainer();
-    }
+    this.#panels.depart(panel);
+    this.#adoptPanel();
   }
 
   /** Reflects the open state onto an overlay that arrives in front of the others. */
   overlayTargetConnected(): void {
-    this.#morphRender.schedule();
+    this.#morphs.schedule();
   }
 
   /**
-   * Gives an overlay that no longer resolves as the target its own `data-state` and `hidden`
-   * back — after `disconnect()` too, since dropping the identifier leaves the element on the
-   * page — and reflects the open state onto the overlay left.
+   * Gives an overlay that no longer resolves as the target its own `data-state`, `hidden` and
+   * `inert` back — after `disconnect()` too, since dropping the identifier leaves the element
+   * on the page — and reflects the open state onto the overlay left.
    */
   overlayTargetDisconnected(overlay: HTMLElement): void {
-    if (!this.overlayTargets.includes(overlay)) {
-      this.#stateLease.return(overlay);
-      this.#hiddenLease.return(overlay);
-    }
-    this.#morphRender.schedule();
+    this.#overlays.depart(overlay);
+    this.#morphs.schedule();
   }
 
   /**
    * Reflects runtime placement changes. On a connected drawer this also keeps the
-   * panel and overlay in the current open or closing state without restarting the trap.
+   * panel and overlay in the current open, leaving or closed state without restarting the trap.
    */
   placementValueChanged(): void {
     if (this.#connected) this.#repair();
@@ -245,22 +366,42 @@ export class DrawerController extends Controller<HTMLElement> {
   /** Opens the drawer: reveals it, syncs `data-state`, traps focus. */
   open(event?: Event): void {
     if (!this.#connected) return;
+    if (this.#morphs.pending) this.#settle();
+    this.#adoptPanel();
+    this.#item.settle();
+    // Whatever left it closed, the state is now the current panel's, or the next one's to come.
+    this.#panels.renew();
     this.#open(stateReasonFor(event));
   }
 
-  /** Reveals the drawer, syncs `data-state`, reports a move, then traps focus. */
-  #open(reason: StateReason): void {
-    const panel = this.hasPanelTarget ? this.panelTarget : null;
+  /** Whether the content of the page that holds the drawer is hidden, or on its way out. */
+  get #isConcealed(): boolean {
+    const parts = [this.#panels.resolve(), this.#overlays.resolve()];
+    return isConcealed(
+      this.element,
+      parts.find((part) => part?.isConnected),
+      parts,
+    );
+  }
+
+  /**
+   * Reveals the drawer, syncs `data-state`, reports a move, then traps focus. In content of the
+   * page that is hidden or on its way out it stays closed. Without a `reason` the page moved it
+   * and not the user, which is not reported.
+   */
+  #open(reason: StateReason | null): void {
     if (this.#openState) {
-      if (panel && panel !== this.#activePanel) this.#adoptPanel(panel);
+      this.#adoptPanel();
       return;
     }
-    if (!panel && !this.hasOverlayTarget) return;
-    this.#transition.cancel();
-    this.#activePanel = panel;
+    this.#adoptPanel();
+    const panel = this.#panels.current;
+    if (![panel, this.#overlays.resolve()].some((part) => part?.isConnected)) return;
+    if (this.#isConcealed) return;
+    this.#exit.stop();
     // Reveal the panel/overlay while they are still in their `data-state="closed"`
     // (off-screen) position, so the browser has a rendered "from" frame.
-    if (panel) this.#writeHidden(panel, false);
+    this.#writePanelHidden(false);
     this.#writeOverlayHidden(false);
     // Force a reflow to commit that closed frame before flipping to "open"; without
     // it the enter transition is skipped (going straight from display:none to the
@@ -268,25 +409,22 @@ export class DrawerController extends Controller<HTMLElement> {
     // sliding). The exit transition already works because the panel stays displayed.
     void panel?.offsetWidth;
     this.#setState("open");
-    this.openValue = true;
-    if (this.#reporting) this.dispatch("open", { detail: { reason }, cancelable: false });
+    this.#writeOpenValue();
+    if (this.#reporting && reason) {
+      this.dispatch("open", { detail: { reason }, cancelable: false });
+    }
     // A subscriber may close it again from the handler above. Everything below
     // applies to an element that is open; run it against a closed one and the
     // side effects have no path back — the later `close()` returns early.
     if (!this.#connected || !this.#isOpen) return;
-    if (this.hasPanelTarget && this.panelTarget !== this.#activePanel) {
-      this.#adoptPanel(this.panelTarget);
-    } else {
-      this.#trap.activate();
-    }
+    if (!this.#adoptPanel()) this.#holdTrap();
   }
 
   /**
-   * Closes the drawer: syncs `data-state` to start the exit transition, then
-   * defers both `hidden` *and* the modal teardown (scroll lock / background
-   * `inert` / focus restore) until the transition finishes. This keeps the
-   * background inert and focus trapped while the drawer is still visually on
-   * screen, preserving the modal contract during the exit animation.
+   * Closes the drawer: syncs `data-state` to start the exit transition and ends the modal
+   * (scroll lock, background `inert`, `Escape`, focus restore) at once, after the modals open
+   * inside the drawer. The panel and overlay
+   * stay rendered and `inert` until the transition finishes, then get `hidden`.
    */
   close(event?: Event): void {
     if (!this.#connected) return;
@@ -296,28 +434,33 @@ export class DrawerController extends Controller<HTMLElement> {
   /** Closes only when the overlay itself (not its contents) is clicked. */
   closeOnBackdrop(event: MouseEvent): void {
     if (!this.#connected) return;
-    if (this.hasOverlayTarget && event.target === this.overlayTarget) this.#close("outside");
+    if (event.target === this.#overlays.resolve()) this.#close("outside");
   }
 
-  /** Starts the exit transition, reports a move, then defers `hidden` and teardown. */
+  /** Starts the exit transition, reports a move, ends the modal, then defers `hidden`. */
   #close(reason: StateReason): void {
     if (!this.#openState) return;
-    if (this.hasPanelTarget && this.panelTarget !== this.#activePanel) {
-      this.#adoptPanel(this.panelTarget);
-      if (!this.#connected || !this.#openState) return;
-    }
-    this.openValue = false;
+    // Moving onto another panel moves focus, whose listeners can close the drawer.
+    this.#adoptPanel();
+    this.#trap.dismissWithin(this.#panels.current, this.#overlays.current);
+    if (!this.#connected || !this.#openState) return;
     this.#setState("closed");
+    this.#writeOpenValue();
+    this.#exit.announce(this.#leaving);
     if (this.#reporting) this.dispatch("close", { detail: { reason }, cancelable: false });
     // A subscriber can end this modal lifetime by disconnecting or reopen the drawer.
     if (!this.#connected || this.#isOpen) return;
-    if (!this.hasPanelTarget) {
-      this.#transition.cancel();
-      this.#writeOverlayHidden(true);
-      this.#trap.deactivate();
+    this.#trap.deactivate();
+    // So can a listener on the focus the release moved.
+    if (!this.#connected || this.#isOpen) return;
+    const panel = this.#panels.current;
+    if (panel?.isConnected) {
+      this.#hideAfterTransition(panel);
       return;
     }
-    this.#hideAfterTransition();
+    this.#exit.stop();
+    this.#writePanelHidden(true);
+    this.#writeOverlayHidden(true);
   }
 
   /**
@@ -326,52 +469,61 @@ export class DrawerController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #reflectPlacement(): void {
-    if (this.hasPanelTarget) this.#placementLease.write(this.panelTarget, this.#placement);
+    this.#panels.each((panel) => this.#placementLease.write(panel, this.#placement));
   }
 
   /**
-   * Reconciles a replacement panel and companion overlay from the controller's held state.
-   * The active modal trap moves onto the replacement in place when already active.
+   * Moves onto the panel that is now first and says whether it changed. The new panel and the
+   * companion overlay take the controller's held state and the earlier panel is left closed.
+   * The active modal trap moves onto the new panel in place when already active; without a
+   * panel it falls back to the overlay.
    */
-  #adoptPanel(panel: HTMLElement): void {
-    this.#transition.cancel();
-    const previous = this.#activePanel;
-    if (previous && previous !== panel && this.panelTargets.includes(previous)) {
-      this.#writeState(previous, "closed");
-      this.#writeHidden(previous, true);
-    }
-    this.#activePanel = panel;
-    this.#placementLease.write(panel, this.#placement);
-    if (this.#openState) {
-      this.#writeState(panel, "open");
-      this.#writeHidden(panel, false);
-      this.#writeOverlayState("open");
-      this.#writeOverlayHidden(false);
-      this.openValue = true;
-      if (this.#trap.active) this.#trap.refreshContainer();
-      else this.#trap.activate();
-      return;
-    }
-
-    this.#writeState(panel, "closed");
-    this.#writeHidden(panel, true);
-    this.#writeOverlayState("closed");
-    this.#writeOverlayHidden(true);
-    this.openValue = false;
-    this.#trap.deactivate();
+  #adoptPanel(): boolean {
+    if (!this.#connected || !this.#item.take()) return false;
+    this.#exit.stop();
+    this.#trap.dismissWithin(...this.#panels.earlier);
+    this.#repair();
+    // What a morph rendered is judged against the state declared before it.
+    if (!this.#item.pending) this.#declared = this.#readDeclared();
+    if (this.#openState) this.#item.whenSame(() => this.#holdTrap());
+    // Takes back a `tabindex` kept on the earlier panel. A trap still held is the close's to release.
+    else if (!this.#trap.active) this.#trap.deactivate();
+    return true;
   }
 
-  /** Repairs the current panel without restarting its modal lifetime. */
+  /** Takes the trap, or moves the one a report of the close still holds onto the current panel. */
+  #holdTrap(): void {
+    if (this.#trap.active) this.#trap.refreshContainer();
+    else this.#trap.activate();
+  }
+
+  /**
+   * Repairs the current panel and overlay without restarting the modal lifetime: open,
+   * closed, or — while the exit transition runs — closed, rendered and `inert`.
+   */
   #repair(): void {
-    this.#reflectPlacement();
-    const state = this.#openState ? "open" : "closed";
-    const hidden = !this.#openState && !this.#trap.active;
-    if (this.hasPanelTarget) {
-      this.#writeState(this.panelTarget, state);
-      this.#writeHidden(this.panelTarget, hidden);
+    this.#overlays.resolve();
+    this.#trap.dismissWithin(...this.#overlays.earlier);
+    if (!this.#openState) this.#clearParts();
+    if (this.#openLease.displaced(this.element) || this.#openLease.isOther(this.element)) {
+      this.#writeOpenValue();
     }
-    this.#writeOverlayState(state);
+    this.#reflectPlacement();
+    this.#setState(this.#openState ? "open" : "closed");
+    const hidden = !this.#openState && !this.#exit.pending;
+    this.#writePanelHidden(hidden);
     this.#writeOverlayHidden(hidden);
+    for (const { current } of [this.#panels, this.#overlays]) {
+      if (current) this.#exit.cover(current);
+    }
+  }
+
+  /**
+   * Closes the modals open inside the current panel and overlay, both about to be hidden, and
+   * moves focus out of them: to the trigger, or the nearest control when that one takes none.
+   */
+  #clearParts(): void {
+    vacate(this.#trap, this.#triggers.resolve(), ...this.#leaving);
   }
 
   /** Validated placement (`left`/`right`/`top`/`bottom`), defaulting to `right`. */
@@ -383,8 +535,10 @@ export class DrawerController extends Controller<HTMLElement> {
   /** Syncs `data-state` on the panel and overlay together. */
   #setState(state: "open" | "closed"): void {
     this.#openState = state === "open";
-    if (this.hasPanelTarget) this.#writeState(this.panelTarget, state);
-    this.#writeOverlayState(state);
+    this.#panels.each((panel, isCurrent) => this.#writeState(panel, isCurrent ? state : "closed"));
+    this.#overlays.show((overlay, isCurrent) =>
+      this.#writeState(overlay, isCurrent ? state : "closed"),
+    );
   }
 
   /** Writes `data-state` on a panel or overlay, through the lease that gives it back. */
@@ -397,44 +551,46 @@ export class DrawerController extends Controller<HTMLElement> {
     this.#hiddenLease.write(element, hidden ? "" : null);
   }
 
-  /** Writes `data-state` on the first overlay. */
-  #writeOverlayState(state: "open" | "closed"): void {
-    if (this.hasOverlayTarget) this.#writeState(this.overlayTarget, state);
+  /** Writes `hidden` on the panel; an earlier one still held is hidden. */
+  #writePanelHidden(hidden: boolean): void {
+    this.#panels.each((panel, isCurrent) => this.#writeHidden(panel, isCurrent ? hidden : true));
   }
 
-  /** Writes `hidden` on the first overlay. */
+  /** Writes `hidden` on the overlay; an earlier one still held is hidden. */
   #writeOverlayHidden(hidden: boolean): void {
-    if (this.hasOverlayTarget) this.#writeHidden(this.overlayTarget, hidden);
+    this.#overlays.show((overlay, isCurrent) =>
+      this.#writeHidden(overlay, isCurrent ? hidden : true),
+    );
   }
 
   /** Fully reflects the closed state up front; `connect()` normalizes to it before any open. */
   #applyClosedState(): void {
     this.#setState("closed");
-    if (this.hasPanelTarget) this.#writeHidden(this.panelTarget, true);
+    this.#writePanelHidden(true);
     this.#writeOverlayHidden(true);
   }
 
   /**
-   * Applies `hidden` once the panel's close transition ends, so the exit slide
-   * can play. The shared waiter hides synchronously for 0ms transitions and
-   * supplies a bounded fallback when the browser emits no terminal event.
+   * Applies `hidden` once the panel's close transition ends, so the exit slide can play;
+   * until then the panel and overlay are `inert`. The shared tail hides synchronously for
+   * 0ms transitions and supplies a bounded fallback when the browser emits no terminal event.
    */
-  #hideAfterTransition(): void {
-    const panel = this.panelTarget;
-    this.#activePanel = panel;
-    this.#transition.wait(panel, () => this.#applyHidden(panel));
+  #hideAfterTransition(panel: HTMLElement): void {
+    this.#exit.begin(panel, this.#leaving, () => this.#applyHidden());
+  }
+
+  /** What stays rendered while the drawer leaves: the panel and the overlay it has. */
+  get #leaving(): HTMLElement[] {
+    return [this.#panels.current, this.#overlays.current].filter((part) => part !== null);
   }
 
   /**
-   * Runs once the close transition has finished: applies `hidden` to the panel
-   * and overlay, then reverts the modal side effects (scroll lock, background
-   * `inert`, keydown listener) and restores focus to the opener. Deferring the
-   * `FocusTrap` teardown to here — rather than at
-   * {@link DrawerController.close | close} time — keeps the background unreachable
-   * and focus trapped for the whole exit animation.
+   * Runs once the close transition has finished: applies `hidden` to the panel and overlay.
+   * The trap was released when closing started; a `tabindex` it kept on a panel that still
+   * held focus then is taken back here, now that the panel can no longer hold it.
    */
-  #applyHidden(panel: HTMLElement): void {
-    this.#writeHidden(panel, true);
+  #applyHidden(): void {
+    this.#writePanelHidden(true);
     this.#writeOverlayHidden(true);
     this.#trap.deactivate();
   }

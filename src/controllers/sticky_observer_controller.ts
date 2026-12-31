@@ -1,8 +1,18 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { IntersectionWatcher, isBeforeRootStart } from "../utils/intersection_watcher";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+
+/**
+ * How far the observed area reaches on every side but the top: further than any page. An
+ * observer reports what enters and leaves its area, so the sentinel is inside it wherever it is
+ * below the top edge, and one scroll that takes it past that edge from far below is a change.
+ */
+const EVERYWHERE = "1000000px";
 
 /**
  * Headless **Sticky State Observer**: detects whether a `position: sticky`
@@ -35,6 +45,9 @@ import { NumberValueReader } from "../utils/number_value";
  * top `rootMargin` (so negative offsets remain valid) and must match the sticky
  * element's CSS `top`. The observer follows dynamic sentinel targets and value
  * changes, and is disconnected on `disconnect()` (Turbo navigation included).
+ * Only the browser knows whether the element is stuck, so a Turbo morph changes nothing: the
+ * state is written over what the server rendered, silently and without an `id` too, and an
+ * element that moves within the page keeps it until the observer reports another.
  */
 export class StickyObserverController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -52,10 +65,8 @@ export class StickyObserverController extends Controller<HTMLElement> {
   static events = ["change"] as const;
 
   declare readonly sentinelTarget: HTMLElement;
-  declare readonly elementTarget: HTMLElement;
   declare readonly elementTargets: HTMLElement[];
   declare readonly hasSentinelTarget: boolean;
-  declare readonly hasElementTarget: boolean;
 
   declare rootSelectorValue: string;
   declare offsetValue: number;
@@ -63,7 +74,17 @@ export class StickyObserverController extends Controller<HTMLElement> {
   /** Shared IO plumbing (support guard, root resolution, active guard). */
   readonly #watcher = new IntersectionWatcher((entries) => this.#onIntersect(entries));
   /** Owns each sticky element's `data-stuck`, so one that departs gets its own back. */
-  readonly #stuckLease = new AttributeLease<HTMLElement>("data-stuck", this.identifier);
+  readonly #stuckLease = new AttributeLease<HTMLElement>("data-stuck", this);
+  /** Reflects the state again on what a morph brought. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#reflect());
+  readonly #gate = new DetachGate();
+  /** The sticky element that carries the state, and the earlier ones still held. */
+  readonly #elements = new HeldTarget(
+    this,
+    "element",
+    () => this.elementTargets,
+    (element) => this.#stuckLease.return(element),
+  );
   /** Last reported stuck state, so `change` fires only on transitions. */
   #stuck: boolean | null = null;
   /** Target currently owned by the watcher; comparing it avoids duplicate restarts. */
@@ -85,15 +106,21 @@ export class StickyObserverController extends Controller<HTMLElement> {
 
   override connect(): void {
     this.#connected = true;
-    this.#stuck = null;
+    this.#gate.cancel();
+    this.#elements.connect();
+    this.#morphs.observe(this.element);
+    this.#reflect();
     this.#syncObserver();
   }
 
   override disconnect(): void {
     this.#connected = false;
+    this.#morphs.disconnect();
     this.#watcher.stop();
     this.#observedSentinel = null;
-    this.#stuck = null;
+    this.#gate.disconnected(this, () => {
+      this.#stuck = null;
+    });
   }
 
   /** Starts observation when a sentinel is inserted after connection. */
@@ -106,9 +133,9 @@ export class StickyObserverController extends Controller<HTMLElement> {
     if (this.#connected) this.#syncObserver();
   }
 
-  /** Reflects the last snapshot onto an element inserted after that snapshot. */
-  elementTargetConnected(element: HTMLElement): void {
-    if (this.#stuck !== null) this.#stuckLease.write(element, String(this.#stuck));
+  /** Reflects the last snapshot once an element was inserted after it. */
+  elementTargetConnected(): void {
+    if (this.#connected) this.#reflect();
   }
 
   /**
@@ -116,10 +143,8 @@ export class StickyObserverController extends Controller<HTMLElement> {
    * `disconnect()`, and while connected reflects the last snapshot onto the one that stays.
    */
   elementTargetDisconnected(element: HTMLElement): void {
-    if (!this.elementTargets.includes(element)) this.#stuckLease.return(element);
-    if (this.#connected && this.#stuck !== null && this.hasElementTarget) {
-      this.#stuckLease.write(this.elementTarget, String(this.#stuck));
-    }
+    this.#elements.depart(element);
+    if (this.#connected) this.#reflect();
   }
 
   /** Rebuilds the observer when Turbo morphs the configured root. */
@@ -144,7 +169,7 @@ export class StickyObserverController extends Controller<HTMLElement> {
     const offset = configuredOffset;
     const started = this.#watcher.start(sentinel, {
       rootSelector: this.rootSelectorValue,
-      rootMargin: `${-offset}px 0px 0px 0px`,
+      rootMargin: `${-offset}px ${EVERYWHERE} ${EVERYWHERE} ${EVERYWHERE}`,
       threshold: [0],
     });
     if (started) this.#observedSentinel = sentinel;
@@ -154,9 +179,21 @@ export class StickyObserverController extends Controller<HTMLElement> {
   #setStuck(next: boolean): void {
     if (next === this.#stuck) return;
     this.#stuck = next;
-    if (this.hasElementTarget) this.#stuckLease.write(this.elementTarget, String(next));
+    this.#reflect();
     this.dispatch("change", { detail: { stuck: next } });
   }
+
+  /**
+   * Moves onto the sticky element in use, and writes the state, once there is one, there and
+   * onto an earlier one still held.
+   */
+  #reflect(): void {
+    const stuck = this.#stuck;
+    this.#elements.show((element) => {
+      if (stuck !== null) this.#stuckLease.write(element, String(stuck));
+    });
+  }
+
   /** Current `offset` declaration resolved against its numeric contract. */
   get #safeOffset(): number {
     return this.#numbers.read(

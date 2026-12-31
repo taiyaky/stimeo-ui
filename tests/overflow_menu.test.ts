@@ -5,9 +5,11 @@ import { OverflowMenuController } from "../src/controllers/overflow_menu_control
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { press as pressKey } from "./helpers/keyboard";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { withoutAttribute } from "./helpers/target_gap";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /*
  * Behavioral tests for `OverflowMenuController`. happy-dom has no layout, so item
@@ -804,26 +806,15 @@ describe("OverflowMenuController", () => {
   });
 
   it("re-measures on a debounced resize of its own box", async () => {
-    const observed: Array<{ target: Element; notify: () => void }> = [];
-    class RecordingResizeObserver implements ResizeObserver {
-      readonly #callback: ResizeObserverCallback;
-      constructor(callback: ResizeObserverCallback) {
-        this.#callback = callback;
-      }
-      observe(target: Element): void {
-        observed.push({ target, notify: () => this.#callback([], this) });
-      }
-      unobserve(): void {}
-      disconnect(): void {}
-    }
-    vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+    FakeResizeObserver.instances = [];
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
     try {
       setup(MARKUP());
       setGeom(1000, { a: 100, b: 100, c: 100 });
       await start();
 
       setGeom(250, { a: 100, b: 100, c: 100 });
-      for (const entry of observed) if (entry.target === root()) entry.notify();
+      for (const observer of FakeResizeObserver.instances) observer.trigger(root());
       vi.advanceTimersByTime(99);
       expect(root().getAttribute("data-overflow-count")).toBe("0");
       vi.advanceTimersByTime(1);
@@ -1212,11 +1203,13 @@ describe("OverflowMenuController", () => {
     trigger().setAttribute("aria-expanded", "true");
     const b = query("#b");
     b.focus();
+    const focus = vi.spyOn(b, "focus");
 
     setGeom(150, { a: 100, b: 100, c: 100 }); // B retreats too, but stays visible
     instance().update();
     expect(b.parentElement).toBe(menu());
     expect(document.activeElement).toBe(b);
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
   });
 
   it("collapses the menu and rescues focus when the last banked item returns", async () => {
@@ -2446,6 +2439,10 @@ describe("OverflowMenuController", () => {
       const original = more();
       const successor = freshMore();
       original.before(successor);
+      await flushMicrotasks();
+      expect(ids(items())).toEqual(["a", "b", "c"]);
+      expect(ids(menuOf(original))).toEqual([]);
+      expect(original.hidden).toBe(true);
       await settle();
 
       expect(more()).toBe(successor);
@@ -2468,6 +2465,10 @@ describe("OverflowMenuController", () => {
       const banked = query("#c");
       const successor = freshItems();
       original.before(successor);
+      await flushMicrotasks();
+      expect(ids(original)).toEqual(["a", "b", "c"]);
+      expect(ids(menu())).toEqual([]);
+      expect(more().hidden).toBe(true);
       await settle();
 
       expect(items()).toBe(successor);
@@ -2815,6 +2816,101 @@ describe("OverflowMenuController", () => {
       expect(moving.hidden).toBe(false);
       expect(ids(menu())).toEqual(["c"]);
       expect(ids(items())).toEqual(["a", "b"]);
+    });
+  });
+
+  describe("while a target attribute is briefly away", () => {
+    const targetAttribute = "data-stimeo--overflow-menu-target";
+    const without = (element: Element, act: () => void) =>
+      withoutAttribute(element, targetAttribute, act);
+    const settle = () => vi.advanceTimersByTimeAsync(0);
+
+    it.each(["items", "more"])("banks what no longer fits (%s)", async (name) => {
+      setup(MARKUP());
+      setGeom(1000, { a: 100, b: 100, c: 100 });
+      await start();
+      setGeom(180, { a: 100, b: 100, c: 100 });
+
+      without(query(`[${targetAttribute}="${name}"]`), () => instance().update());
+      await settle();
+
+      expect(ids(items())).toEqual(["a"]);
+      expect(ids(menu())).toEqual(["b", "c"]);
+      expect(more().hidden).toBe(false);
+      expect(root().getAttribute("data-overflow-count")).toBe("2");
+    });
+
+    it("follows a new label on the trigger", async () => {
+      setup(MARKUP(""));
+      setGeom(180, { a: 100, b: 100, c: 100 });
+      await start();
+      without(more(), () => {
+        instance().moreLabelValue = "Mehr";
+        instance().moreLabelValueChanged();
+      });
+
+      expect(trigger().textContent).toBe("Mehr");
+    });
+
+    /** A second row, with one wide item, that the test puts ahead of the first. */
+    const secondRow = () => {
+      const row = document.createElement("div");
+      row.id = "second";
+      row.setAttribute(targetAttribute, "items");
+      row.innerHTML = `<a id="z" href="#">Z</a><a id="y" href="#">Y</a>`;
+      for (const item of row.children) stub(item, "offsetWidth", 100);
+      return row;
+    };
+
+    it("hands the items back to the row another one takes over from", async () => {
+      setup(MARKUP());
+      setGeom(180, { a: 100, b: 100, c: 100 });
+      await start();
+      const former = items();
+      const row = secondRow();
+      former.before(row);
+
+      instance().update();
+
+      expect(ids(former)).toEqual(["a", "b", "c"]);
+      expect(ids(row)).toEqual(["z"]);
+      expect(ids(menu())).toEqual(["y"]);
+      expect(bookkeeping(query("#b"))).toEqual([]);
+    });
+
+    it("balances the row that stays when another one came and went", async () => {
+      setup(MARKUP());
+      setGeom(180, { a: 100, b: 100, c: 100 });
+      await start();
+      const stays = items();
+      const row = secondRow();
+      stays.before(row);
+      instance().update();
+      row.remove();
+      await settle();
+
+      expect(ids(stays)).toEqual(["a"]);
+      expect(ids(menu())).toEqual(["b", "c"]);
+      expect(ids(row)).toEqual(["z", "y"]);
+    });
+
+    it("hands the items back when the row left while the controller was away", async () => {
+      setup(MARKUP());
+      setGeom(180, { a: 100, b: 100, c: 100 });
+      await start();
+      const element = root();
+      const former = items();
+      const wrapper = more();
+      element.remove();
+      await settle();
+      former.removeAttribute(targetAttribute);
+      document.body.append(element);
+      await settle();
+
+      expect(ids(former)).toEqual(["a", "b", "c"]);
+      expect(ids(menu())).toEqual([]);
+      expect(wrapper.hidden).toBe(true);
+      expect(element.hasAttribute("data-overflowing")).toBe(false);
     });
   });
 });

@@ -1,10 +1,11 @@
 <%# Each tab uses a random guest ID and name and sends a beacon every five seconds
     through PresenceChannel. The controller ignores its own ID, responds to newcomers
     and removes peers on leave or after twelve seconds of silence.
-    The zero, one and other templates localize the peer count. %>
+    The zero, one and other templates localize the peer count. The id lets the data hooks
+    stay while a Turbo morph renders the page again. %>
 <% token = SecureRandom.hex(4) %>
 <% guest = t("components.presence.demo.guest_name", token: token.first(4)) %>
-<div class="presence-demo"
+<div id="presence-demo" class="presence-demo"
      data-controller="stimeo--presence"
      data-stimeo--presence-channel-value="PresenceChannel"
      data-stimeo--presence-params-value='{"room":"<%= PresenceChannel::ROOM %>"}'

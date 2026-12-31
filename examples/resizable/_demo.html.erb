@@ -1,12 +1,19 @@
 <%# Markup for the resizable (splitter / pane-split) demo.
     stimeo--resizable provides PointerCapture dragging, a double-click collapse
     toggle, and keyboard adjustment, and exposes the ratio (0..1) on the root element
-    as the CSS variable --stimeo--resizable-fraction. %>
-<div class="resizable-demo-container">
+    as the CSS variable --stimeo--resizable-fraction. The id on that root keeps the
+    position when a Turbo morph renders the page again.
+    demos--resizable is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/resizable.
+    Save it as app/javascript/controllers/demos/resizable_controller.js.
+    The button stays disabled until it is connected.
+    autocomplete="off" keeps Firefox from enabling it early on a reload. %>
+<div class="resizable-demo-container" data-controller="demos--resizable">
   <div
     class="resizable-demo"
     id="resizable-splitter"
     data-controller="stimeo--resizable"
+    data-demos--resizable-target="splitter"
     data-stimeo--resizable-min-value="20"
     data-stimeo--resizable-max-value="80"
     data-stimeo--resizable-value-value="50"
@@ -38,6 +45,7 @@
       aria-controls="resizable-demo-primary"
       aria-orientation="vertical"
       data-stimeo--resizable-target="separator"
+      data-demos--resizable-target="separator"
       data-action="
         pointerdown->stimeo--resizable#onPointerDown
         keydown->stimeo--resizable#onKeydown
@@ -59,11 +67,15 @@
   </div>
 
   <div class="resizable-demo__controls">
-    <%# A click listener on this button switches the split direction. %>
+    <%# Switches the split direction. %>
     <button
       class="demo-trigger resizable-demo__control-btn"
       type="button"
-      data-resizable-toggle-direction>
+      disabled
+      autocomplete="off"
+      data-demos--resizable-target="button"
+      data-action="click->demos--resizable#toggleDirection
+                   turbo:morph-element->demos--resizable#enableButtons">
       <%= t("components.resizable.demo.toggle_direction") %>
     </button>
   </div>

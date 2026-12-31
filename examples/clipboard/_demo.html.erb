@@ -1,7 +1,9 @@
 <%# The copy button writes the source value to the clipboard. The feedback slot
     displays the localized result. The shared announcer receives the message
-    from announce-copied-text or announce-error-text. %>
+    from announce-copied-text or announce-error-text. The id keeps the result on
+    screen until its time is up when a Turbo morph renders the page again. %>
 <div
+  id="clipboard-demo"
   class="clipboard"
   data-controller="stimeo--clipboard"
   data-stimeo--clipboard-feedback-duration-value="2000"

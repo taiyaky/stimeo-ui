@@ -1,7 +1,8 @@
 <%# The visible count updates as the user types. The controller sends the
-    remaining count to the shared announcer after a pause in input.
+    remaining count or excess to the shared announcer after a pause in input.
     The field exposes aria-invalid when the count exceeds the limit. %>
 <% announcement = t("components.character_counter.demo.announcement") %>
+<% over = t("components.character_counter.demo.announcement_over") %>
 <div class="character-counter-demo">
   <label class="character-counter-demo__label" for="cc-message">
     <%= t("components.character_counter.demo.label") %>
@@ -11,10 +12,11 @@
     data-controller="stimeo--character-counter"
     data-stimeo--character-counter-max-value="140"
     data-stimeo--character-counter-warn-at-value="20"
-    data-stimeo--character-counter-announce-text-value="<%= announcement %>">
+    data-stimeo--character-counter-announce-text-value="<%= announcement %>"
+    data-stimeo--character-counter-announce-over-text-value="<%= over %>">
     <textarea
       id="cc-message"
-      class="character-counter__input"
+      class="demo-input character-counter__input"
       rows="3"
       data-stimeo--character-counter-target="input"
       aria-describedby="cc-message-count"

@@ -1,11 +1,14 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FlashController } from "../src/controllers/flash_controller";
+import { isLeaving } from "../src/utils/retreat_focus";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { recordInertReturns } from "./helpers/inert_returns";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphAttributes } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link FlashController}, driven by a mocked clock: type → role
@@ -54,6 +57,106 @@ describe("FlashController", () => {
   const root = () => query("[data-controller='stimeo--flash']");
   const regionEl = () => query("[data-stimeo--flash-target='region']");
   const flush = () => vi.advanceTimersByTimeAsync(0);
+  /**
+   * Disconnects the controller as a page that takes its identifier away does, in one go. The
+   * identifier is back by the time Stimulus looks, so the test makes the calls of a reconnection.
+   */
+  const turnOff = () => {
+    const [host, instance] = [root(), flashController()];
+    host.removeAttribute("data-controller");
+    instance.disconnect();
+    host.setAttribute("data-controller", "stimeo--flash");
+  };
+
+  it.each(["explicit", "following", "preceding", "outside"] as const)(
+    "preserves the reader's place on manual dismissal (%s)",
+    async (destination) => {
+      const target = destination === "explicit" ? 'data-stimeo--flash-target="fallback"' : "";
+      await mount(
+        region(
+          `<button id="previous" ${target}>Previous</button>` +
+            message(
+              "notice",
+              '<button id="close" data-action="stimeo--flash#dismiss">Close</button>',
+            ) +
+            (destination === "preceding" ? "" : '<button id="next">Next</button>'),
+        ),
+      );
+      const close = query("#close");
+      const expected = query(destination === "following" ? "#next" : "#previous");
+      if (destination === "outside") expected.focus();
+      else close.focus();
+      let focusBeforeRemoval = false;
+      expected.addEventListener("focus", () => {
+        focusBeforeRemoval = close.isConnected;
+      });
+      close.click();
+      expect(close.isConnected).toBe(false);
+      expect(document.activeElement === expected).toBe(true);
+      expect(focusBeforeRemoval).toBe(destination !== "outside");
+    },
+  );
+
+  it.each([false, true])(
+    "skips a leaving flash on a second dismissal (fallback: %s)",
+    async (explicit) => {
+      const target = explicit ? 'data-stimeo--flash-target="fallback"' : "";
+      const close = (id: string, attrs = "") =>
+        `<button id="${id}" ${attrs} data-action="click->stimeo--flash#dismiss">Close</button>`;
+      await mount(
+        region(
+          '<button id="previous">Show</button>' +
+            message("notice", close("first", target), 'style="transition-duration:1s"') +
+            message("notice", close("second")),
+        ),
+      );
+      query("#first").click();
+      expect(query("#first").parentElement?.dataset.flashState).toBe("leaving");
+      query("#second").focus();
+      query("#second").click();
+      expect(document.activeElement).toBe(query("#previous"));
+    },
+  );
+
+  it("hands focus to the fallback when a focused flash expires with pausing disabled", async () => {
+    await mount(
+      region(
+        message("notice", '<button id="inside">Inside</button>') +
+          '<button id="fallback" data-stimeo--flash-target="fallback">Fallback</button>',
+        'data-stimeo--flash-pause-on-hover-value="false" data-stimeo--flash-duration-value="100"',
+      ),
+    );
+    const inside = query("#inside");
+    let wasConnected = false;
+    query("#fallback").addEventListener("focus", () => {
+      wasConnected = inside.isConnected;
+    });
+    inside.focus();
+    expect(document.activeElement === inside).toBe(true);
+    vi.advanceTimersByTime(100);
+    expect(inside.isConnected).toBe(false);
+    expect(document.activeElement).toBe(query("#fallback"));
+    expect(wasConnected).toBe(true);
+  });
+
+  it.each(["move", "release"] as const)(
+    "keeps a message that a focus handler takes over during dismissal (%s)",
+    async (operation) => {
+      const close = '<button id="close" data-action="stimeo--flash#dismiss">Close</button>';
+      const fallback = '<button id="fallback" data-stimeo--flash-target="fallback">Return</button>';
+      await mount(region(`${message("notice", close)}${fallback}`));
+      const flash = query('[data-stimeo--flash-target="message"]');
+      query("#fallback").addEventListener("focus", () => {
+        if (operation === "move") root().append(flash);
+        else flash.removeAttribute("data-stimeo--flash-target");
+      });
+      query("#close").focus();
+      query("#close").click();
+      expect(document.activeElement).toBe(query("#fallback"));
+      expect(flash.isConnected).toBe(true);
+      expect(flash.getAttribute("data-flash-state")).toBe("visible");
+    },
+  );
 
   it.each([
     ["target", null],
@@ -202,6 +305,30 @@ describe("FlashController", () => {
     });
   }
 
+  it("leaves when it was going to, once, when asked after a morph took its state", async () => {
+    await mount(region(message("notice", "Saved"), 'data-stimeo--flash-duration-value="0"'));
+    const el = regionEl().firstElementChild as HTMLElement;
+    el.style.transitionDuration = "1s";
+    const instance = application.getControllerForElementAndIdentifier(
+      root(),
+      "stimeo--flash",
+    ) as FlashController;
+    const dispatch = vi.spyOn(instance, "dispatch");
+    instance.dismiss(el);
+    await vi.advanceTimersByTimeAsync(600);
+
+    el.removeAttribute("data-flash-state");
+    el.removeAttribute("inert");
+    instance.dismiss(el);
+    await vi.advanceTimersByTimeAsync(399);
+    expect(el.isConnected).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(el.isConnected).toBe(false);
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith("dismiss", {
+      detail: { element: el, reason: "api" },
+    });
+  });
+
   it("protects foreign messages while repairing owned retained morph output", async () => {
     await mount(
       region(
@@ -326,6 +453,130 @@ describe("FlashController", () => {
     expect(announces).toEqual([{ message: "Failed", assertive: true }]);
   });
 
+  /** The words `show` reports and the announcer reads of one message taken on by `connect()`. */
+  describe("the words of a message", () => {
+    /** Mounts one message and returns its words, checking that both channels agree on them. */
+    const words = async (content: string, attrs = ""): Promise<string | undefined> => {
+      const shows: string[] = [];
+      const onShow = (event: Event) => shows.push((event as CustomEvent).detail.message);
+      document.addEventListener("stimeo--flash:show", onShow);
+      try {
+        await mount(region(message("notice", content, attrs)));
+      } finally {
+        document.removeEventListener("stimeo--flash:show", onShow);
+      }
+      expect(shows).toHaveLength(1);
+      expect(announces.map((detail) => detail.message)).toEqual(shows.filter(Boolean));
+      return shows[0];
+    };
+
+    it.each([
+      ["its text", '<button data-action="stimeo--flash#dismiss">×</button>'],
+      ["an event", '<button data-action="click->stimeo--flash#dismiss">×</button>'],
+      ["options", '<button data-action="click->stimeo--flash#dismiss:prevent:stop">×</button>'],
+      [
+        "a key filter",
+        '<button data-action="keydown.esc@window->stimeo--flash#dismiss">×</button>',
+      ],
+      [
+        "other actions around it",
+        '<button data-action="click->log#track\n click->stimeo--flash#dismiss">×</button>',
+      ],
+      [
+        "a name of its own",
+        '<button aria-label="Close" data-action="stimeo--flash#dismiss">×</button>',
+      ],
+      ["parts", '<button data-action="stimeo--flash#dismiss"><i>×</i> <b>Close</b></button>'],
+      [
+        "an element other than a button",
+        '<span data-action="click->stimeo--flash#dismiss">×</span>',
+      ],
+    ])("leaves out its dismiss control, wired with %s", async (_name, control) => {
+      expect(await words(`Saved ${control}`)).toBe("Saved");
+    });
+
+    it.each([
+      ["another controller's dismiss", "click->app--flash#dismiss"],
+      ["a controller whose name this one ends", "click->my-stimeo--flash#dismiss"],
+      ["a method whose name starts alike", "click->stimeo--flash#dismissAll"],
+      ["an action that names no method", "stimeo--flash"],
+    ])("keeps a control wired to %s", async (_name, action) => {
+      expect(await words(`Deleted <button data-action="${action}">Undo</button>`)).toBe(
+        "Deleted Undo",
+      );
+    });
+
+    it.each([
+      ["aria-hidden", '<span aria-hidden="true">✓</span>'],
+      ["hidden", "<span hidden>Draft</span>"],
+      ["hidden until found", '<span hidden="until-found">Draft</span>'],
+      ["script", "<script type='application/json'>{}</script>"],
+      ["style", "<style>p{}</style>"],
+      ["a comment", "<!-- partial -->"],
+    ])("leaves out %s", async (_name, part) => {
+      expect(await words(`${part} Saved ${part}`)).toBe("Saved");
+    });
+
+    it("keeps what is only marked as not hidden", async () => {
+      expect(await words('<span aria-hidden="false">Saved</span>')).toBe("Saved");
+    });
+
+    it.each([
+      ["a link", '<a href="/undo" aria-label="Undo delete">Undo</a>', "Undo delete"],
+      ["a button", '<button aria-label=" Undo delete ">Undo</button>', "Undo delete"],
+      [
+        "an element with the role of a link",
+        '<b role="link" aria-label="Undo delete">↶</b>',
+        "Undo delete",
+      ],
+      [
+        "an element with the role of a button",
+        '<b role="button" aria-label="Undo delete">↶</b>',
+        "Undo delete",
+      ],
+      ["a control without a label", '<a href="/undo"><b>Un</b>do</a>', "Undo"],
+      ["a control whose label is blank", '<button aria-label=" ">Undo</button>', "Undo"],
+      ["a labelled part that is no control", '<b aria-label="Undo delete">Undo</b>', "Undo"],
+    ])("reads %s where it stands", async (_name, control, name) => {
+      expect(await words(`Deleted ${control} now`)).toBe(`Deleted ${name} now`);
+    });
+
+    it("reads its words on one line", async () => {
+      expect(await words("<p>\n  Saved\n</p>\n<p>2\tfiles</p>")).toBe("Saved 2 files");
+    });
+
+    it("reads a message that is itself the dismiss control", async () => {
+      expect(await words("Saved", 'data-action="click->stimeo--flash#dismiss"')).toBe("Saved");
+    });
+
+    it("reads the dismiss control of a message that holds no other words", async () => {
+      expect(
+        await words(
+          '<button data-action="stimeo--flash#dismiss">Saved</button><span hidden>Draft</span>',
+        ),
+      ).toBe("Saved");
+    });
+
+    it("announces nothing for a message whose only words are hidden", async () => {
+      expect(await words("<span hidden>Draft</span>")).toBe("");
+      expect(announces).toEqual([]);
+    });
+
+    it("finds the dismiss control under the name it is registered with", async () => {
+      document.body.innerHTML = `
+        <div data-controller="notice" data-notice-target="region">
+          <div data-notice-target="message">Saved
+            <button data-action="notice#dismiss">×</button>
+            <button data-action="stimeo--flash#dismiss">Keep</button>
+          </div>
+        </div>`;
+      application = Application.start();
+      application.register("notice", FlashController);
+      await flush();
+      expect(announces).toEqual([{ message: "Saved Keep", assertive: false }]);
+    });
+  });
+
   it("dispatches show with the type and text", async () => {
     const shows: Array<{ type: string; message: string }> = [];
     const onShow = (e: Event) => shows.push((e as CustomEvent).detail);
@@ -334,6 +585,25 @@ describe("FlashController", () => {
     try {
       await mount(region(message("notice", "Saved")));
       expect(shows).toEqual([{ type: "notice", message: "Saved" }]);
+    } finally {
+      document.removeEventListener("stimeo--flash:show", onShow);
+    }
+  });
+
+  it("announces neither the message whose show turns the controller off nor the ones after it", async () => {
+    const onShow = (event: Event) => {
+      if ((event as CustomEvent<{ message: string }>).detail.message !== "Second") return;
+      application.unload("stimeo--flash");
+    };
+    document.addEventListener("stimeo--flash:show", onShow);
+    try {
+      await mount(
+        region(
+          message("notice", "First") + message("notice", "Second") + message("alert", "Third"),
+        ),
+      );
+
+      expect(announces.map((detail) => detail.message)).toEqual(["First"]);
     } finally {
       document.removeEventListener("stimeo--flash:show", onShow);
     }
@@ -711,15 +981,164 @@ describe("FlashController", () => {
     }
   });
 
-  it("re-arms the auto-dismiss after an in-page move", async () => {
-    await mount(region(message("notice", "Saved"), 'data-stimeo--flash-duration-value="1000"'));
-    const el = regionEl().firstElementChild as HTMLElement;
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    host.appendChild(root()); // Stimulus tears the element down and reconnects it
+  /** Puts the controller's element into another container, and lets Stimulus answer. */
+  const moveRoot = async (onTheWay: () => void = () => {}) => {
+    const host = root();
+    const box = document.createElement("section");
+    host.replaceWith(box);
+    onTheWay();
+    box.append(host);
     await flush();
-    vi.advanceTimersByTime(1000);
-    expect(el.isConnected).toBe(false);
+  };
+
+  describe("when the controller's element moves within the page", () => {
+    const LASTING = 'data-stimeo--flash-duration-value="1000"';
+    const first = () => regionEl().firstElementChild as HTMLElement;
+    const record = (...names: string[]) => {
+      const log: string[] = [];
+      for (const name of names) {
+        document.addEventListener(`stimeo--flash:${name}`, () => log.push(name));
+      }
+      return log;
+    };
+
+    it.each([
+      ["holds", ""],
+      ["does not hold", 'data-stimeo--flash-pause-on-hover-value="false"'],
+    ])("lets the time a message has left run on where a hover %s it", async (_, attributes) => {
+      await mount(region(message("notice", "Saved"), `${LASTING} ${attributes}`));
+      const el = first();
+      const log = record("show", "dismiss");
+      vi.advanceTimersByTime(600);
+
+      await moveRoot();
+
+      vi.advanceTimersByTime(399);
+      expect(el.isConnected).toBe(true);
+      expect(log).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(el.isConnected).toBe(false);
+      expect(log).toEqual(["dismiss"]);
+      expect(announces).toHaveLength(1);
+    });
+
+    it("keeps a message the pointer holds, with the time it had left", async () => {
+      await mount(region(message("notice", "Saved"), LASTING));
+      const el = first();
+      vi.advanceTimersByTime(600);
+      el.dispatchEvent(new Event("mouseenter"));
+
+      await moveRoot();
+      vi.advanceTimersByTime(5000);
+      expect(el.isConnected).toBe(true);
+
+      // No `mouseleave` reaches a node that moved; the pointer's next movement answers for it.
+      document.body.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+      vi.advanceTimersByTime(399);
+      expect(el.isConnected).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(el.isConnected).toBe(false);
+    });
+
+    it("lets go of a focus hold where the move ended the focus", async () => {
+      await mount(region(message("notice", "Saved"), LASTING));
+      const el = first();
+      vi.advanceTimersByTime(600);
+      // Held by a focusin while focus itself rests elsewhere, as an engine that ends focus on a
+      // move without a focusout leaves it.
+      el.dispatchEvent(new Event("focusin"));
+
+      await moveRoot();
+
+      vi.advanceTimersByTime(399);
+      expect(el.isConnected).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(el.isConnected).toBe(false);
+    });
+
+    it("takes no message away, however many the region holds past the cap", async () => {
+      const messages = message("notice", "A") + message("notice", "B");
+      await mount(region(messages, 'data-stimeo--flash-duration-value="0"'));
+      const shown = [...regionEl().children];
+      for (const el of shown) el.dispatchEvent(new Event("mouseenter"));
+      root().setAttribute("data-stimeo--flash-max-value", "1");
+      await flush();
+
+      await moveRoot();
+
+      expect([...regionEl().children]).toEqual(shown);
+    });
+
+    it("writes the state and the role again that went missing on the way", async () => {
+      await mount(region(message("error", "Failed"), LASTING));
+      const el = first();
+
+      await moveRoot(() => {
+        for (const name of ["role", "data-flash-state"]) el.removeAttribute(name);
+      });
+
+      expect(el.getAttribute("role")).toBe("alert");
+      expect(el.getAttribute("data-flash-state")).toBe("visible");
+    });
+
+    it.each([
+      ["the page", (el: HTMLElement) => el.remove()],
+      ["the region", (el: HTMLElement) => document.body.append(el)],
+    ])("lets go of a message that left %s on the way", async (_, leave) => {
+      await mount(region(message("notice", "A") + message("notice", "B"), LASTING));
+      const el = first();
+      const log = record("show", "dismiss");
+      vi.advanceTimersByTime(600);
+
+      await moveRoot(() => leave(el));
+      vi.advanceTimersByTime(400);
+      expect(log).toEqual(["dismiss"]);
+
+      // Back in the region it is a new arrival, with its whole time.
+      regionEl().append(el);
+      await flush();
+      expect(log).toEqual(["dismiss", "show"]);
+      vi.advanceTimersByTime(999);
+      expect(el.isConnected).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(el.isConnected).toBe(false);
+    });
+
+    it.each([
+      ["leaves the page and comes back", "", flush],
+      ["is carried to the next page", "data-turbo-permanent", flushMicrotasks],
+    ])("gives a message its whole time once the element %s", async (_, attribute, away) => {
+      await mount(region(message("notice", "Saved"), `${LASTING} ${attribute}`));
+      const el = first();
+      const log = record("show", "dismiss");
+      vi.advanceTimersByTime(600);
+      const host = root();
+
+      host.remove();
+      await away();
+      document.body.append(host);
+      await flush();
+
+      vi.advanceTimersByTime(999);
+      expect(el.isConnected).toBe(true);
+      expect(log).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(log).toEqual(["dismiss"]);
+    });
+  });
+
+  it("takes no further message away once a listener of the first unloads the controller", async () => {
+    const messages = ["A", "B", "C"].map((text) => message("notice", text)).join("");
+    await mount(region(messages, 'data-stimeo--flash-duration-value="0"'));
+    document.addEventListener("stimeo--flash:dismiss", () => application.unload("stimeo--flash"), {
+      once: true,
+    });
+
+    root().setAttribute("data-stimeo--flash-max-value", "1");
+    await flush();
+
+    expect([...regionEl().children].map((el) => el.textContent)).toEqual(["B", "C"]);
+    expect(regionEl().querySelectorAll("[inert]")).toHaveLength(0);
   });
 
   it("processes a flash inserted into an existing container inside the region", async () => {
@@ -910,6 +1329,178 @@ describe("FlashController", () => {
 
   // --- dismissal ------------------------------------------------------------
 
+  /**
+   * A message between its dismissal and its removal is on screen as presentation only,
+   * whatever started the exit and however many leave at once.
+   */
+  describe("a message on its way out", () => {
+    const lasting = (id: string, ms = 100) =>
+      message(
+        "notice",
+        `${id} <button id="close-${id}" data-action="click->stimeo--flash#dismiss">Close</button>`,
+        `id="${id}" style="transition-property: opacity; transition-duration: ${ms}ms"`,
+      );
+    const mountPair = (attrs = 'data-stimeo--flash-duration-value="0"') =>
+      mount(
+        `<button id="previous">Previous</button>${region(lasting("one") + lasting("two", 200), attrs)}`,
+      );
+    const one = () => query("#one");
+    const two = () => query("#two");
+    const recordDismissals = () => {
+      const log: string[] = [];
+      root().addEventListener("stimeo--flash:dismiss", (event) => {
+        const { element, reason } = (event as CustomEvent<{ element: HTMLElement; reason: string }>)
+          .detail;
+        log.push(`${reason} ${element.id} ${element.hasAttribute("inert") ? "inert" : "live"}`);
+      });
+      return log;
+    };
+
+    it("is inert until it is removed, each on its own", async () => {
+      await mountPair();
+      const log = recordDismissals();
+      const [first, second] = [one(), two()];
+      expect(first.hasAttribute("inert")).toBe(false);
+
+      flashController().dismiss(first);
+      expect(first.getAttribute("inert")).toBe("");
+      expect(second.hasAttribute("inert")).toBe(false);
+      flashController().dismiss(second);
+      expect(second.getAttribute("inert")).toBe("");
+      expect(isLeaving(query("#close-one"))).toBe(true);
+      expect(isLeaving(query("#close-two"))).toBe(true);
+
+      vi.advanceTimersByTime(100);
+      expect(first.isConnected).toBe(false);
+      expect(isLeaving(first)).toBe(false);
+      expect(second.getAttribute("inert")).toBe("");
+      vi.advanceTimersByTime(100);
+      expect(second.isConnected).toBe(false);
+      expect(log).toEqual(["api one live", "api two live"]);
+    });
+
+    it("gives the inert back only once it is off the page", async () => {
+      await mountPair();
+      const message = one();
+      const returned = recordInertReturns(message);
+
+      flashController().dismiss(message);
+      vi.advanceTimersByTime(100);
+
+      expect(message.isConnected).toBe(false);
+      expect(returned).toEqual([false]);
+    });
+
+    it("moves focus out while it is still live, then turns inert", async () => {
+      await mountPair();
+      const seen: string[] = [];
+      query("#close-two").addEventListener("focus", () =>
+        seen.push(`${one().dataset.flashState} / ${one().hasAttribute("inert")}`),
+      );
+      query("#close-one").focus();
+
+      query("#close-one").click();
+
+      expect(seen).toEqual(["visible / false"]);
+      expect(document.activeElement).toBe(query("#close-two"));
+      expect(one().hasAttribute("inert")).toBe(true);
+    });
+
+    it("moves focus nothing holds the message for out of one that leaves by the cap", async () => {
+      await mountPair();
+      const log = recordDismissals();
+      query("#close-one").focus();
+      // The page reports the focus as gone while it is still inside, so no hold keeps it.
+      one().dispatchEvent(new FocusEvent("focusout", { relatedTarget: document.body }));
+      await flush();
+
+      flashController().maxValue = 1;
+      flashController().maxValueChanged();
+
+      expect(one().hasAttribute("inert")).toBe(true);
+      expect(document.activeElement).toBe(query("#close-two"));
+      vi.advanceTimersByTime(100);
+      expect(log).toEqual(["limit one live"]);
+    });
+
+    it("runs one exit when the focus it moves out dismisses it as well", async () => {
+      await mountPair();
+      const log = recordDismissals();
+      query("#close-two").addEventListener("focus", () => flashController().dismiss(one()));
+      query("#close-one").focus();
+
+      query("#close-one").click();
+      vi.advanceTimersByTime(500);
+
+      // The dismissal nested in the focus move is the one that ran.
+      expect(log).toEqual(["api one live"]);
+    });
+
+    it("starts no exit when the focus it moves out takes the controller away", async () => {
+      await mountPair();
+      const left = one();
+      query("#close-two").addEventListener("focus", () => application.unload("stimeo--flash"));
+      query("#close-one").focus();
+
+      query("#close-one").click();
+      vi.advanceTimersByTime(500);
+
+      expect(left.isConnected).toBe(true);
+      expect(left.hasAttribute("inert")).toBe(false);
+      expect(left.dataset.flashState).not.toBe("leaving");
+    });
+
+    it("stays inert through a morph that renders the region again", async () => {
+      await mountPair();
+      const first = one();
+      flashController().dismiss(first);
+      morphAttributes(first, {
+        "data-stimeo--flash-target": "message",
+        style: "transition-property: opacity; transition-duration: 100ms",
+      });
+      // The control: the morph took the inert off.
+      expect(first.hasAttribute("inert")).toBe(false);
+
+      await flush();
+
+      expect(first.getAttribute("inert")).toBe("");
+      expect(first.dataset.flashState).toBe("leaving");
+      vi.advanceTimersByTime(100);
+      expect(first.isConnected).toBe(false);
+    });
+
+    it("gives the inert back to a message that stops being one mid-exit", async () => {
+      await mountPair();
+      const first = one();
+      flashController().dismiss(first);
+      first.removeAttribute("data-stimeo--flash-target");
+      await flush();
+
+      expect(first.hasAttribute("inert")).toBe(false);
+      expect(isLeaving(first)).toBe(false);
+      vi.advanceTimersByTime(100);
+      expect(first.isConnected).toBe(true);
+    });
+
+    it("gives the inert back on disconnect and shows the message again on reconnect", async () => {
+      await mountPair();
+      const log = recordDismissals();
+      const instance = flashController();
+      instance.dismiss(one());
+      turnOff();
+      expect(one().hasAttribute("inert")).toBe(false);
+      expect(isLeaving(one())).toBe(false);
+
+      instance.connect();
+
+      expect(one().dataset.flashState).toBe("visible");
+      expect(one().hasAttribute("inert")).toBe(false);
+      vi.advanceTimersByTime(500);
+      expect(one().isConnected).toBe(true);
+      expect(log).toEqual([]);
+    });
+  });
+
   it("emits dismiss once when the close control fires during the leaving transition", async () => {
     const real = window.getComputedStyle;
     window.getComputedStyle = ((el: Element) =>
@@ -934,7 +1525,9 @@ describe("FlashController", () => {
       );
 
       vi.advanceTimersByTime(1000); // the auto-dismiss starts the leaving transition
-      (query("button") as HTMLButtonElement).click(); // the user clicks x mid-fade
+      const move = vi.spyOn(HTMLElement.prototype, "focus");
+      query("button").click(); // a script clicks x mid-fade
+      expect(move).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1000);
       expect(reasons).toEqual(["timeout"]);
     } finally {
@@ -1227,7 +1820,7 @@ describe("FlashController", () => {
     }
   });
 
-  it("revives a message left mid-dismissal by an in-page move", async () => {
+  it("lets a message that is leaving go on through an in-page move, and reports it once", async () => {
     const real = window.getComputedStyle;
     window.getComputedStyle = (() =>
       ({
@@ -1244,15 +1837,19 @@ describe("FlashController", () => {
       vi.advanceTimersByTime(1000);
       expect(el.getAttribute("data-flash-state")).toBe("leaving");
 
-      // The move tears the controller down mid-transition, so the finalize that would
-      // have removed the message dies with it. Reconnecting must not leave the message
-      // stranded as `leaving` with nothing left to dismiss it.
+      const dismissed = vi.fn();
+      document.addEventListener("stimeo--flash:dismiss", dismissed);
+      vi.advanceTimersByTime(100);
+
       query("#to").appendChild(root());
       await flush();
-      expect(el.getAttribute("data-flash-state")).toBe("visible");
-      vi.advanceTimersByTime(1000);
-      vi.advanceTimersByTime(200);
+      expect(el.getAttribute("data-flash-state")).toBe("leaving");
+      expect(el.hasAttribute("inert")).toBe(true);
+      expect(dismissed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(100);
       expect(el.isConnected).toBe(false);
+      vi.advanceTimersByTime(2000);
+      expect(dismissed).toHaveBeenCalledTimes(1);
     } finally {
       window.getComputedStyle = real;
     }
@@ -1461,7 +2058,7 @@ describe("FlashController", () => {
   const controlOf = (text: string, name: "undo" | "close"): HTMLElement =>
     query(`[data-control="${name}"]`, messageNamed(text));
 
-  /** Moves focus out of `from`, reporting `to` as where it went, the way a browser does. */
+  /** Dispatches `focusout` on `from` with `to` as the related target. */
   const focusOut = (from: HTMLElement, to: Element | null) =>
     from.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: to }));
 
@@ -1811,6 +2408,49 @@ describe("FlashController", () => {
     expect(shownTexts()).toEqual(["A"]);
   });
 
+  it("moves no focus out of a message asked to go before the stack has taken it on", async () => {
+    await mount(region('<button data-stimeo--flash-target="fallback">Return</button>'));
+    const dismissed = recordDismissals();
+    regionEl().insertAdjacentHTML("beforeend", closableMessage("A"));
+    const close = closeButtonOf(messageNamed("A"));
+    close.focus();
+    flashController().dismiss(messageNamed("A"));
+    expect(document.activeElement).toBe(close);
+
+    await flush();
+    expect(messageNamed("A").getAttribute("data-flash-state")).toBe("visible");
+    expect(dismissed).toEqual([]);
+
+    // Taken on by now, it leaves on the same request and gives its focus up first.
+    flashController().dismiss(messageNamed("A"));
+    expect(document.activeElement).toBe(query('[data-stimeo--flash-target="fallback"]'));
+    expect(dismissed).toEqual(["api A"]);
+  });
+
+  it("leaves a message already on its way out to the exit it began when the cap is applied", async () => {
+    await mount(
+      region(
+        closableMessage("A") + message("notice", "B"),
+        'data-stimeo--flash-max-value="2" data-stimeo--flash-duration-value="0"',
+      ),
+    );
+    const dismissed = recordDismissals();
+    const a = messageNamed("A");
+    a.style.transitionDuration = "1s";
+    closeButtonOf(a).click();
+    // The page's transitions go while A is leaving, as when reduced motion is switched on,
+    // so an exit started over would end at once.
+    a.style.transitionDuration = "0s";
+    regionEl().insertAdjacentHTML("beforeend", message("notice", "C") + message("notice", "D"));
+    await flush();
+    expect(dismissed).toEqual(["limit B"]);
+    expect(shownTexts()).toEqual(["A", "C", "D"]);
+
+    vi.advanceTimersByTime(1000);
+    expect(dismissed).toEqual(["limit B", "user A"]);
+    expect(shownTexts()).toEqual(["C", "D"]);
+  });
+
   it("applies the cap again when a message something holds runs out while pauseOnHover is off", async () => {
     await mount(
       region(
@@ -2140,7 +2780,7 @@ describe("FlashController", () => {
     const a = messageNamed("A");
 
     await vi.advanceTimersByTimeAsync(500);
-    controller.disconnect();
+    turnOff();
     root().setAttribute("data-stimeo--flash-pause-on-hover-value", "true");
     controller.connect();
 
@@ -2158,7 +2798,7 @@ describe("FlashController", () => {
     const a = messageNamed("A");
 
     await vi.advanceTimersByTimeAsync(500);
-    controller.disconnect();
+    turnOff();
     root().setAttribute("data-stimeo--flash-pause-on-hover-value", "false");
     controller.connect();
 
@@ -2392,7 +3032,7 @@ describe("FlashController", () => {
 
     flashController().messageTargetDisconnected(a);
     expect(watch.listening()).toBe(true);
-    flashController().disconnect();
+    turnOff();
 
     expect(watch.listening()).toBe(false);
   });
@@ -2430,7 +3070,7 @@ describe("FlashController", () => {
     const controller = flashController();
     a.dispatchEvent(new Event("mouseenter"));
     controller.messageTargetDisconnected(a);
-    controller.disconnect();
+    turnOff();
     controller.connect();
     a.dispatchEvent(new Event("mouseenter"));
     stubHover(a, () => false);
@@ -2635,7 +3275,7 @@ describe("FlashController", () => {
     await mount(region("", 'data-stimeo--flash-duration-value="1000"'));
     const { listeners } = await insertTracked("A");
 
-    flashController().disconnect();
+    turnOff();
 
     expect(listeners.types()).toEqual([]);
   });
@@ -2701,7 +3341,7 @@ describe("FlashController", () => {
       const a = messageNamed("A");
       const controller = flashController();
       vi.advanceTimersByTime(1000); // leaving: its removal is due 200 ms from now
-      controller.disconnect();
+      turnOff();
       controller.connect();
       expect(a.getAttribute("data-flash-state")).toBe("visible");
 
@@ -2729,7 +3369,7 @@ describe("FlashController", () => {
     old.after(fresh); // e.g. <turbo-stream action="after">
     controller.regionTargetConnected();
     old.remove(); // e.g. <turbo-stream action="remove">
-    controller.regionTargetDisconnected();
+    controller.regionTargetDisconnected(old);
 
     const carried = fresh.firstElementChild as HTMLElement;
     expect(carried.getAttribute("data-flash-state")).toBe("visible");
@@ -2755,6 +3395,44 @@ describe("FlashController", () => {
     expect((regionEl().firstElementChild as HTMLElement).hasAttribute("data-flash-state")).toBe(
       false,
     );
+  });
+
+  it("observes each insertion once in the current region and releases observation on disconnect", async () => {
+    const observe = vi.spyOn(MutationObserver.prototype, "observe");
+    await mount(region(""));
+    const host = root();
+    const previous = regionEl();
+    const current = previous.cloneNode(false) as HTMLElement;
+
+    /** Reads the records for one insertion before any observer can deliver its callback. */
+    const insertionRecords = (area: HTMLElement) => {
+      const child = document.createElement("span");
+      area.append(child);
+      return observe.mock.calls.flatMap(([target, options], index) => {
+        if (target !== area || !options?.childList) return [];
+        const observer = observe.mock.contexts[index];
+        if (!(observer instanceof MutationObserver)) throw new Error("Expected a region observer");
+        return observer.takeRecords().filter((record) => record.addedNodes[0] === child);
+      });
+    };
+
+    expect(insertionRecords(previous)).toHaveLength(1);
+    previous.replaceWith(current);
+    await flush();
+    expect(insertionRecords(previous)).toHaveLength(0);
+    expect(insertionRecords(current)).toHaveLength(1);
+
+    // A second region arriving after the current one resyncs the first target.
+    current.after(current.cloneNode(false));
+    await flush();
+    expect(insertionRecords(current)).toHaveLength(1);
+
+    host.remove();
+    await flush();
+    expect(insertionRecords(current)).toHaveLength(0);
+    document.body.append(host);
+    await flush();
+    expect(insertionRecords(current)).toHaveLength(1);
   });
 
   // --- values and type mapping ----------------------------------------------

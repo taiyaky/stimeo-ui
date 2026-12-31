@@ -6,7 +6,7 @@ import { a11yRules } from "./a11y_rules";
 import { actionParamRules } from "./action_param_rules";
 import { cardinalityRules } from "./cardinality_rules";
 import { companionRules } from "./companion_rules";
-import { compositionRules } from "./composition_rules";
+import { compositionRules, eventConflictRules } from "./composition_rules";
 import { forbiddenAriaRules } from "./forbidden_aria_rules";
 import { hostRules } from "./host_rules";
 import { keyboardRules } from "./keyboard_rules";
@@ -116,11 +116,13 @@ export function buildManifest(packageVersion: string): Manifest {
       templateRoots: [...(rule?.templateRoots ?? [])],
       requiredActions: [...(rule?.requiredActions ?? [])],
       actionCompletion: [...(rule?.actionCompletion ?? [])],
+      expectedActions: [...(rule?.expectedActions ?? [])],
       a11y: [...(allA11yRules[identifier] ?? [])],
       keyboard: [...(keyboardRules[identifier] ?? [])],
       hosts: [...(allHostRules[identifier] ?? [])],
       managedAria: [...(allManagedAriaRules[identifier] ?? [])],
       compositions: [...(compositionRules[identifier] ?? [])],
+      eventConflicts: [...(eventConflictRules[identifier] ?? [])],
       companions: [...(companionRules[identifier] ?? [])],
       targetDeclarations: [...(targetDeclarationRules[identifier] ?? [])],
       cardinality: [...(cardinalityRules[identifier] ?? [])],

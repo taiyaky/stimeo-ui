@@ -1,8 +1,13 @@
 import { Controller } from "@hotwired/stimulus";
+import { AttributeLease } from "../utils/attribute_lease";
 import { DetachGate } from "../utils/detach_gate";
+import { ExitCover } from "../utils/exit_cover";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { prefersReducedMotion } from "../utils/reduced_motion";
+import { retreatFocus } from "../utils/retreat_focus";
+import { SurfaceLease } from "../utils/surface_lease";
 import { TransitionCompletion } from "../utils/transition_completion";
 
 /** Splits a space-separated class-list value into individual, non-empty tokens. */
@@ -18,7 +23,7 @@ const STAGED_RECORD = "staged";
  * the visual state in sync with `hidden`.
  *
  * Markup contract (identifier: `stimeo--transition`):
- *   <div data-controller="stimeo--transition"
+ *   <div id="panel" data-controller="stimeo--transition"
  *        data-stimeo--transition-enter-value="ease-out duration-200"
  *        data-stimeo--transition-enter-from-value="opacity-0"
  *        data-stimeo--transition-enter-to-value="opacity-100"
@@ -32,6 +37,11 @@ const STAGED_RECORD = "staged";
  * `toggle()` reverses the current direction. The element carries `data-transition-state`
  * (`entering` / `entered` / `leaving` / `left`) and `entered` / `left` events fire on
  * completion.
+ *
+ * An element that is leaving is on screen as presentation only: from the `leave()` call until
+ * it is hidden — the staging frame and a `timeout` included — it is `inert`, so `Tab`, a press
+ * and assistive technology pass over it. Focus inside it moves to a neighboring Tab stop
+ * first, under reduced motion as well. An `enter()` before the end makes it operable at once.
  *
  * `entered` and `left` dispatch `{}`.
  *
@@ -60,9 +70,19 @@ const STAGED_RECORD = "staged";
  * `turbo:before-cache`, which Turbo also dispatches on pages that stay (a promoted frame
  * navigation, a state-less `popstate`, a refresh of a cached URL), so a `leave()` still
  * hides the element and `left` still fires. The terminal-event listeners, rAF, and
- * fallback timer are released, and the stage classes stripped, once the element is
- * really detached; an in-page move, and a `data-turbo-permanent` element Turbo carries
- * to the next page, reconnect the same instance with the transition still running.
+ * fallback timer are released, the stage classes stripped and the `inert` given back, once
+ * the element is really detached; an in-page move, and a `data-turbo-permanent` element
+ * Turbo carries to the next page, reconnect the same instance with the transition still
+ * running.
+ *
+ * A Turbo morph leaves the element as the user left it, and a transition running, while the server
+ * renders the `hidden` it rendered before. What the morph took of the stage classes and the `inert`
+ * is written again before the page is drawn. Another `hidden` of the server's ends the transition
+ * and decides the state silently. Retention requires an authored `id` or `data-value`, with every
+ * present key matching. With neither key, the element starts from the server state after a morph.
+ *
+ * `hidden` and `data-transition-state` are borrowed: the element gets its author's values
+ * back where the controller identifier leaves it on the page.
  */
 export class TransitionController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -102,25 +122,68 @@ export class TransitionController extends Controller<HTMLElement> {
    */
   readonly #staged = new Set<string>();
 
+  /** The element while it is leaving: `inert`, and no destination for focus. */
+  readonly #exit = new ExitCover(this.identifier);
+  /** Owns the element's `hidden`. */
+  readonly #hidden = new SurfaceLease(this, (element) => retreatFocus(element, null));
+  /** Owns the state hook. */
+  readonly #state = new AttributeLease<HTMLElement>("data-transition-state", this);
+  /** The state while a transition runs, which `hidden` does not tell. */
+  #running: "entering" | "leaving" | null = null;
+  /** Settles once on what a morph brought, or took. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle(), { acrossMoves: true });
+  /** Counts the runs started and cancelled, so one a focus handler replaced can tell. */
+  #runs = 0;
+
   /** Tells an in-page move or a permanent carry from a real detach. */
   readonly #gate = new DetachGate();
 
   override connect(): void {
     const moved = this.#gate.pending;
     this.#gate.cancel();
+    this.#morphs.observe(this.element);
     // The reconnection that completes a move finds its transition still running.
     if (moved) return;
+    // A copy of a page taken while the element was leaving carries the `inert` of that leave.
+    this.#exit.release(this.element);
     // A connection that staged nothing itself strips only what the record names: the
     // classes an earlier instance staged on the element this copy was taken from. Any
     // other stage token present is the consumer's.
     if (this.#staged.size === 0) this.#stripRecorded();
     // Settle the state hook to match the element's current visibility.
-    this.#settleState();
+    this.#writeState();
   }
 
-  /** Cancels the transition in flight once the element is really detached. */
+  /**
+   * Cancels the transition in flight once the element is really detached, and gives one that
+   * stays on the page without the identifier its author's values back.
+   */
   override disconnect(): void {
-    this.#gate.disconnected(this, () => this.#cancel());
+    this.#morphs.disconnect();
+    this.#gate.disconnected(this, () => {
+      this.#cancel();
+      if (!this.element.isConnected || this.scope.containsElement(this.element)) return;
+      this.#hidden.return(this.element);
+      this.#state.return(this.element);
+    });
+  }
+
+  /**
+   * Shows the state again after a morph, with the transition that runs, or takes over the
+   * `hidden` the server renders anew or for another element, silently.
+   */
+  #settle(): void {
+    if (this.#state.isOther(this.element) || this.#hidden.displaced(this.element)) {
+      this.#cancel();
+    }
+    this.#writeState();
+    // A focus handler can turn the element around, which then goes on below.
+    if (this.element.hidden) retreatFocus(this.element, null);
+    this.#exit.repair();
+    for (const token of this.#staged) {
+      if (!this.element.classList.contains(token)) this.element.classList.add(token);
+    }
+    this.#record();
   }
 
   /** The record of the stage classes in place, in this controller's namespace. */
@@ -146,8 +209,11 @@ export class TransitionController extends Controller<HTMLElement> {
 
   /** Writes the record of the stage classes in place, or drops it when there are none. */
   #record(): void {
-    if (this.#staged.size === 0) this.element.removeAttribute(this.#stagedRecord);
-    else this.element.setAttribute(this.#stagedRecord, JSON.stringify([...this.#staged]));
+    const record = this.#staged.size === 0 ? null : JSON.stringify([...this.#staged]);
+    if (record === null) this.element.removeAttribute(this.#stagedRecord);
+    else if (record !== this.element.getAttribute(this.#stagedRecord)) {
+      this.element.setAttribute(this.#stagedRecord, record);
+    }
   }
 
   /** Shows the element with the enter transition. */
@@ -162,6 +228,7 @@ export class TransitionController extends Controller<HTMLElement> {
 
   /** Reverses the current direction (enter when hidden/leaving, else leave). */
   toggle(): void {
+    if (this.#morphs.pending) this.#settle();
     const state = this.element.getAttribute("data-transition-state");
     if (state === "entered" || state === "entering") this.leave();
     else this.enter();
@@ -176,10 +243,20 @@ export class TransitionController extends Controller<HTMLElement> {
    *   the classes, so none of them stays at rest.
    */
   #run(kind: "enter" | "leave"): void {
-    this.#cancel();
     const isEnter = kind === "enter";
-    if (isEnter) this.element.hidden = false;
-    this.element.setAttribute("data-transition-state", isEnter ? "entering" : "leaving");
+    this.#cancel();
+    // Writing the visibility an element that leaves still has shows a morph that hides it.
+    if (isEnter || !this.element.hidden) this.#hidden.write(this.element, null);
+    this.#running = isEnter ? "entering" : "leaving";
+    this.#writeState();
+    if (!isEnter) {
+      const run = this.#runs;
+      retreatFocus(this.element, null);
+      // A focus handler, or a listener of a modal closed inside, can turn the element around or
+      // take the controller away.
+      if (run !== this.#runs) return;
+      this.#exit.cover(this.element);
+    }
 
     if (prefersReducedMotion()) {
       this.#finish(kind);
@@ -210,29 +287,35 @@ export class TransitionController extends Controller<HTMLElement> {
   /** Settles the element into the completed state, clearing the stage classes. */
   #finish(kind: "enter" | "leave"): void {
     this.#strip();
+    this.#running = null;
     if (kind === "enter") {
-      this.element.setAttribute("data-transition-state", "entered");
+      this.#writeState();
       this.dispatch("entered", { detail: {} });
     } else {
-      this.element.hidden = true;
-      this.element.setAttribute("data-transition-state", "left");
+      this.#hidden.write(this.element, "");
+      this.#writeState();
+      this.#exit.release(this.element);
       this.dispatch("left", { detail: {} });
     }
   }
 
-  /** Writes the state hook the element's visibility implies. */
-  #settleState(): void {
-    this.element.setAttribute("data-transition-state", this.element.hidden ? "left" : "entered");
+  /** Writes the state hook: the transition that runs, or what the visibility implies. */
+  #writeState(): void {
+    const settled = this.element.hidden ? "left" : "entered";
+    this.#state.write(this.element, this.#running ?? settled);
   }
 
   /** Cancels any in-flight transition (interruption / teardown). */
   #cancel(): void {
+    this.#runs += 1;
     if (this.#rafId !== null) {
       this.#cancelRaf(this.#rafId);
       this.#rafId = null;
     }
     this.#transition.cancel();
+    this.#running = null;
     this.#strip();
+    this.#exit.release(this.element);
   }
 
   /**

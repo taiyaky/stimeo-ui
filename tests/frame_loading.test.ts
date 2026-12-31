@@ -4,9 +4,11 @@ import { AnnouncerController } from "../src/controllers/announcer_controller";
 import { FrameLoadingController } from "../src/controllers/frame_loading_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { press as keyboardPress } from "./helpers/keyboard";
+import { openUpperModal } from "./helpers/modal_stack";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 import { writeValueAttribute } from "./helpers/value_delivery";
 
 /**
@@ -22,7 +24,7 @@ describe("FrameLoadingController", () => {
     attrs = "",
     inner = '<div data-stimeo--frame-loading-target="skeleton" hidden></div><div data-stimeo--frame-loading-target="content"><button id="inside">x</button></div>',
   ) => {
-    document.body.innerHTML = `<div data-controller="stimeo--frame-loading" ${attrs}>${inner}</div>`;
+    document.body.innerHTML = `<turbo-frame data-controller="stimeo--frame-loading" ${attrs}>${inner}</turbo-frame>`;
     application = Application.start();
     application.register("stimeo--frame-loading", FrameLoadingController);
     await vi.advanceTimersByTimeAsync(0);
@@ -313,6 +315,18 @@ describe("FrameLoadingController", () => {
     expect(ends).toEqual([]);
   });
 
+  it("leaves no timer behind when the frame goes while minDuration holds its load", async () => {
+    await mount('data-stimeo--frame-loading-min-duration-value="1000"');
+    fire("turbo:before-fetch-request");
+    fire("turbo:frame-load");
+    expect(vi.getTimerCount()).toBe(1);
+
+    frame().remove();
+    await flushMicrotasks();
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("keeps a load in flight through turbo:before-cache and ends it at frame-load", async () => {
     await mount(
       "",
@@ -363,6 +377,112 @@ describe("FrameLoadingController", () => {
         element.getAttributeNames().filter((name) => name.endsWith("-lease")),
       ),
     ).toEqual([]);
+  });
+
+  describe("aria-busy taken off by the end of another Turbo request", () => {
+    const settle = () => vi.advanceTimersByTimeAsync(0);
+    /** Every value `aria-busy` had before each of its changes from now on. */
+    const watch = () => {
+      const changes: Array<string | null> = [];
+      new MutationObserver((records) => {
+        for (const record of records) changes.push(record.oldValue);
+      }).observe(frame(), { attributeFilter: ["aria-busy"], attributeOldValue: true });
+      return changes;
+    };
+
+    it("comes back once while the load goes on, and goes with its end", async () => {
+      await mount();
+      fire("turbo:before-fetch-request");
+      await settle();
+      const changes = watch();
+      frame().removeAttribute("aria-busy");
+      await settle();
+      expect(frame().getAttribute("aria-busy")).toBe("true");
+      expect(changes).toEqual(["true", null]);
+
+      fire("turbo:frame-load");
+      await settle();
+      expect(frame().hasAttribute("aria-busy")).toBe(false);
+      expect(changes).toEqual(["true", null, "true"]);
+    });
+
+    it("comes back when it went while the frame was moving", async () => {
+      await mount();
+      const destination = document.createElement("div");
+      document.body.append(destination);
+      fire("turbo:before-fetch-request");
+      await settle();
+      const instance = application.getControllerForElementAndIdentifier(
+        frame(),
+        "stimeo--frame-loading",
+      ) as FrameLoadingController;
+      const disconnected = vi.spyOn(instance, "disconnect").mockImplementationOnce(() => {
+        FrameLoadingController.prototype.disconnect.call(instance);
+        instance.element.removeAttribute("aria-busy");
+      });
+
+      destination.append(frame());
+      await settle();
+      expect(disconnected).toHaveBeenCalledOnce();
+      expect(frame().getAttribute("aria-busy")).toBe("true");
+      frame().removeAttribute("aria-busy");
+      await settle();
+      expect(frame().getAttribute("aria-busy")).toBe("true");
+    });
+
+    it("leaves another value the page writes during the load", async () => {
+      await mount();
+      fire("turbo:before-fetch-request");
+      await settle();
+      frame().setAttribute("aria-busy", "false");
+      await settle();
+      expect(frame().getAttribute("aria-busy")).toBe("false");
+      fire("turbo:frame-load");
+      expect(frame().getAttribute("aria-busy")).toBe("false");
+    });
+
+    it("stays off when no load runs, before one, after one and after a move while idle", async () => {
+      await mount('aria-busy="true"');
+      const takenOff = async () => {
+        frame().setAttribute("aria-busy", "true");
+        await settle();
+        frame().removeAttribute("aria-busy");
+        await settle();
+        return frame().getAttribute("aria-busy");
+      };
+      expect(await takenOff()).toBeNull();
+      fire("turbo:before-fetch-request");
+      fire("turbo:frame-load");
+      expect(await takenOff()).toBeNull();
+      document.body.append(frame());
+      await settle();
+      expect(await takenOff()).toBeNull();
+    });
+
+    it("stays off once the identifier or the frame has left during the load", async () => {
+      await mount();
+      const left = frame();
+      fire("turbo:before-fetch-request");
+      left.removeAttribute("data-controller");
+      await settle();
+      left.setAttribute("aria-busy", "true");
+      left.removeAttribute("aria-busy");
+      await settle();
+      expect(left.hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("stays off between the disconnect and the reconnect or the detach", async () => {
+      await mount();
+      const left = frame();
+      fire("turbo:before-fetch-request");
+      left.remove();
+      await Promise.resolve();
+      left.removeAttribute("aria-busy");
+      await Promise.resolve();
+      expect(left.hasAttribute("aria-busy")).toBe(false);
+      await settle();
+      expect(left.hasAttribute("aria-busy")).toBe(false);
+    });
   });
 
   it("gives an authored busy flag back when the load ends", async () => {
@@ -691,6 +811,106 @@ describe("FrameLoadingController", () => {
     // Nothing is loading, so the visible skeleton is the consumer's own render.
     expect(skeleton().hidden).toBe(false);
     expect(content().hasAttribute("inert")).toBe(false);
+  });
+
+  describe("beside a modal that has the content as background", () => {
+    /** The `inert` on the content, and every record a lease or a trap left beside it. */
+    const held = () =>
+      content()
+        .getAttributeNames()
+        .filter((name) => name === "inert" || /^data-stimeo.*-(lease|inert)$/.test(name));
+
+    const ORDERS = [
+      ["the modal closes", "the load ends"],
+      ["the load ends", "the modal closes"],
+    ];
+
+    it.each(ORDERS)(
+      "keeps the content inert through a load that starts behind the modal, when %s before %s",
+      async (first) => {
+        await mount();
+        const modal = openUpperModal(frame());
+        expect(content().hasAttribute("inert")).toBe(true);
+
+        fire("turbo:before-fetch-request");
+        if (first === "the modal closes") keyboardPress(modal.first, "Escape");
+        else fire("turbo:frame-load");
+        expect(content().hasAttribute("inert")).toBe(true);
+
+        if (first === "the modal closes") fire("turbo:frame-load");
+        else keyboardPress(modal.first, "Escape");
+        expect(modal.escapes()).toBe(1);
+        expect(held()).toEqual([]);
+      },
+    );
+
+    it.each(ORDERS)(
+      "keeps the content inert when the modal opens during a load, when %s before %s",
+      async (first) => {
+        await mount();
+        fire("turbo:before-fetch-request");
+        const modal = openUpperModal(frame());
+
+        if (first === "the modal closes") keyboardPress(modal.first, "Escape");
+        else fire("turbo:frame-load");
+        expect(content().hasAttribute("inert")).toBe(true);
+
+        if (first === "the modal closes") fire("turbo:frame-load");
+        else keyboardPress(modal.first, "Escape");
+        expect(modal.escapes()).toBe(1);
+        expect(held()).toEqual([]);
+      },
+    );
+
+    it("keeps the content inert behind the modal through a load that starts between a morph and the traps' repair", async () => {
+      await mount();
+      const modal = openUpperModal(frame());
+      // The morph keeps only what the server sent; a listener of it starts the load at once.
+      for (const name of held()) content().removeAttribute(name);
+      const detail = { currentElement: content(), newElement: content().cloneNode(true) };
+      content().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true, detail }));
+      fire("turbo:before-fetch-request");
+      await vi.advanceTimersByTimeAsync(0);
+
+      fire("turbo:frame-load");
+      expect(content().hasAttribute("inert")).toBe(true);
+
+      keyboardPress(modal.first, "Escape");
+      expect(held()).toEqual([]);
+    });
+
+    it("hands focus back to an opener in the content when the load ends, not when the modal closes during it", async () => {
+      await mount();
+      const opener = query("#inside") as HTMLButtonElement;
+      opener.focus();
+      const modal = openUpperModal(frame());
+
+      fire("turbo:before-fetch-request");
+      keyboardPress(modal.first, "Escape");
+      expect(modal.escapes()).toBe(1);
+      expect(document.activeElement).not.toBe(opener);
+
+      fire("turbo:frame-load");
+      expect(held()).toEqual([]);
+      expect(document.activeElement).toBe(opener);
+    });
+
+    it("leaves content its author made inert as written through a load behind the modal", async () => {
+      await mount(
+        "",
+        '<div data-stimeo--frame-loading-target="skeleton" hidden></div><div data-stimeo--frame-loading-target="content" inert="inert">c</div>',
+      );
+      const modal = openUpperModal(frame());
+
+      fire("turbo:before-fetch-request");
+      expect(content().getAttribute("inert")).toBe("inert");
+      expect(held()).toEqual(["inert"]);
+
+      fire("turbo:frame-load");
+      keyboardPress(modal.first, "Escape");
+      expect(content().getAttribute("inert")).toBe("inert");
+      expect(held()).toEqual(["inert"]);
+    });
   });
 
   describe("targets that stay after an earlier one leaves", () => {
@@ -1116,6 +1336,25 @@ describe("FrameLoadingController", () => {
     // since an id lookup has nothing to match on.
     fire("turbo:fetch-request-error");
     expect(document.activeElement).toBe(button);
+  });
+
+  it("restores focus to a control in a web component, and to its host once that was replaced", async () => {
+    const host = '<div id="host" tabindex="-1"></div>';
+    await mount("", `<div data-stimeo--frame-loading-target="content">${host}</div>`);
+    const shadow = query("#host").attachShadow({ mode: "open" });
+    shadow.innerHTML = "<button>deep</button>";
+    const deep = shadow.querySelector("button") as HTMLButtonElement;
+    deep.focus();
+
+    fire("turbo:before-fetch-request");
+    expect(shadow.activeElement).toBeNull();
+    fire("turbo:fetch-request-error");
+    expect(shadow.activeElement).toBe(deep);
+
+    fire("turbo:before-fetch-request");
+    content().innerHTML = host;
+    fire("turbo:frame-load");
+    expect(document.activeElement).toBe(query("#host"));
   });
 
   it("leaves focus outside the frame where it is", async () => {

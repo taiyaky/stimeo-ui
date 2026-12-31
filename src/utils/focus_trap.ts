@@ -1,7 +1,7 @@
+import { AttributeLease, leasedAuthorValue } from "./attribute_lease";
 import { DetachGate, type DetachGateHost } from "./detach_gate";
 import { EscapeLayer } from "./escape_layer";
 import {
-  canTakeFocus,
   closestInFlatTree,
   deepActiveElement,
   elementHoldingPosition,
@@ -13,10 +13,22 @@ import {
   sequentialTabStops,
   type TabStopElement,
 } from "./focus_candidate";
+import {
+  depositFocus,
+  type FocusOrigin,
+  focusedOrigins,
+  focusFirst,
+  focusOrigin,
+  isFocusLost,
+  takeDeposit,
+} from "./focus_deposit";
+import { ListenerSet } from "./listener_set";
 import { MicrotaskCoalescer } from "./microtask_coalescer";
+import { settleMorphFocus } from "./morph_focus";
 import { queryOpenDescendants } from "./query_open_descendants";
-import { sharedRegistry } from "./shared_registry";
+import { dismissWithin, isConcealed } from "./retreat_focus";
 import { TabindexLoan } from "./tabindex_loan";
+import { type TrapEntry, type TrapRegistry, trapRegistries } from "./trap_registry";
 
 /*
  * Modal focus-trap primitive shared by the modal-overlay controllers
@@ -50,6 +62,10 @@ import { TabindexLoan } from "./tabindex_loan";
  * part of an IME composition, and a `Tab` an inner handler already consumed are left
  * alone. A move into a text input selects its text, as the engine's own `Tab` does.
  *
+ * **Pointer focus.** A press in the topmost, isolating trap can focus its container
+ * when no closer ancestor of the target takes focus. The engine handles focus and text
+ * selection inside. A press outside focuses the container and still dispatches its click.
+ *
  * What the trap does not reach the way the engine does: an iframe is one stop, and
  * inside it the frame's own document moves focus, out of the frame included; a date
  * or time input is one stop, its fields left to the arrow keys; a scrollable region
@@ -68,12 +84,16 @@ import { TabindexLoan } from "./tabindex_loan";
  * **Background `inert` across traps.** The active traps of a document share one background. It
  * takes the shape of the most recently activated isolating trap: the other children of each element
  * from its container up to `body` in the flat tree are `inert` (a container inside an open shadow
- * root makes the rest of that shadow tree and the page around its host `inert`), while that
- * container, the containers of every trap activated after it, and their ancestors are not. A modal
- * opened over another modal it is not nested in (a confirm at the end of `<body>` asked from inside
- * a dialog) is therefore operable, and the modal below it is background until it closes. Releasing
+ * root makes the rest of that shadow tree and the page around its host `inert`). Exceptions are
+ * that trap's dismissal backdrop among those siblings, its container, the containers of later
+ * traps and their ancestors. A modal opened over another modal it is not nested in (a confirm
+ * at the end of `<body>` asked from inside a dialog) is therefore operable, and the modal below
+ * it is background until it closes. Releasing
  * a trap, in any order, hands the background to the traps still active. The traps only ever release
- * the `inert` they applied; an element that was `inert` before is neither tracked nor cleared. The
+ * the `inert` they applied; an element its author made `inert` is neither tracked nor cleared. The
+ * traps hold `inert` in the stack every `AttributeLease` of it shares: background another owner
+ * holds `inert` for a while (a part that is leaving, content that is loading) is the traps' as
+ * well, and it stays `inert` until the traps and that owner have both let go, in either order. The
  * scroll lock is shared the same way: the first trap that locks the `body` saves its own
  * `overflow`, and the last one released gives it back to that `body`, also once another `body`
  * has taken its place in the document. A Turbo morph that drops the locked style and the saved
@@ -90,7 +110,10 @@ import { TabindexLoan } from "./tabindex_loan";
  * in whatever order the traps between them closed, unless an element earlier on the last trap's way
  * back, its own opener or its `fallbackFocus`, can still take focus. An element on the way back is
  * tried only while it is connected, can take focus and is rendered, and the next one is tried when
- * `focus()` leaves focus where it was. With nothing left to try, focus goes where activation sends
+ * `focus()` leaves focus where it was. One that a Turbo frame replaced is found again by its id in
+ * that frame; one in a frame that is loading waits for the end of the load when nothing else takes
+ * focus (`focus_deposit.ts`), and a trap activated meanwhile takes that way back over as its own.
+ * With nothing left to try, focus goes where activation sends
  * it in the trap that takes `Tab` now, unless that trap's `autoFocus` is off or focus is already
  * inside it. A release leaves focus alone while it sits in a trap activated after the released one
  * that takes `Tab`; focus still inside the released trap's own container counts only for a trap
@@ -106,18 +129,20 @@ import { TabindexLoan } from "./tabindex_loan";
  * `popstate` without Turbo state, a refresh of a cached URL). A page Turbo restores is a copy,
  * taken at some point of the navigation, that can carry the side effects of a trap that was
  * active then. So the traps mark what they change: each element they make `inert` carries
- * `data-stimeo-focus-trap-inert`, a locked `body` carries its saved `overflow` in
+ * `data-stimeo-focus-trap-inert` beside the record of their lease, a locked `body` carries its
+ * saved `overflow` in
  * `data-stimeo-focus-trap-overflow`, and a container they lend a `tabindex` carries
- * `data-stimeo-focus-trap-tabindex-loan`. `FocusTrap.connect` and
- * `FocusTrap.activate` release the marked `inert` and scroll lock no active trap holds,
- * and `FocusTrap.connect` takes back every `tabindex` the traps lent that no trap
- * holds, unless the element holds focus. Turbo's morph keeps only the attributes the
- * server sent, so it drops the marks with what they mark; an element that has lost its mark
- * is no longer the traps', so the next activation, release or refresh makes it `inert` again
- * where it is background and leaves an `inert` the server sent alone. While a trap is
- * active, a morph (`turbo:morph` after a page morph, `turbo:morph-element` for each element
- * any morph renders) is followed, before the next task, by one pass that does so and locks
- * the `body` again: the background of an open modal never stays operable after a morph.
+ * `data-stimeo-focus-trap-tabindex-loan`. `FocusTrap.connect`,
+ * `FocusTrap.activate` and `FocusTrap.refreshContainer` release the marked `inert` and
+ * scroll lock no active trap holds, and `FocusTrap.connect` takes back every `tabindex`
+ * the traps lent that no trap holds, unless the element holds focus. Turbo's morph keeps only the attributes the
+ * server sent, so it drops the marks with what they mark: the next activation, release or
+ * refresh marks an element that has lost its mark and makes it `inert` again where it is
+ * background, in the place the traps' hold has among the other owners' holds. An `inert` the
+ * server sent for it is then its author's, and stays on the element past the release. While a
+ * trap is active, a morph (`turbo:morph` after a page morph, `turbo:morph-element` for each
+ * element any morph renders) is followed, before the next task, by one pass that does so and
+ * locks the `body` again: the background of an open modal never stays operable after a morph.
  *
  * **Lifecycle.** A controller calls `FocusTrap.connect` from its `connect()` and
  * `FocusTrap.disconnect` from its `disconnect()`. A disconnect releases an active trap at
@@ -126,6 +151,12 @@ import { TabindexLoan } from "./tabindex_loan";
  * same mutation batch). Once focus leaves, the trap reclaims the attribute on a
  * definite detach. An ambiguous move waits a microtask, and a permanent element
  * in transit has until the next task to reconnect.
+ *
+ * **A place that goes.** A trap whose container sits in content that is hidden, or stays on
+ * screen only for its exit transition, would hold the page with nothing to close it by. A
+ * component closes the traps open inside what it hides before hiding it (`dismissWithin` in
+ * `retreat_focus.ts`), each through its `onDismiss`, and a trap asked for in such a place is
+ * not applied.
  *
  * It is intentionally **policy-free about closing**. Escape semantics differ per
  * widget (a plain dialog just closes; an alert-dialog closes *as a cancel* with a
@@ -148,6 +179,13 @@ const OVERFLOW_MARK = `data-${FOCUS_TRAP_OWNER}-overflow`;
 
 /** Behavior hooks a controller supplies when constructing a {@link FocusTrap}. */
 export interface FocusTrapOptions {
+  /**
+   * Closes the controller because the place its container sits in is going, or is already away
+   * when the trap is asked for: the controller closes as it does for a user, with `"container"`
+   * as the reason it reports, and deactivates the trap. When omitted, or when the controller is
+   * closing already and has not released the trap yet, the trap is deactivated.
+   */
+  onDismiss?: () => void;
   /**
    * Called when `Escape` is pressed while the trap is active. When omitted,
    * `Escape` is left alone (the trap never joins the Escape stack). Dismissal
@@ -186,62 +224,19 @@ export interface FocusTrapOptions {
    */
   isolate?: boolean | (() => boolean);
   /**
+   * A non-focusable dismissal surface. The most recent isolating trap leaves its backdrop
+   * out of the background if it is a flat-tree sibling of the container or any ancestor
+   * below `body`. A backdrop inside a background sibling stays isolated with that sibling.
+   * An unreadable backdrop grants no exemption.
+   */
+  backdrop?: () => HTMLElement | null;
+  /**
    * Move focus inside on `activate`. Defaults to `true`; a focus scope that only
-   * wants the `Tab` handling (no focus move) passes `false`. Read on `activate`, and
-   * again on {@link FocusTrap.refreshContainer}.
+   * wants the `Tab` handling (no focus move) passes `false`. Read on `activate`, on
+   * {@link FocusTrap.refreshContainer}, and when another trap is released with nowhere
+   * to return focus to while `Tab` resolves to this trap.
    */
   autoFocus?: boolean | (() => boolean);
-}
-
-/** An active trap as its document's registry holds it, read and set through its fields alone. */
-interface TrapEntry {
-  /** The container, or `null` when it cannot be read. */
-  readonly container: () => HTMLElement | null;
-  /** Focuses the next stop, or the previous one when `backward`. */
-  readonly moveFocus: (backward: boolean) => void;
-  /** Focuses where activation does, unless `autoFocus` is off or focus is already inside. */
-  readonly refocus: () => void;
-  /**
-   * `isolate` as read on activation or on the last refresh, kept apart from the `inert` the
-   * traps applied, which is empty when every background element was already `inert`.
-   */
-  isolated: boolean;
-  /** The `body` it locked, while it holds a scroll lock. */
-  lockedBody: HTMLElement | null;
-  /**
-   * The most recently activated trap whose container held the opener when this trap
-   * activated, while that trap is active: the one that hands this trap its way back if
-   * released first.
-   */
-  openedFrom: TrapEntry | null;
-  /** The way back handed over by traps released before it. */
-  handedBack: HTMLElement[];
-  /** Return targets for an unavailable container, when the shared entry provides them. */
-  readonly returnTargets?: () => Iterable<HTMLElement>;
-}
-
-/**
- * A document's active traps, most recently activated last, its one `Tab` listener, its one
- * morph listener, its pointer and focus listeners, the background elements the traps have
- * made `inert`, the active traps that lock scroll, and where a move without a focused element
- * starts.
- */
-interface TrapRegistry {
-  readonly stack: TrapEntry[];
-  readonly onKeydown: (event: KeyboardEvent) => void;
-  readonly onMorph: () => void;
-  readonly onPointerDown: (event: PointerEvent) => void;
-  readonly onFocusIn: (event: FocusEvent) => void;
-  readonly inerted: Set<HTMLElement>;
-  readonly scrollLocks: Set<TrapEntry>;
-  /**
-   * The sequential focus navigation starting point while traps are active: the position the
-   * last pointer press hit, or the last element that took focus, as a live range that keeps
-   * its place when what it marks leaves.
-   */
-  start: Range | null;
-  /** Whether `start` is a pointer press that no element has taken focus from yet. */
-  pressed: boolean;
 }
 
 /**
@@ -250,11 +245,6 @@ interface TrapRegistry {
  * {@link deactivate}.
  */
 export class FocusTrap {
-  /** Each document's trap registry; a WeakMap keeps documents collectible. */
-  static readonly #registries = sharedRegistry(
-    "stimeo-ui.focus-trap.registry.v3",
-    () => new WeakMap<Document, TrapRegistry>(),
-  );
   /** Input types whose text a move into the field selects. */
   static readonly #TEXT_ENTRY_TYPES = new Set([
     "text",
@@ -268,13 +258,15 @@ export class FocusTrap {
 
   /**
    * The element focused before activation and the open shadow hosts around it, innermost
-   * first: the start of the way back.
+   * first, then a way back that waited for a loading frame: the start of the way back.
    */
-  #openers: HTMLElement[] = [];
+  #openers: FocusOrigin[] = [];
   /** This activation as its document's registry holds it. */
   #entry: TrapEntry;
-  /** The `tabindex` lent to each container that had no stop to focus, by container. */
+  /** The `tabindex` lent to each container that may receive focus itself. */
   readonly #tabindexLoans = new Map<HTMLElement, TabindexLoan>();
+  /** The pointer focus listener for this activation. */
+  readonly #press = new ListenerSet();
   /** Whether the modal side effects are currently applied. */
   #activeState = false;
   /** Registers the trap on the shared Escape stack while active (see {@link EscapeLayer}). */
@@ -302,8 +294,10 @@ export class FocusTrap {
   #createEntry(): TrapEntry {
     const entry: TrapEntry = {
       container: () => this.#readContainer(),
+      backdrop: this.#options.backdrop,
       moveFocus: (backward) => this.#moveFocus(backward),
       refocus: () => this.#refocus(),
+      dismiss: () => this.#dismiss(),
       isolated: false,
       lockedBody: null,
       openedFrom: null,
@@ -323,21 +317,31 @@ export class FocusTrap {
    * records the current focus and the active trap it sits in, optionally locks background
    * scroll and makes background siblings `inert`, takes the top of the document's `Tab`
    * resolver, joins the Escape stack when `onEscape` is given, and (unless `autoFocus` is off)
-   * moves focus inside. No-ops if already active.
+   * moves focus inside. No-ops if already active. In a place that is away (`isConcealed` in
+   * `retreat_focus.ts`) it applies nothing and calls `onDismiss` instead.
    */
   activate(): void {
     if (this.#activeState) return;
+    if (this.#dismissConcealed()) return;
     FocusTrap.#sweep();
     this.#entry = this.#createEntry();
     this.#activeState = true;
-    this.#openers = FocusTrap.#focusPath();
-    this.#entry.openedFrom = FocusTrap.#trapHolding(this.#openers[0] ?? null);
+    this.#openers = [...focusedOrigins(), ...takeDeposit()];
+    this.#entry.openedFrom = FocusTrap.#trapHolding(this.#openers[0]?.element ?? null);
     if (this.#flag(this.#options.lockScroll, true)) this.#lockScroll();
     this.#entry.isolated = this.#flag(this.#options.isolate, true);
     this.#joinStack();
+    this.#press.add(document, "pointerdown", (event) => this.#focusOnPress(event), {
+      capture: true,
+    });
     FocusTrap.#reconcileBackground(document);
     const onEscape = this.#options.onEscape;
-    if (onEscape) this.#escapeLayer.activate(document, { onDismiss: () => onEscape() });
+    if (onEscape) {
+      this.#escapeLayer.activate(document, {
+        onDismiss: () => onEscape(),
+        regions: () => [this.#readContainer()],
+      });
+    }
     if (this.#flag(this.#options.autoFocus, true)) this.#focusInitial();
   }
 
@@ -362,6 +366,7 @@ export class FocusTrap {
     const openers = this.#openers;
     this.#openers = [];
     this.#activeState = false;
+    this.#press.dispose();
     this.#escapeLayer.deactivate();
     const above = this.#leaveStack(entry);
     this.#unlockScroll(entry);
@@ -429,18 +434,52 @@ export class FocusTrap {
   /**
    * Moves the active trap onto the container its getter returns now, keeping its place in the
    * trap stack, the way back (the recorded opener, what was handed over and the trap it was
-   * opened from), the Escape layer and the scroll lock, brings the shared background in line
-   * with the new container, and takes back the `tabindex` lent to the old one unless it holds
-   * focus; that loan stays until a later release or move of the trap, or the controller's
-   * detach, finds focus elsewhere. Focus moves where activation sends it only when `Tab`
+   * opened from), the Escape layer and the scroll lock. Releases the marked `inert` no active
+   * trap holds, as {@link activate} does (a container cloned from background carries it),
+   * brings the shared background in line with the new container, and takes back the `tabindex`
+   * lent to the old one unless it holds focus; that loan stays until a later release or move of
+   * the trap, or the controller's detach, finds focus elsewhere. Focus moves where activation sends it only when `Tab`
    * resolves to this trap, `autoFocus` is on and focus is outside the new container. No-op
-   * while inactive.
+   * while inactive. A new container in a place that is away calls `onDismiss` instead.
    */
   refreshContainer(): void {
-    if (!this.#activeState) return;
+    if (!this.#activeState || this.#dismissConcealed()) return;
+    FocusTrap.#sweep();
     FocusTrap.#reconcileBackground(document);
     this.#returnTabindexes();
     if (this.#ownsTab()) this.#refocus();
+  }
+
+  /**
+   * Closes the modals open inside `places`, which the controller is about to hide, and leaves
+   * this trap alone; the controller reads its own state again afterwards.
+   */
+  dismissWithin(...places: (HTMLElement | null | undefined)[]): void {
+    dismissWithin(places, this.#entry);
+  }
+
+  /**
+   * Closes the controller through `onDismiss`, then releases the trap if it still holds a
+   * container that is away: the controller gave no `onDismiss`, or is closing already and
+   * reporting that, with the release still to come. Its focus goes back now, so the place can
+   * move it out. A trap that `onDismiss` leaves on a container that is on screen stays.
+   */
+  #dismiss(): void {
+    this.#options.onDismiss?.();
+    if (this.#isAway) this.deactivate();
+  }
+
+  /** Closes the controller when its container is in a place that is away, and says whether it did. */
+  #dismissConcealed(): boolean {
+    if (!this.#isAway) return false;
+    this.#dismiss();
+    return true;
+  }
+
+  /** Whether the container is on the page, in a place that is hidden or on its way out. */
+  get #isAway(): boolean {
+    const container = this.#readContainer();
+    return !!container?.isConnected && isConcealed(container, container, []);
   }
 
   /** Resolves a boolean-or-getter option, defaulting when it was not provided. */
@@ -491,23 +530,6 @@ export class FocusTrap {
   }
 
   /**
-   * The element that holds focus, then the open shadow hosts around it, innermost first. Empty
-   * when nothing holds focus: `<body>`, the default active element, is treated as nothing, so
-   * the way back starts at the fallback target, typically the trigger.
-   */
-  static #focusPath(): HTMLElement[] {
-    const path: HTMLElement[] = [];
-    for (
-      let active = document.activeElement;
-      active;
-      active = active.shadowRoot?.activeElement ?? null
-    ) {
-      if (active instanceof HTMLElement && active !== document.body) path.unshift(active);
-    }
-    return path;
-  }
-
-  /**
    * The most recently activated trap on the document's stack whose container holds `element`
    * in the flat tree.
    */
@@ -527,7 +549,7 @@ export class FocusTrap {
    * activation that getter or a focus listener starts keeps its own. A throwing getter still hands
    * the opener and inherited way back to the remaining children before its error propagates.
    */
-  #handOver(entry: TrapEntry, openers: HTMLElement[], above: TrapEntry[]): HTMLElement[] {
+  #handOver(entry: TrapEntry, openers: FocusOrigin[], above: TrapEntry[]): FocusOrigin[] {
     const wayBack = [...openers];
     const parent = entry.openedFrom;
     const handedBack = entry.handedBack;
@@ -535,7 +557,7 @@ export class FocusTrap {
     entry.handedBack = [];
     try {
       const fallback = this.#options.fallbackFocus?.();
-      if (fallback) wayBack.push(fallback);
+      if (fallback) wayBack.push(focusOrigin(fallback));
     } finally {
       wayBack.push(...handedBack);
       for (const trap of above) {
@@ -550,13 +572,14 @@ export class FocusTrap {
   /**
    * Moves focus back after a release, unless focus sits in a trap of `above` that takes `Tab`
    * (focus inside this trap's own container counts only for a trap nested inside it): to the
-   * first element of `wayBack` that is connected, can take focus and is rendered, and that
-   * `focus()` moves focus to (or that a focus listener sends elsewhere). If an opener belonged
+   * first place of `wayBack` that {@link focusFirst} can focus. If an opener belonged
    * to a trap whose container is unavailable, its return targets can supply a destination.
    * With none, gives focus to the trap that takes `Tab` now unless its `autoFocus` is off or
-   * focus is already inside it. A focus listener that activates this trap again ends it.
+   * focus is already inside it. While focus is still nowhere, or in this trap's container, a way
+   * back into a frame that is loading waits for the load. A focus listener that activates this
+   * trap again ends it.
    */
-  #restore(wayBack: HTMLElement[], above: TrapEntry[], parent: TrapEntry | null): void {
+  #restore(wayBack: FocusOrigin[], above: TrapEntry[], parent: TrapEntry | null): void {
     const active = deepActiveElement(document);
     const released = this.#readContainer();
     const holds = (trap: TrapEntry): boolean => {
@@ -569,40 +592,36 @@ export class FocusTrap {
       );
     };
     if (above.some(holds)) return;
-    for (const element of FocusTrap.#returnCandidates(wayBack, parent)) {
-      if (this.#activeState) return;
-      if (!element.isConnected || !canTakeFocus(element) || !isRenderedForFocus(element)) continue;
-      const before = deepActiveElement(document);
-      element.focus();
-      const after = deepActiveElement(document);
-      if (after === element || after !== before) return;
-    }
+    const candidates = FocusTrap.#returnCandidates(wayBack, parent);
+    if (focusFirst(candidates, {}, () => this.#activeState)) return;
     FocusTrap.#tabOwner(FocusTrap.#registry(document).stack)?.refocus();
+    if (isFocusLost(released)) depositFocus(wayBack);
   }
 
   /** Yields the opener path of this activation without consuming or transferring it. */
-  *#activeReturnTargets(entry: TrapEntry): Iterable<HTMLElement> {
+  *#activeReturnTargets(entry: TrapEntry): Iterable<FocusOrigin> {
     if (!this.#activeState || this.#entry !== entry) return;
     yield* this.#openers;
     const fallback = this.#options.fallbackFocus?.();
-    if (fallback) yield fallback;
+    if (fallback) yield focusOrigin(fallback);
     yield* entry.handedBack;
   }
 
   /** Falls back through still-active traps that have no available focus container. */
   static *#returnCandidates(
-    wayBack: HTMLElement[],
+    wayBack: FocusOrigin[],
     parent: TrapEntry | null,
-  ): Iterable<HTMLElement> {
+  ): Iterable<FocusOrigin> {
     yield* wayBack;
     for (let entry = parent; entry && !FocusTrap.#takesTab(entry); entry = entry.openedFrom) {
-      yield* entry.returnTargets?.() ?? [];
+      yield* entry.returnTargets();
     }
   }
 
   /** Focuses where activation does, unless `autoFocus` is off or focus is already inside. */
   #refocus(): void {
     if (!this.#flag(this.#options.autoFocus, true)) return;
+    settleMorphFocus();
     if (flatTreeContains(this.#getContainer(), deepActiveElement(document))) return;
     this.#focusInitial();
   }
@@ -680,14 +699,14 @@ export class FocusTrap {
     for (const element of queryOpenDescendants<HTMLElement>(document, `[${INERT_MARK}]`)) {
       if (registry.inerted.has(element)) continue;
       element.removeAttribute(INERT_MARK);
-      element.inert = false;
+      registry.inert.return(element);
     }
     if (!FocusTrap.#isLocked(registry, document.body)) FocusTrap.#unlock(document.body);
   }
 
   /** The document's trap registry, created on first use. */
   static #registry(ownerDocument: Document): TrapRegistry {
-    const existing = FocusTrap.#registries.get(ownerDocument);
+    const existing = trapRegistries.get(ownerDocument);
     if (existing) return existing;
     const morphs = new MicrotaskCoalescer(() => FocusTrap.#reapply(registry));
     morphs.activate();
@@ -698,11 +717,14 @@ export class FocusTrap {
       onPointerDown: (event) => FocusTrap.#recordPress(registry, event),
       onFocusIn: (event) => FocusTrap.#recordFocus(registry, event),
       inerted: new Set(),
+      // @stimeoFollowsServer Every trap of the document shares it, whichever component opened one.
+      // The active traps write it again once a morph is over.
+      inert: new AttributeLease<HTMLElement>("inert", null, { owner: FOCUS_TRAP_OWNER }),
       scrollLocks: new Set(),
       start: null,
       pressed: false,
     };
-    FocusTrap.#registries.set(ownerDocument, registry);
+    trapRegistries.set(ownerDocument, registry);
     return registry;
   }
 
@@ -722,29 +744,28 @@ export class FocusTrap {
   /**
    * Brings the document's background `inert` in line with its stack of active traps, as
    * `#backgroundOf` computes it: an element the traps made `inert` that is no longer
-   * background is released, and background that is not `inert` yet is made so, marked and
-   * tracked. A tracked element that has lost its mark is no longer the traps' — a Turbo
-   * morph keeps only the attributes the server sent, taking the mark with the `inert`, or
-   * keeping an `inert` of the server's own — so it is forgotten first and judged like any
-   * other element. Returns the elements this call made `inert`.
+   * background is released, and background the traps do not hold with their mark is made
+   * `inert`, marked and tracked. A Turbo morph keeps only the attributes the server sent,
+   * taking the mark with the `inert`. A tracked element left without the mark stays the
+   * traps', and their hold keeps its place among the other owners' holds on its `inert`: it
+   * is marked and made `inert` again where it is still background, and released where it is
+   * not, to the `inert` the server sent if it sent one. Returns the elements this call made
+   * `inert`.
    */
   static #reconcileBackground(ownerDocument: Document): HTMLElement[] {
     const registry = FocusTrap.#registry(ownerDocument);
-    for (const element of registry.inerted) {
-      if (!element.hasAttribute(INERT_MARK)) registry.inerted.delete(element);
-    }
     const background = FocusTrap.#backgroundOf(registry);
     for (const element of registry.inerted) {
       if (background.has(element)) continue;
       element.removeAttribute(INERT_MARK);
-      element.inert = false;
+      registry.inert.return(element);
       registry.inerted.delete(element);
     }
     const added: HTMLElement[] = [];
     for (const element of background) {
-      if (registry.inerted.has(element)) continue;
+      if (registry.inerted.has(element) && element.hasAttribute(INERT_MARK)) continue;
       element.setAttribute(INERT_MARK, "");
-      element.inert = true;
+      registry.inert.write(element, "");
       registry.inerted.add(element);
       added.push(element);
     }
@@ -752,14 +773,25 @@ export class FocusTrap {
   }
 
   /**
+   * Whether `element` is `inert` by its author's own value: `inert` with no lease on it, or
+   * with one that says its author wrote the attribute.
+   */
+  static #inertByAuthor(element: HTMLElement): boolean {
+    return element.inert && leasedAuthorValue(element, "inert") !== null;
+  }
+
+  /**
    * The elements the stack wants `inert`. Without an isolating trap, none. Otherwise the shape of
    * the most recently activated isolating trap: its container and the container's ancestors below
    * `body` are kept, and every other child of their parents is background, all in the flat tree.
+   * Only that trap's dismissal backdrop among those siblings is exempt. A later trap opening
+   * another branch does not extend the exemption to a backdrop buried in that branch.
    * Scanning only `body`'s children would miss the branch a container sits in, and a nested
    * container is the ordinary case. A trap activated after it that sits in that background is
    * carved out of it the same way, down its own branch; one inside the kept part adds nothing, so a
-   * trap that does not isolate never makes more of the page `inert`. An element that is `inert`
-   * without the traps having made it so is left out, so it is neither tracked, lifted nor released.
+   * trap that does not isolate never makes more of the page `inert`. An element its author made
+   * `inert` before the traps did is left out, so it is neither tracked, lifted nor released; one
+   * that is `inert` only through another owner's lease is background like any other.
    * A trap whose container cannot be read counts as neither isolating nor kept.
    */
   static #backgroundOf(registry: TrapRegistry): Set<HTMLElement> {
@@ -771,6 +803,12 @@ export class FocusTrap {
     const background = new Set<HTMLElement>();
     if (top < 0) return background;
     const kept = new Set<Element>();
+    let backdrop: HTMLElement | null | undefined;
+    try {
+      backdrop = registry.stack[top]?.backdrop?.();
+    } catch {
+      backdrop = null;
+    }
     const keep = (path: Element[]): void => {
       for (const node of path) {
         kept.add(node);
@@ -780,7 +818,7 @@ export class FocusTrap {
         const parent = flatTreeParent(node);
         for (const sibling of parent ? flatTreeChildren(parent) : []) {
           if (!(sibling instanceof HTMLElement) || kept.has(sibling)) continue;
-          if (sibling.inert && !registry.inerted.has(sibling)) continue;
+          if (FocusTrap.#inertByAuthor(sibling) && !registry.inerted.has(sibling)) continue;
           background.add(sibling);
         }
       }
@@ -795,6 +833,7 @@ export class FocusTrap {
         node = flatTreeParent(node);
       }
       if (index === 0 || path.some((node) => background.has(node as HTMLElement))) keep(path);
+      if (index === 0 && backdrop && background.delete(backdrop)) kept.add(backdrop);
     });
     return background;
   }
@@ -852,6 +891,21 @@ export class FocusTrap {
   /** Whether this trap is the one its document's `Tab` resolves to. */
   #ownsTab(): boolean {
     return FocusTrap.#tabOwner(FocusTrap.#registry(document).stack) === this.#entry;
+  }
+
+  /**
+   * Gives the engine a focusable ancestor for text and blank space inside a modal.
+   * A touch can yield compatibility mouse events only on interactive surfaces in some engines.
+   * Outside, redirecting the press suppresses the default focus move but keeps the click
+   * available to a dismissal backdrop.
+   */
+  #focusOnPress(event: PointerEvent): void {
+    if (event.defaultPrevented || !this.#entry.isolated || !this.#ownsTab()) return;
+    const container = this.#getContainer();
+    this.#lendTabindex(container);
+    if (event.composedPath().includes(container)) return;
+    event.preventDefault();
+    container.focus({ preventScroll: true });
   }
 
   /**

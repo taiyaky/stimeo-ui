@@ -1,19 +1,8 @@
 import { Controller } from "@hotwired/stimulus";
 import { readDatetime } from "../utils/datetime";
-import { intlFormatter } from "../utils/intl_format";
+import { formatDatetime } from "../utils/format_datetime";
 import { resolveLocale } from "../utils/locale";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
-
-/** A date/time style keyword accepted by `Intl` `dateStyle` / `timeStyle`. */
-type DateTimeStyle = "full" | "long" | "medium" | "short";
-
-/** The valid `Intl` style keywords, used to validate the string-typed values. */
-const STYLES = new Set<DateTimeStyle>(["full", "long", "medium", "short"]);
-
-/** Narrows an arbitrary string to a valid {@link DateTimeStyle}, or `undefined`. */
-function toStyle(value: string): DateTimeStyle | undefined {
-  return (STYLES as Set<string>).has(value) ? (value as DateTimeStyle) : undefined;
-}
 
 /**
  * Headless local-time behavior: renders the UTC instant in a `<time datetime>`
@@ -175,23 +164,12 @@ export class LocalTimeController extends Controller<HTMLElement> {
    * already shown untouched.
    */
   #applyFormat(date: Date, dateStyle: string, timeStyle: string): string | null {
-    // `toStyle` yields `undefined` for an empty/invalid keyword; assigning it is
-    // equivalent to omitting the option, so a consumer can show date- or time-only.
-    const options: Intl.DateTimeFormatOptions = {
-      dateStyle: toStyle(dateStyle),
-      timeStyle: toStyle(timeStyle),
-    };
-    if (options.dateStyle === undefined && options.timeStyle === undefined) return null;
-    if (this.timeZoneValue.length > 0) options.timeZone = this.timeZoneValue;
-
-    // An invalid locale or timeZone must not break the page: the text already shown
-    // stays as the graceful fallback. `date` is already known to be a real instant
-    // (`#parse` rejects the rest), so formatting it cannot fail.
-    const formatter = intlFormatter(
-      Intl.DateTimeFormat,
+    return formatDatetime(
+      date,
       resolveLocale(this.element, this.localeValue),
-      options,
+      dateStyle,
+      timeStyle,
+      this.timeZoneValue,
     );
-    return formatter === null ? null : formatter.format(date);
   }
 }

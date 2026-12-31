@@ -1,7 +1,11 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
-import { BlurDeferral } from "../utils/blur_deferral";
+import { tabStopsWithin } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
 import { LayoutObserver } from "../utils/layout_observer";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
+import { SurfaceLease } from "../utils/surface_lease";
 
 /**
  * Sub-pixel tolerance (px) applied to the overflow comparison.
@@ -12,6 +16,12 @@ import { LayoutObserver } from "../utils/layout_observer";
  */
 const OVERFLOW_EPSILON = 1;
 
+/** The elements a measurement reads and writes. */
+interface Disclosure {
+  readonly list: HTMLElement;
+  readonly ellipsis: HTMLElement;
+}
+
 /**
  * Headless, accessible responsive breadcrumb behavior.
  *
@@ -20,8 +30,8 @@ const OVERFLOW_EPSILON = 1;
  *     <ol data-stimeo--breadcrumb-target="list">
  *       <li><a href="/">Home</a></li>
  *       <li data-stimeo--breadcrumb-target="ellipsis" hidden>
- *         <button type="button" aria-expanded="false" aria-controls="bc-a bc-b"
- *                 aria-label="Show full path"
+ *         <button id="bc-more" type="button" aria-expanded="false"
+ *                 aria-controls="bc-a bc-b" aria-label="Show full path"
  *                 data-stimeo--breadcrumb-target="trigger"
  *                 data-action="click->stimeo--breadcrumb#toggle">…</button>
  *       </li>
@@ -74,14 +84,19 @@ const OVERFLOW_EPSILON = 1;
  * document. Moves within the same target scope and removal of the whole trail
  * preserve its state, so Turbo can restore the disclosure as the user left it.
  *
+ * A Turbo morph leaves the trail as the user left it while the server renders the `aria-expanded`
+ * it rendered before, and takes another one over silently. The trigger must retain all its authored
+ * identity keys (`id` and `data-value`), with at least one present. A trigger with neither key
+ * starts from the server state because it may represent another trail.
+ *
  * A consumer that also wants to own `hidden` on the same element (for a reason of
  * its own) is not supported: the overflow measurement clears it on every pass to
  * read the expanded width.
  *
  * Focus safety: hiding the element the user is standing on would drop focus to
  * `<body>`. Before a collapse, the controller records whether an item holds focus,
- * applies visibility, then moves that focus to the disclosure `trigger`. When the
- * ellipsis would be hidden while it holds focus, the hide waits for `blur`.
+ * applies visibility, then moves that focus to the disclosure `trigger`. Before the
+ * ellipsis is hidden, focus in it goes to the first of the items shown in its place.
  *
  * **Fail-safe when the disclosure is incomplete.** Collapsing needs all of
  * `list`, one `collapsible`, `ellipsis`, and `trigger`; miss any and the trail
@@ -96,15 +111,10 @@ export class BreadcrumbController extends Controller<HTMLElement> {
   static actions = ["toggle", "update"] as const;
   static events = ["toggle"] as const;
 
-  declare readonly listTarget: HTMLElement;
+  declare readonly listTargets: HTMLElement[];
   declare readonly collapsibleTargets: HTMLElement[];
-  declare readonly ellipsisTarget: HTMLElement;
   declare readonly ellipsisTargets: HTMLElement[];
-  declare readonly triggerTarget: HTMLElement;
   declare readonly triggerTargets: HTMLElement[];
-  declare readonly hasListTarget: boolean;
-  declare readonly hasEllipsisTarget: boolean;
-  declare readonly hasTriggerTarget: boolean;
 
   /** Guards target callbacks that can fire outside the connected window. */
   #connected = false;
@@ -112,39 +122,57 @@ export class BreadcrumbController extends Controller<HTMLElement> {
   #overflowing = false;
   /** Whether the user has expanded the collapsed items via the disclosure. */
   #expanded = false;
+  /** What the server rendered last as the trigger's state; `null` before the first connection. */
+  #declared: boolean | null = null;
   /** The list element currently observed (resize + mutations), if any. */
   #observedList: HTMLElement | null = null;
   #listMutations: MutationObserver | null = null;
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
-  readonly #triggerExpanded = new AttributeLease<HTMLElement>("aria-expanded", this.identifier);
+  readonly #hidden = new SurfaceLease(this, (part) => retreatFocus(part, null));
+  readonly #triggerExpanded = new AttributeLease<HTMLElement>("aria-expanded", this);
+  /** Shows the state again once after a morph, or takes over the server's. */
+  readonly #morphs = new MorphRenderWatcher(() => {
+    this.#resolveExpanded(true);
+    this.#render();
+  });
+  /** The list that is measured, and the earlier ones still held. */
+  readonly #lists = new HeldTarget(this, "list", () => this.listTargets);
+  /** The ellipsis and the trigger that show the state, and the earlier ones still held. */
+  readonly #ellipses = new HeldTarget(
+    this,
+    "ellipsis",
+    () => this.ellipsisTargets,
+    (ellipsis) => this.#hidden.return(ellipsis),
+  );
+  readonly #triggers = new HeldTarget(
+    this,
+    "trigger",
+    () => this.triggerTargets,
+    (trigger) => this.#triggerExpanded.return(trigger),
+  );
   readonly #layout = new LayoutObserver(() => this.update());
 
   readonly #onListMutation = (): void => {
     this.update();
   };
 
-  /** Holds the ellipsis hide back while it contains focus; re-renders on blur. */
-  readonly #deferredHide = new BlurDeferral(() => {
-    this.#render();
-  });
-
   /** Starts observing for overflow and renders the initial state. */
   override connect(): void {
     this.#connected = true;
+    this.#lists.connect();
+    this.#ellipses.connect();
+    this.#triggers.connect();
     this.#overflowing = false;
-    // The DOM is the source of truth on reconnect (Turbo cache restore / morph):
-    // the trigger's `aria-expanded` is where the expanded state lives, so a trail
-    // the user opened survives a back-navigation instead of silently re-collapsing.
-    this.#expanded = this.#initialExpanded();
+    this.#resolveExpanded();
     this.#layout.observeViewport();
     this.#syncListObservation();
+    this.#morphs.observe(this.element);
     this.update();
   }
 
   /** Releases the resize/mutation observation (Turbo navigation included). */
   override disconnect(): void {
     this.#connected = false;
-    this.#deferredHide.releaseAll();
+    this.#morphs.disconnect();
     this.#stopObservingList();
     this.#layout.disconnect();
   }
@@ -153,7 +181,8 @@ export class BreadcrumbController extends Controller<HTMLElement> {
     this.#resync();
   }
 
-  listTargetDisconnected(): void {
+  listTargetDisconnected(list: HTMLElement): void {
+    this.#lists.depart(list);
     this.#resync();
   }
 
@@ -174,10 +203,7 @@ export class BreadcrumbController extends Controller<HTMLElement> {
 
   /** Re-measures when an `ellipsis` target leaves the disclosure set. */
   ellipsisTargetDisconnected(element: HTMLElement): void {
-    if (this.#leftTargets(element, this.ellipsisTargets)) {
-      this.#deferredHide.releaseAll();
-      this.#hidden.return(element);
-    }
+    this.#ellipses.depart(element);
     this.#resync();
   }
 
@@ -188,18 +214,16 @@ export class BreadcrumbController extends Controller<HTMLElement> {
 
   /** Re-measures when a `trigger` target leaves the disclosure set. */
   triggerTargetDisconnected(element: HTMLElement): void {
-    if (this.#leftTargets(element, this.triggerTargets)) this.#triggerExpanded.return(element);
+    this.#triggers.depart(element);
     this.#resync();
   }
 
   /** Hands `hidden` back before re-measuring the remaining targets. */
   collapsibleTargetDisconnected(element: HTMLElement): void {
-    if (this.#leftTargets(element, this.collapsibleTargets)) this.#hidden.return(element);
+    if (!this.scope.containsElement(element) || !this.collapsibleTargets.includes(element)) {
+      this.#hidden.return(element);
+    }
     this.#resync();
-  }
-
-  #leftTargets(element: HTMLElement, targets: readonly HTMLElement[]): boolean {
-    return !this.scope.containsElement(element) || !targets.includes(element);
   }
 
   /**
@@ -210,7 +234,12 @@ export class BreadcrumbController extends Controller<HTMLElement> {
    */
   toggle(): void {
     if (!this.#connected || !this.#overflowing) return;
-    this.#expanded = !this.#expanded;
+    this.#resolveExpanded();
+    const expanded = !this.#expanded;
+    if (!expanded) dismissWithin(this.collapsibleTargets);
+    // A listener of a modal closed there can collapse the trail itself.
+    if (this.#expanded === expanded) return;
+    this.#expanded = expanded;
     this.#render();
     this.dispatch("toggle", { detail: { expanded: this.#expanded } });
   }
@@ -222,33 +251,51 @@ export class BreadcrumbController extends Controller<HTMLElement> {
    */
   update(): void {
     if (!this.#connected) return;
-    if (this.#hasDisclosure()) {
-      this.#overflowing = this.#measureOverflow();
+    const disclosure = this.#disclosure();
+    if (disclosure) {
+      this.#overflowing = this.#measureOverflow(disclosure);
       if (!this.#overflowing) this.#expanded = false;
     }
     this.#render();
   }
 
-  /** Whether every target needed to expose the collapsed items is present. */
-  #hasDisclosure(): boolean {
-    return (
-      this.hasListTarget &&
-      this.hasEllipsisTarget &&
-      this.hasTriggerTarget &&
-      this.collapsibleTargets.length > 0
-    );
+  /** The list and the ellipsis, or `null` while a target the disclosure needs is missing. */
+  #disclosure(): Disclosure | null {
+    const list = this.#lists.resolve();
+    const ellipsis = this.#ellipses.resolve();
+    if (!list || !ellipsis || !this.#triggers.resolve()) return null;
+    return this.collapsibleTargets.length > 0 ? { list, ellipsis } : null;
   }
 
   /** Re-attaches the list observation (targets may have been swapped) and re-measures. */
   #resync(): void {
     if (!this.#connected) return;
+    this.#resolveExpanded();
     this.#syncListObservation();
     this.update();
   }
 
-  /** Reads the expanded state back from its DOM home (the trigger's `aria-expanded`). */
-  #initialExpanded(): boolean {
-    return this.hasTriggerTarget && this.triggerTarget.getAttribute("aria-expanded") === "true";
+  /**
+   * Takes over the state the server renders on the trigger where a morph brings another than
+   * before, or where the trigger is another trail's.
+   *
+   * On the first connection the DOM is the source of truth: the trigger's `aria-expanded` is
+   * where the expanded state lives, so a trail the user opened survives a back-navigation
+   * instead of silently re-collapsing.
+   */
+  #resolveExpanded(isMorph = this.#morphs.pending): void {
+    const trigger = this.#triggers.resolve();
+    if (!trigger) return;
+    const shown = trigger.getAttribute("aria-expanded");
+    const served = this.#triggerExpanded.served(trigger);
+    const declared = (served === undefined ? shown : served) === "true";
+    const isOther = this.#triggers.isOther || this.#triggerExpanded.isOther(trigger);
+    // A morph that moves the widget shows only in the attribute it displaced.
+    const hasMorphed = isMorph || this.#triggerExpanded.displaced(trigger);
+    if (this.#declared === null) this.#expanded = shown === "true";
+    else if (isOther || (hasMorphed && declared !== this.#declared)) this.#expanded = declared;
+    if (isOther) this.#triggers.renew();
+    this.#declared = declared;
   }
 
   /**
@@ -260,7 +307,7 @@ export class BreadcrumbController extends Controller<HTMLElement> {
    * `attributes`, which the controller's own `hidden` writes would re-trigger.
    */
   #syncListObservation(): void {
-    const next = this.hasListTarget ? this.listTarget : null;
+    const next = this.#lists.resolve();
     if (next === this.#observedList) return;
 
     this.#stopObservingList();
@@ -295,59 +342,51 @@ export class BreadcrumbController extends Controller<HTMLElement> {
    * The full disclosure set is a precondition for measuring. An incomplete
    * set temporarily renders as a plain breadcrumb.
    */
-  #measureOverflow(): boolean {
+  #measureOverflow({ list, ellipsis }: Disclosure): boolean {
     for (const item of this.collapsibleTargets) this.#hidden.write(item, null);
-    this.#hidden.write(this.ellipsisTarget, "");
-    return this.listTarget.scrollWidth > this.listTarget.clientWidth + OVERFLOW_EPSILON;
+    this.#hidden.write(ellipsis, "");
+    return list.scrollWidth > list.clientWidth + OVERFLOW_EPSILON;
   }
 
   /**
    * Applies the collapsed/expanded state to the items, ellipsis, and trigger.
    */
   #render(): void {
-    const showEllipsis = this.#overflowing && this.#hasDisclosure();
+    if (this.#overflowing && !this.#expanded && this.#disclosure()) {
+      dismissWithin(this.collapsibleTargets);
+    }
+    const showEllipsis = this.#overflowing && this.#disclosure() !== null;
     const collapsed = showEllipsis && !this.#expanded;
 
     // Decided *before* the writes below: once a focused item is hidden the browser
     // drops focus to <body> and the information is gone.
-    const rescueFocus =
-      collapsed &&
-      this.hasTriggerTarget &&
-      this.collapsibleTargets.some((i) => this.#holdsFocus(i));
+    const rescueFocus = collapsed && this.collapsibleTargets.some((i) => this.#holdsFocus(i));
 
     for (const item of this.collapsibleTargets) this.#hidden.write(item, collapsed ? "" : null);
-    if (this.hasEllipsisTarget) this.#applyEllipsisVisibility(showEllipsis);
-    if (this.hasTriggerTarget) {
-      // Never report expanded while the trail fits: nothing is collapsed to reveal.
-      const expanded = showEllipsis && this.#expanded;
-      this.#triggerExpanded.write(this.triggerTarget, expanded ? "true" : "false");
-    }
-    if (rescueFocus) this.triggerTarget.focus();
+    this.#showEllipsis(showEllipsis);
+    // Never report expanded while the trail fits: nothing is collapsed to reveal.
+    const expanded = showEllipsis && this.#expanded;
+    this.#triggers.show((trigger) =>
+      this.#triggerExpanded.write(trigger, expanded ? "true" : "false"),
+    );
+    if (rescueFocus) this.#triggers.current?.focus();
   }
 
   /**
-   * Shows or hides the ellipsis item, deferring a hide that would blur the user.
-   *
-   * Hiding the element that currently holds focus drops focus to `<body>`, so the
-   * hide waits for that element's `blur` and is re-applied then (the shared
-   * `BlurDeferral` registry).
+   * Shows or hides the ellipsis item. Focus in it goes to the first of the items that take its
+   * place. An earlier ellipsis that is still held is hidden the same way.
    */
-  #applyEllipsisVisibility(show: boolean): void {
-    const ellipsis = this.ellipsisTarget;
-    if (show) {
-      this.#deferredHide.releaseAll();
-      this.#hidden.write(ellipsis, null);
-      return;
-    }
+  #showEllipsis(show: boolean): void {
+    this.#ellipses.show((ellipsis, isCurrent) => {
+      if (isCurrent && show) this.#hidden.write(ellipsis, null);
+      else this.#hideEllipsis(ellipsis);
+    });
+  }
 
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && ellipsis.contains(active)) {
-      this.#hidden.write(ellipsis, null);
-      this.#deferredHide.deferOnly(active);
-      return;
-    }
-
-    this.#deferredHide.releaseAll();
+  #hideEllipsis(ellipsis: HTMLElement): void {
+    const revealed = this.collapsibleTargets.flatMap((item) => tabStopsWithin(item));
+    // The measurement can have hidden it already, which leaves focus in it for the moment.
+    retreatFocus(ellipsis, revealed);
     this.#hidden.write(ellipsis, "");
   }
 

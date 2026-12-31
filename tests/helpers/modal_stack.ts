@@ -11,8 +11,9 @@ import { tick } from "./timing";
 /**
  * A modal opened over the one a test drives without being nested in it: a sibling at the
  * end of `<body>` with its own {@link FocusTrap}, where a page's confirm bridge sits when a
- * dialog asks it. While it is open its content is operable and takes focus, `Tab` and
- * `Escape`, and the modal below it is background.
+ * dialog asks it — or at the end of the element a test names, as a dialog inside the same
+ * application shell sits beside the parts of the modal below. While it is open its content
+ * is operable and takes focus, `Tab` and `Escape`, and the modal below it is background.
  */
 export interface UpperModal {
   /** The modal's container. */
@@ -28,17 +29,17 @@ export interface UpperModal {
 }
 
 /**
- * Appends an {@link UpperModal} to `<body>` and opens it from wherever focus is. `Escape`
+ * Appends an {@link UpperModal} to `parent` and opens it from wherever focus is. `Escape`
  * hides and releases it, which returns focus to where it was opened from. A modal still open
  * when the test finishes is released without moving focus.
  */
-export function openUpperModal(): UpperModal {
+export function openUpperModal(parent: Element = document.body): UpperModal {
   const element = document.createElement("div");
   element.setAttribute("role", "dialog");
   element.setAttribute("aria-modal", "true");
   element.setAttribute("aria-label", "Upper modal");
   element.innerHTML = '<button type="button">Yes</button><button type="button">No</button>';
-  document.body.append(element);
+  parent.append(element);
   const [first, second] = Array.from(element.querySelectorAll("button"));
   if (!first || !second) throw new Error("the upper modal lost its buttons");
   let escapes = 0;
@@ -58,6 +59,18 @@ export function openUpperModal(): UpperModal {
     escapes: () => escapes,
     operable: () => element.closest("[inert]") === null,
   };
+}
+
+/**
+ * Removes `inert` and the Stimeo attributes ending in `-lease` or `-inert` from `element`,
+ * as a Turbo morph to markup without those attributes does.
+ */
+export function dropInertAndRecords(element: Element): void {
+  for (const name of element.getAttributeNames()) {
+    if (name === "inert" || /^data-stimeo.*-(lease|inert)$/.test(name)) {
+      element.removeAttribute(name);
+    }
+  }
 }
 
 /** Replaces `original` with `successor` and waits until Stimulus has delivered the callbacks. */

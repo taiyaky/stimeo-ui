@@ -3,9 +3,13 @@ import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease, readAttributeLease } from "../utils/attribute_lease";
 import { BlurDeferral } from "../utils/blur_deferral";
 import { CompositionTracker } from "../utils/composition_tracker";
+import { isHandedOver } from "../utils/element_morphs";
 import { commitField } from "../utils/field_mirror";
 import { toHalfWidth } from "../utils/half_width";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { ListenerSet } from "../utils/listener_set";
+import { followMorphs, isMorphing, unlessByMorph } from "../utils/morph_in_progress";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
@@ -88,10 +92,11 @@ const sameRange = (shown: SteppedRange | undefined, declared: SteppedRange): boo
  *   detail arrives as `stimeo--number-input:reconcile` instead, so a consumer can
  *   tell its own edit from the page's. Both are measured from the number shown
  *   last, which a blank field leaves empty and a missing input leaves as it was.
- *   The same instance keeps that number when it connects again — after an
- *   in-page move, say — and takes a new one without a report from an input that
+ *   The same instance keeps that number when it connects again — after a script
+ *   moved it, say — and takes a new one without a report from an input that
  *   is present unless that same input still carries focused, unconfirmed typing.
- *   A new instance starts with none. Neither event fires on connect. A runtime change
+ *   A new instance starts with none. Neither event fires on connect, except
+ *   `reconcile` for a number that a morph changed as it moved the element. A runtime change
  *   that arrives while the input is composing (IME) leaves the uncommitted text alone.
  * - Text the user typed or a composition left stays a draft, separate from the
  *   accepted text, until the field reports change or a widget step confirms it.
@@ -134,15 +139,9 @@ export class NumberInputController extends Controller<HTMLElement> {
   static actions = ["decrement", "increment", "onInput", "onKeydown"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly inputTarget: HTMLInputElement;
   declare readonly inputTargets: HTMLInputElement[];
-  declare readonly hasInputTarget: boolean;
-  declare readonly incrementTarget: HTMLButtonElement;
   declare readonly incrementTargets: HTMLButtonElement[];
-  declare readonly hasIncrementTarget: boolean;
-  declare readonly decrementTarget: HTMLButtonElement;
   declare readonly decrementTargets: HTMLButtonElement[];
-  declare readonly hasDecrementTarget: boolean;
   declare minValue: number;
   declare maxValue: number;
   declare stepValue: number;
@@ -178,9 +177,8 @@ export class NumberInputController extends Controller<HTMLElement> {
    */
   readonly #composition = new CompositionTracker({
     onEnd: (event) => {
-      if (this.hasInputTarget && event.target === this.inputTarget) {
-        this.#recordDraft(this.inputTarget);
-      }
+      const input = this.#input;
+      if (input && event.target === input) this.#recordDraft(input);
     },
     onAbandon: () => {
       if (this.#reconcileHeld) this.#reconcile();
@@ -189,15 +187,25 @@ export class NumberInputController extends Controller<HTMLElement> {
   /** A reconciliation owed once editing ends: the range changed while it ran. */
   #reconcileHeld = false;
   /** Restores authored custom-spinbutton ARIA when a target leaves or the controller stops. */
-  readonly #ariaValueNow = new AttributeLease<HTMLInputElement>("aria-valuenow", this.identifier);
-  readonly #ariaValueMin = new AttributeLease<HTMLInputElement>("aria-valuemin", this.identifier);
-  readonly #ariaValueMax = new AttributeLease<HTMLInputElement>("aria-valuemax", this.identifier);
-  readonly #valueText = new AttributeLease<HTMLInputElement>("aria-valuetext", this.identifier, {
+  readonly #ariaValueNow = new AttributeLease<HTMLInputElement>("aria-valuenow", this);
+  readonly #ariaValueMin = new AttributeLease<HTMLInputElement>("aria-valuemin", this);
+  readonly #ariaValueMax = new AttributeLease<HTMLInputElement>("aria-valuemax", this);
+  readonly #valueText = new AttributeLease<HTMLInputElement>("aria-valuetext", this, {
     base: true,
   });
   readonly #authoredValueText = new WeakSet<HTMLInputElement>();
   /** Persists an author's choice of value description, including removal, across cache copies. */
   readonly #valueTextMarker = `data-${this.identifier}-authored-valuetext`;
+  /** The input that shows the quantity, and the earlier ones still held. */
+  readonly #inputs = new HeldTarget(
+    this,
+    "input",
+    () => this.inputTargets,
+    (input) => this.#releaseInput(input),
+  );
+  /** The buttons of each direction. */
+  readonly #increments = new HeldTargets(this, "increment", () => this.incrementTargets);
+  readonly #decrements = new HeldTargets(this, "decrement", () => this.decrementTargets);
   /**
    * The number shown last — reconciled or committed by the user — which the next
    * move is measured from; `null` while the field is blank, and before this
@@ -221,6 +229,13 @@ export class NumberInputController extends Controller<HTMLElement> {
     if (document.activeElement === input) this.#parked.defer(input);
     else if (this.#draft?.input === input) this.#draft = null;
   });
+  /**
+   * The input that moved with a draft, which is confirmed as the user leaves the input. An engine
+   * can forget by the move that the text is new, and reports no `change` of it then.
+   */
+  #moved: HTMLInputElement | null = null;
+  /** Whether the user took the focus out of the input, where a morph can only have taken it. */
+  #isLeft = false;
   /**
    * What the ARIA and the buttons show: the input they were shown for, the number
    * shown, the number the buttons are set for, and the range both were set in. A pass
@@ -253,13 +268,17 @@ export class NumberInputController extends Controller<HTMLElement> {
   #holdButton: HTMLButtonElement | null = null;
   #holdPointerId: number | null = null;
   /** Collapses runtime range/step changes into one input reconciliation. */
-  readonly #repaint = new MorphRenderWatcher(() => this.#reconcile());
+  readonly #repaint = new MorphRenderWatcher(() => this.#reconcile(), { acrossMoves: true });
 
   /** Normalizes any initial value and wires the focus/hold pointer guards. */
   override connect(): void {
+    followMorphs();
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
-    for (const button of this.incrementTargets) this.#wireButton(button, 1);
-    for (const button of this.decrementTargets) this.#wireButton(button, -1);
+    this.#increments.connect();
+    this.#decrements.connect();
+    for (const button of this.#increments.all) this.#wireButton(button, 1);
+    for (const button of this.#decrements.all) this.#wireButton(button, -1);
     // A pointer released or focus lost anywhere stops a running hold, even when
     // the button stopped receiving its own pointerup (e.g. it became disabled at
     // the bound, or the pointer was released off it).
@@ -267,18 +286,22 @@ export class NumberInputController extends Controller<HTMLElement> {
     this.#listeners.add(window, "pointercancel", this.#onPointerEnd);
     this.#listeners.add(window, "blur", this.#onWindowBlur);
     this.#listeners.add(this.element, "input", this.#onDraftInput);
+    this.#listeners.add(this.element, "focusin", this.#onFocusMove);
+    this.#listeners.add(this.element, "focusout", this.#onFocusMove);
     this.#listeners.add(this.element, "turbo:before-morph-attribute", this.#onBeforeMorphAttribute);
+    this.#inputs.connect();
     // An input that moved here with its conversion has nothing new to read; the pass
-    // waits for the conversion only if the range changed with the move.
-    this.#reconcile();
+    // waits for the conversion only if the range changed with the move. As a morph
+    // moves the input, the pass it resumes reads the number and reports it.
+    if (!isResuming) this.#reconcile();
     this.#connected = true;
   }
 
   /**
    * Releases listeners, derived attributes, timers, and the hold state. The number
-   * shown last stays: the pass the next `connect()` runs takes a new one without a
-   * report from a non-editing input that is present; the same focused draft keeps its
-   * accepted number. With none it stays the number an
+   * shown last stays: unless a morph moved the element, `connect()` takes a new one
+   * without a report from a non-editing input that is present; the same focused draft
+   * keeps its accepted number. With none it stays the number an
    * input arriving later is compared with.
    */
   override disconnect(): void {
@@ -290,8 +313,8 @@ export class NumberInputController extends Controller<HTMLElement> {
     if (this.#draft !== null) this.#parked.deferOnly(this.#draft.input);
     const buttons = new Set([
       ...this.#buttonGuards.keys(),
-      ...this.incrementTargets,
-      ...this.decrementTargets,
+      ...this.#increments.all,
+      ...this.#decrements.all,
     ]);
     for (const guard of this.#buttonGuards.values()) guard.abort();
     this.#buttonGuards.clear();
@@ -303,7 +326,7 @@ export class NumberInputController extends Controller<HTMLElement> {
     this.#ariaValueNow.returnAll();
     this.#ariaValueMin.returnAll();
     this.#ariaValueMax.returnAll();
-    for (const input of this.inputTargets) this.#syncValueText(input, null);
+    this.#inputs.each((input) => this.#mayDescribeValue(input));
     this.#valueText.returnAll();
   }
 
@@ -339,6 +362,7 @@ export class NumberInputController extends Controller<HTMLElement> {
    * conversion and stays the input, so nothing is released.
    */
   inputTargetDisconnected(input: HTMLInputElement): void {
+    if (this.inputTargets.includes(input)) this.#watchMoved(input);
     const composing = this.#composition.composingElement() === input;
     this.#composition.unobserve(input);
     if (
@@ -348,8 +372,7 @@ export class NumberInputController extends Controller<HTMLElement> {
     ) {
       return;
     }
-    this.#releaseInputAria(input);
-    this.#syncValueText(input, null);
+    this.#inputs.depart(input);
     this.#stopHold(false);
     this.#repaint.schedule();
   }
@@ -362,6 +385,7 @@ export class NumberInputController extends Controller<HTMLElement> {
 
   /** Releases only the increment target that actually disconnected. */
   incrementTargetDisconnected(button: HTMLButtonElement): void {
+    this.#increments.depart(button);
     this.#unwireButton(button);
   }
 
@@ -373,23 +397,22 @@ export class NumberInputController extends Controller<HTMLElement> {
 
   /** Releases only the decrement target that actually disconnected. */
   decrementTargetDisconnected(button: HTMLButtonElement): void {
+    this.#decrements.depart(button);
     this.#unwireButton(button);
   }
 
   /** Increases by one step. Bound via `data-action` (click). */
   increment(): void {
     if (this.#consumeSuppressedClick()) return;
-    if (!this.hasInputTarget) return;
     this.#commitStep(1);
-    this.inputTarget.focus();
+    this.#input?.focus();
   }
 
   /** Decreases by one step. Bound via `data-action` (click). */
   decrement(): void {
     if (this.#consumeSuppressedClick()) return;
-    if (!this.hasInputTarget) return;
     this.#commitStep(-1);
-    this.inputTarget.focus();
+    this.#input?.focus();
   }
 
   /**
@@ -397,9 +420,8 @@ export class NumberInputController extends Controller<HTMLElement> {
    * making it a numeric confirmation.
    */
   readonly #onDraftInput = (event: Event): void => {
-    if (!this.hasInputTarget) return;
-    const input = this.inputTarget;
-    if (event.target !== input || document.activeElement !== input) return;
+    const input = this.#input;
+    if (!input || event.target !== input || document.activeElement !== input) return;
     this.#recordDraft(input);
   };
 
@@ -418,37 +440,72 @@ export class NumberInputController extends Controller<HTMLElement> {
 
   /** A value morph cannot replace text the user is still editing in this input. */
   readonly #onBeforeMorphAttribute = (event: Event): void => {
-    if (!this.hasInputTarget || event.target !== this.inputTarget) return;
+    const input = this.#input;
+    if (!input || event.target !== input) return;
     const detail = (event as CustomEvent<{ attributeName?: string }>).detail;
-    if (detail?.attributeName === "value" && this.#isEditing(this.inputTarget))
-      event.preventDefault();
+    if (detail?.attributeName === "value" && this.#isEditing(input)) event.preventDefault();
   };
 
-  /** Distinguishes the observed draft from a later, different page write. */
+  /**
+   * Whether the user is still in `input` with a draft. A morph that moves the input can take the
+   * focus off it until it is over.
+   */
   #isEditing(input: HTMLInputElement): boolean {
+    const isIn = document.activeElement === input || (isMorphing() && !this.#isLeft);
+    return isIn && this.#holdsDraft(input);
+  }
+
+  /** Distinguishes the observed draft in `input` from a later, different page write. */
+  #holdsDraft(input: HTMLInputElement): boolean {
     return (
       this.#draft?.input === input &&
       this.#accepted?.input === input &&
-      document.activeElement === input &&
       input.value === this.#draft.text &&
       input.value !== this.#accepted.text
     );
   }
 
-  /** Clamps and snaps a typed value. Bound via `data-action` (change). */
-  onInput(): void {
-    if (!this.hasInputTarget) return;
-    if (this.inputTarget.value.trim() === "") {
+  /** Has the draft that `input` holds, if any, confirmed as the user leaves it. */
+  #watchMoved(input: HTMLInputElement): void {
+    if (this.#holdsDraft(input)) this.#moved = input;
+  }
+
+  /** Notes that the user left the input or is back in it. The window's own focus says neither. */
+  readonly #onFocusMove = (event: Event): void => {
+    const input = this.#input;
+    if (!input || event.target !== input) return;
+    if (event.type === "focusin") this.#isLeft = false;
+    else
+      unlessByMorph(event, () => {
+        this.#isLeft = document.activeElement !== input;
+        if (this.#isLeft && this.#moved === input && this.#holdsDraft(input)) this.#confirm();
+      });
+  };
+
+  /**
+   * Clamps and snaps a typed value, unless the `change` is of an input that a morph takes out.
+   * Bound via `data-action` (change).
+   */
+  onInput(event?: Event): void {
+    unlessByMorph(event, () => this.#confirm());
+  }
+
+  /** Takes in the number the input shows, clamped and snapped. */
+  #confirm(): void {
+    const input = this.#input;
+    if (!input) return;
+    if (input.value.trim() === "") {
       this.#lastValue = null;
-      this.#reflectEmpty();
+      this.#reflectEmpty(input);
       return;
     }
-    this.#commit(this.#currentValue());
+    this.#commit(input, this.#valueOf(input));
   }
 
   /** Keyboard stepping per the APG spinbutton model. */
   onKeydown(event: KeyboardEvent): void {
-    if (!this.hasInputTarget) return;
+    const input = this.#input;
+    if (!input) return;
     if (this.#composition.isComposing(event)) return;
     if (isReservedArrowChord(event)) return;
     if (
@@ -462,22 +519,22 @@ export class NumberInputController extends Controller<HTMLElement> {
     let next: number | null = null;
     switch (event.key) {
       case "ArrowUp":
-        next = stepSteppedValue(this.#currentValue(), 1, this.#steppedRange);
+        next = stepSteppedValue(this.#valueOf(input), 1, this.#steppedRange);
         break;
       case "ArrowDown":
-        next = stepSteppedValue(this.#currentValue(), -1, this.#steppedRange);
+        next = stepSteppedValue(this.#valueOf(input), -1, this.#steppedRange);
         break;
       case "PageUp":
         next =
           this.#safePageStep > 0
-            ? this.#currentValue() + this.#safePageStep
-            : stepSteppedValue(this.#currentValue(), 10, this.#steppedRange);
+            ? this.#valueOf(input) + this.#safePageStep
+            : stepSteppedValue(this.#valueOf(input), 10, this.#steppedRange);
         break;
       case "PageDown":
         next =
           this.#safePageStep > 0
-            ? this.#currentValue() - this.#safePageStep
-            : stepSteppedValue(this.#currentValue(), -10, this.#steppedRange);
+            ? this.#valueOf(input) - this.#safePageStep
+            : stepSteppedValue(this.#valueOf(input), -10, this.#steppedRange);
         break;
       case "Home":
         next = this.#safeMin;
@@ -497,7 +554,7 @@ export class NumberInputController extends Controller<HTMLElement> {
     event.preventDefault();
     // `preventDefault` stops the browser's own stepping, so the edit below is
     // entirely this widget's and nothing else will report it.
-    this.#commit(next, true);
+    this.#commit(input, next, true);
   }
 
   /**
@@ -538,9 +595,10 @@ export class NumberInputController extends Controller<HTMLElement> {
     // Ignore secondary buttons (right/middle) when the event exposes one.
     const pointerButton = (event as PointerEvent).button;
     if (typeof pointerButton === "number" && pointerButton !== 0) return;
-    if (button.disabled || !this.hasInputTarget) return;
+    const input = this.#input;
+    if (button.disabled || !input) return;
     event.preventDefault(); // keep focus on the input rather than the button
-    this.inputTarget.focus();
+    input.focus();
 
     this.#stopHold(false);
     this.#holdActive = true;
@@ -618,7 +676,7 @@ export class NumberInputController extends Controller<HTMLElement> {
    *
    * @returns Whether the value changed (auto-repeat stops when a step cannot move it).
    */
-  #commit(raw: number, report = false): boolean {
+  #commit(input: HTMLInputElement, raw: number, report = false): boolean {
     const value = this.#normalize(raw);
     const changed = this.#lastValue === null || value !== this.#lastValue;
     // The two reports answer to different questions. The browser reports what its
@@ -626,14 +684,13 @@ export class NumberInputController extends Controller<HTMLElement> {
     // from an entry the widget never accepted moves that text even when the
     // settled number does not. `change` means the user settled on a number, so it
     // follows the number.
-    const shown = this.inputTarget.value;
+    const shown = input.value;
     this.#lastValue = value;
     if (changed) this.#move = this.#moves.record();
     const move = this.#move;
-    this.#write(value);
+    this.#write(input, value);
     if (!this.#moves.isLatest(move)) return changed;
-    if (report && shown !== this.inputTarget.value) {
-      const input = this.inputTarget;
+    if (report && shown !== input.value) {
       input.dispatchEvent(new Event("input", { bubbles: true }));
       if (!this.#moves.isLatest(move)) return changed;
       commitField(input);
@@ -645,8 +702,10 @@ export class NumberInputController extends Controller<HTMLElement> {
 
   /** Commits an adjacent endpoint/grid value and reports whether it moved. */
   #commitStep(count: number): boolean {
-    if (!this.hasInputTarget) return false;
-    return this.#commit(stepSteppedValue(this.#currentValue(), count, this.#steppedRange), true);
+    const input = this.#input;
+    if (!input) return false;
+    const value = stepSteppedValue(this.#valueOf(input), count, this.#steppedRange);
+    return this.#commit(input, value, true);
   }
 
   /** Schedules a held reconciliation when ordinary editing or composition ends. */
@@ -683,7 +742,8 @@ export class NumberInputController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #reconcile(): void {
-    if (!this.hasInputTarget) {
+    const input = this.#input;
+    if (!input) {
       // An input that left the targets keeping focus may come back as the same field.
       if (this.#draft?.input !== document.activeElement) this.#draft = null;
       if (this.#draft !== null) this.#parked.deferOnly(this.#draft.input);
@@ -691,12 +751,11 @@ export class NumberInputController extends Controller<HTMLElement> {
     }
     this.#parked.releaseAll();
     const previous = this.#lastValue;
-    const input = this.inputTarget;
     if (this.#composition.composingElement() === input || this.#isEditing(input)) {
       const shown = this.#shown?.input === input ? this.#shown : null;
       this.#reconcileHeld = shown === null || !sameRange(shown.range, this.#steppedRange);
       // Editing owns the text: a morph that wiped the ARIA gets back what it showed.
-      if (shown !== null) this.#show(shown.value, shown.at, shown.range);
+      if (shown !== null) this.#show(input, shown.value, shown.at, shown.range);
     } else {
       this.#draft = null;
       this.#reconcileHeld = false;
@@ -708,17 +767,17 @@ export class NumberInputController extends Controller<HTMLElement> {
         sameRange(shown.range, this.#steppedRange)
       ) {
         const move = this.#move;
-        this.#show(shown.value, shown.at, shown.range);
+        this.#show(input, shown.value, shown.at, shown.range);
         if (!this.#moves.isLatest(move)) return;
       } else if (input.value.trim() !== "") {
-        const value = this.#normalize(this.#currentValue());
+        const value = this.#normalize(this.#valueOf(input));
         this.#lastValue = value;
         const move = this.#move;
-        this.#write(value, true);
+        this.#write(input, value, true);
         if (!this.#moves.isLatest(move)) return;
       } else {
         this.#lastValue = null;
-        this.#reflectEmpty();
+        this.#reflectEmpty(input);
       }
     }
     // A pass that only showed the number again moved nothing, so this reports nothing.
@@ -742,8 +801,7 @@ export class NumberInputController extends Controller<HTMLElement> {
    * With `keepCaret`, rewriting the field the user is in keeps the caret where it
    * was; otherwise the browser places it.
    */
-  #write(value: number, keepCaret = false): void {
-    const input = this.inputTarget;
+  #write(input: HTMLInputElement, value: number, keepCaret = false): void {
     const text = String(value);
     if (input.value !== text) {
       const caret = keepCaret && input === document.activeElement ? input.selectionStart : null;
@@ -758,13 +816,29 @@ export class NumberInputController extends Controller<HTMLElement> {
     // The latest range is applied here, so no reconciliation is owed any longer.
     this.#reconcileHeld = false;
     this.#accepted = { input, text };
-    this.#show(value, value);
+    this.#show(input, value, value);
   }
 
-  /** Reflects `value` in ARIA and the buttons, set for `at`, in `range`. */
-  #show(value: number | null, at: number, range = this.#steppedRange): void {
-    const input = this.inputTarget;
-    if (this.#shown && this.#shown.input !== input) this.#syncValueText(this.#shown.input, null);
+  /**
+   * Reflects `value` in the ARIA of `input` and in the buttons, set for `at`, in `range`. An
+   * earlier input still held keeps the number and the range it was given, which are its own, for
+   * as long as it is a spinbutton that shows that number, or an IME composes in it.
+   */
+  #show(
+    input: HTMLInputElement,
+    value: number | null,
+    at: number,
+    range = this.#steppedRange,
+  ): void {
+    for (const former of this.#inputs.earlier) {
+      this.#syncValueText(former, null);
+      const isShowing =
+        former.getAttribute("role") === "spinbutton" &&
+        former.value === (this.#ariaValueNow.written(former) ?? "");
+      if (!isShowing && this.#composition.composingElement() !== former) {
+        this.#releaseInputAria(former);
+      }
+    }
     this.#shown = { input, value, at, range };
     this.#syncInputAria(input, value, range);
     this.#syncValueText(input, value);
@@ -772,11 +846,11 @@ export class NumberInputController extends Controller<HTMLElement> {
   }
 
   /** Reflects a blank value without inventing a numeric `aria-valuenow`. */
-  #reflectEmpty(): void {
+  #reflectEmpty(input: HTMLInputElement): void {
     this.#draft = null;
     this.#reconcileHeld = false;
-    this.#accepted = { input: this.inputTarget, text: this.inputTarget.value };
-    this.#show(null, this.#currentValue());
+    this.#accepted = { input, text: input.value };
+    this.#show(input, null, this.#valueOf(input));
   }
 
   /** Synchronizes controller-derived ARIA while preserving authored teardown values. */
@@ -790,6 +864,14 @@ export class NumberInputController extends Controller<HTMLElement> {
     this.#ariaValueMax.write(input, Number.isFinite(range.max) ? String(range.max) : null);
   }
 
+  /** Gives `input` its own description of the quantity back. */
+  #releaseInput(input: HTMLInputElement): void {
+    this.#releaseInputAria(input);
+    this.#syncValueText(input, null);
+    // A field returning from another host brings that host's current markup.
+    if (isHandedOver(this, input)) this.#authoredValueText.delete(input);
+  }
+
   /** Returns all custom-spinbutton ARIA leased on `input`. */
   #releaseInputAria(input: HTMLInputElement): void {
     this.#ariaValueNow.return(input);
@@ -798,13 +880,15 @@ export class NumberInputController extends Controller<HTMLElement> {
   }
 
   /**
-   * Describes the settled quantity on a spinbutton while its field still shows that number.
-   * The author keeps an initial description and can take over a generated one by changing
-   * or removing it. A retained morph that drops the lease record and its output together
-   * restores the default on the live field.
+   * Checks whether the field can show the quantity and remembers the author's overrides
+   * before releasing it. A successor's description belongs to it. An absent description
+   * with a lease record indicates an authored removal. A morph dropping both restores the default.
    */
-  #syncValueText(input: HTMLInputElement, value: number | null): void {
+  #mayDescribeValue(input: HTMLInputElement): boolean {
     const attribute = "aria-valuetext";
+    const described = input.hasAttribute(attribute);
+    const recorded = input.hasAttribute(`data-${this.identifier}-${attribute}-lease`);
+    if (isHandedOver(this, input) && (described || !recorded)) return false;
     const { allowed } = readAttributeLease(
       input,
       attribute,
@@ -815,16 +899,19 @@ export class NumberInputController extends Controller<HTMLElement> {
     if (
       this.#authoredValueText.has(input) ||
       input.hasAttribute(this.#valueTextMarker) ||
-      (!allowed &&
-        (input.hasAttribute(attribute) ||
-          input.hasAttribute(`data-${this.identifier}-${attribute}-lease`)))
+      (!allowed && (described || recorded))
     ) {
       this.#authoredValueText.add(input);
       input.toggleAttribute(this.#valueTextMarker, true);
-      this.#valueText.return(input);
-      return;
+      return false;
     }
+    return true;
+  }
+
+  /** Releases our own description as soon as the field leaves, even if both hosts stay live. */
+  #syncValueText(input: HTMLInputElement, value: number | null): void {
     if (
+      this.#mayDescribeValue(input) &&
       value !== null &&
       input.value === String(value) &&
       (input.type === "number" || input.getAttribute("role") === "spinbutton")
@@ -838,14 +925,14 @@ export class NumberInputController extends Controller<HTMLElement> {
   /** Disables each direction in which one step cannot advance the value. */
   #updateButtons(value: number, range: SteppedRange): void {
     const move = this.#move;
-    const increments = this.incrementTargets;
+    const increments = this.#increments.all;
     const canIncrement =
       increments.length > 0 && value < range.max && stepSteppedValue(value, 1, range) > value;
     for (const button of increments) {
       this.#toggleButton(button, canIncrement, move);
       if (!this.#moves.isLatest(move)) return;
     }
-    const decrements = this.decrementTargets;
+    const decrements = this.#decrements.all;
     const canDecrement =
       decrements.length > 0 && value > range.min && stepSteppedValue(value, -1, range) < value;
     for (const button of decrements) {
@@ -869,31 +956,43 @@ export class NumberInputController extends Controller<HTMLElement> {
       return;
     }
     if (button.disabled) return; // already disabled (possibly by the author) — leave it
-    if (document.activeElement === button && this.hasInputTarget) this.inputTarget.focus();
+    if (document.activeElement === button) this.#input?.focus();
     if (!this.#moves.isLatest(move)) return;
     button.disabled = true;
     button.setAttribute(OWNED_DISABLED, "");
   }
 
-  /** Returns `disabled` only when its explicit marker still identifies controller ownership. */
+  /**
+   * Returns `disabled` only when its explicit marker still identifies controller ownership, which
+   * is another controller's on a button that went over to it.
+   */
   #releaseButtonState(button: HTMLButtonElement): void {
-    if (!button.hasAttribute(OWNED_DISABLED)) return;
+    if (!button.hasAttribute(OWNED_DISABLED) || isHandedOver(this, button)) return;
     button.disabled = false;
     button.removeAttribute(OWNED_DISABLED);
   }
 
   /**
-   * The current numeric value, falling back to a finite min (else 0) when blank.
+   * The numeric value of `input`, falling back to a finite min (else 0) when blank.
    * Every read of the field's number comes through here, and the text is read
    * through the shared half-width mapping: a text-type spinbutton holds whatever an
    * IME confirmed, full-width digits and signs included (`３４`, `－５`), while a
    * native number field's value is already half-width or empty.
    */
-  #currentValue(): number {
-    const text = toHalfWidth(this.inputTarget.value);
+  #valueOf(input: HTMLInputElement): number {
+    const text = toHalfWidth(input.value);
     const parsed = Number(text);
     if (Number.isFinite(parsed) && text.trim() !== "") return parsed;
     return Number.isFinite(this.#safeMin) ? this.#safeMin : 0;
+  }
+
+  /**
+   * The input that is first, or the current one while none resolves and it is still inside the
+   * element; one taken out of it has no quantity to step.
+   */
+  get #input(): HTMLInputElement | null {
+    const input = this.#inputs.resolve();
+    return this.element.contains(input) ? input : null;
   }
 
   /** Clamps to `[min, max]` and snaps to the step grid anchored at a finite min (else 0). */

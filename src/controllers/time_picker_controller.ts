@@ -2,7 +2,8 @@ import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
 import { setAttributeIfChanged } from "../utils/attribute_write";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
-import { commitField, writeField } from "../utils/field_mirror";
+import { commitField, mirrorValue } from "../utils/field_mirror";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
@@ -124,8 +125,7 @@ export class TimePickerController extends Controller<HTMLElement> {
   static events = ["change", "reconcile"] as const;
 
   declare readonly segmentTargets: HTMLElement[];
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly hasFieldTarget: boolean;
+  declare readonly fieldTargets: HTMLInputElement[];
   declare hourCycleValue: number;
   declare hour12ZeroBasedValue: boolean;
   declare stepValue: number;
@@ -138,7 +138,7 @@ export class TimePickerController extends Controller<HTMLElement> {
    * Collapses target, Value, and retained-attribute morphs into one render that
    * dispatches no `change`.
    */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileDom());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileDom(), { acrossMoves: true });
   /** Canonical state; the displayed hour and meridiem are derived from this value. */
   #state: TimeState = { hour: 0, minute: 0, second: 0 };
   /** Direct-entry digit buffer and the segment it belongs to. */
@@ -160,16 +160,27 @@ export class TimePickerController extends Controller<HTMLElement> {
    */
   #domDirty = false;
 
+  /** The form field that submits the value, and the earlier ones still held. */
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
+
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
 
-  /** Seeds state from the DOM, renders canonical ARIA, and starts morph observation. */
+  /**
+   * Seeds state from the DOM, renders canonical ARIA, and starts morph observation. As a morph
+   * moves the picker, the render is left to the pass it resumes.
+   */
   override connect(): void {
+    const isResuming = this.#reconcile.isResuming(this.element);
     this.#reconcile.observe(this.element);
     this.#listeners.add(this.element, "focusout", this.#onFocusOut);
     this.#domDirty = false;
+    this.#fields.connect();
     this.#adoptDomState();
-    this.#render();
+    if (!isResuming) {
+      this.#lastValue = "";
+      this.#render();
+    }
     this.#observeMutations();
   }
 
@@ -184,7 +195,6 @@ export class TimePickerController extends Controller<HTMLElement> {
     this.#renderedSegments = new WeakSet<HTMLElement>();
     this.#authoredSegments.clear();
     this.#clearTypeBuffer();
-    this.#lastValue = "";
   }
 
   /** Re-renders the canonical instant when 12/24-hour presentation changes at runtime. */
@@ -231,7 +241,8 @@ export class TimePickerController extends Controller<HTMLElement> {
   }
 
   /** Reconciles silently when the optional field leaves at runtime. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     this.#reconcile.schedule();
   }
 
@@ -484,7 +495,7 @@ export class TimePickerController extends Controller<HTMLElement> {
     this.#renderSegments();
     const value = this.#composedValue;
     const previous = this.#lastValue;
-    this.#writeField(value);
+    mirrorValue(this.#fields, value);
     this.#lastValue = value;
     // A reconciliation can move the committed value — dropping a `second`
     // segment recomposes without it, and a `seconds` Value change adds or
@@ -506,7 +517,8 @@ export class TimePickerController extends Controller<HTMLElement> {
     this.#lastValue = value;
     if (changed) this.#move = this.#moves.record();
     const move = this.#move;
-    if (this.#writeField(value)) commitField(this.fieldTarget);
+    const field = mirrorValue(this.#fields, value);
+    if (field) commitField(field);
     if (generation !== this.#connectionGeneration || !this.#moves.isLatest(move)) return;
     if (changed) this.dispatch("change", { detail: { value } });
   }
@@ -529,11 +541,6 @@ export class TimePickerController extends Controller<HTMLElement> {
     segment.setAttribute("aria-valuemin", String(min));
     segment.setAttribute("aria-valuemax", String(max));
     segment.textContent = text;
-  }
-
-  /** Writes a composed value to the optional form field and reports whether it changed. */
-  #writeField(value: string): boolean {
-    return this.hasFieldTarget && writeField(this.fieldTarget, value);
   }
 
   /** The canonical form value composed as `HH:MM[:SS]`. */

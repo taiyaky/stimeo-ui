@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MorphRenderWatcher } from "../../src/utils/morph_render_watcher";
-import { flushMicrotasks } from "../helpers/timing";
+import { flushMicrotasks, tick } from "../helpers/timing";
 
 /** Retained-element morphs and lifecycle requests share one cancellable microtask. */
 describe("MorphRenderWatcher", () => {
@@ -81,6 +81,104 @@ describe("MorphRenderWatcher", () => {
     morph(next);
     await flushMicrotasks();
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  describe("across moves", () => {
+    const setupAcross = () => {
+      const run = vi.fn();
+      const watcher = new MorphRenderWatcher(run, { acrossMoves: true });
+      watchers.push(watcher);
+      return { watcher, run, root: document.createElement("div") };
+    };
+
+    it.each<[string, (watcher: MorphRenderWatcher, root: Element) => void]>([
+      ["a morph", (_, root) => morph(root)],
+      ["a request", (watcher) => watcher.schedule()],
+    ])(
+      "answers %s released by a disconnect once the same element is observed again",
+      async (_, ask) => {
+        const { watcher, run, root } = setupAcross();
+        watcher.observe(root);
+        ask(watcher, root);
+        watcher.disconnect();
+        watcher.disconnect();
+        watcher.observe(root);
+        expect(watcher.pending).toBe(true);
+        await flushMicrotasks();
+        expect(run).toHaveBeenCalledTimes(1);
+
+        watcher.disconnect();
+        watcher.observe(root);
+        await flushMicrotasks();
+        expect(run).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("tells the connection that a morph's move makes from every other", async () => {
+      const { watcher, root } = setupAcross();
+      const other = document.createElement("div");
+      expect(watcher.isResuming(root)).toBe(false);
+      watcher.observe(root);
+      watcher.disconnect();
+      expect(watcher.isResuming(root)).toBe(false);
+
+      watcher.observe(root);
+      morph(root);
+      expect(watcher.isResuming(root)).toBe(false);
+      watcher.disconnect();
+      expect([watcher.isResuming(root), watcher.isResuming(other)]).toEqual([true, false]);
+      watcher.observe(root);
+      expect(watcher.isResuming(root)).toBe(false);
+      await flushMicrotasks();
+
+      // An element that stays off the page beyond the batch is connected anew.
+      morph(root);
+      watcher.disconnect();
+      await flushMicrotasks();
+      expect(watcher.isResuming(root)).toBe(false);
+      watcher.observe(root);
+      expect(watcher.pending).toBe(false);
+    });
+
+    it("resumes nothing unless it goes on across moves", () => {
+      const { watcher, root } = setup();
+      watcher.observe(root);
+      morph(root);
+      watcher.disconnect();
+      expect(watcher.isResuming(root)).toBe(false);
+    });
+
+    it("forgets a request another element left behind", async () => {
+      const { watcher, run, root } = setupAcross();
+      watcher.observe(root);
+      morph(root);
+      watcher.disconnect();
+      watcher.observe(document.createElement("div"));
+      watcher.observe(root);
+      await flushMicrotasks();
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("answers a released request behind the callbacks of the reconnection", async () => {
+      const root = document.createElement("div");
+      let settled = false;
+      const observations: boolean[] = [];
+      const watcher = new MorphRenderWatcher(() => observations.push(settled), {
+        acrossMoves: true,
+      });
+      watchers.push(watcher);
+      watcher.observe(root);
+      queueMicrotask(() => {
+        watcher.disconnect();
+        watcher.observe(root);
+        morph(root);
+        settled = true;
+      });
+      morph(root);
+      await tick();
+      // The pass the disconnect released comes up first, and answers nothing any more.
+      expect(observations).toEqual([true]);
+    });
   });
 
   it("keeps a fresh request behind its own horizon when reconnecting before an old pass drains", async () => {

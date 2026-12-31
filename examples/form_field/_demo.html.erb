@@ -1,7 +1,12 @@
 <%# The label's for attribute identifies the input. The controller manages
     aria-describedby, aria-invalid and aria-errormessage. The buttons set
-    and clear the error. The shared announcer receives the error message. %>
-<div class="form-field-demo" data-controller="stimeo--form-field"
+    and clear the error. The shared announcer receives the error message.
+    demos--form-field is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/form_field.
+    Save it as app/javascript/controllers/demos/form_field_controller.js. %>
+<div class="form-field-demo" data-controller="stimeo--form-field demos--form-field"
+     data-action="stimeo--form-field:validate->demos--form-field#showStatus"
+     data-demos--form-field-valid-value="<%= t('components.form_field.demo.valid') %>"
      data-stimeo--form-field-focus-on-error-value="true">
   <label class="form-field-demo__label" for="ff-email">
     <%= t("components.form_field.demo.label") %>
@@ -37,8 +42,7 @@
     </button>
   </div>
 
-  <%# Helper region that subscribes to the validate event and shows the valid
-      state only (updated by demo.js). %>
-  <p class="form-field-demo__status" id="ff-status" aria-live="polite"
-     data-valid-text="<%= t('components.form_field.demo.valid') %>"></p>
+  <%# Shows the valid state only. %>
+  <p class="form-field-demo__status" aria-live="polite"
+     data-demos--form-field-target="status"></p>
 </div>

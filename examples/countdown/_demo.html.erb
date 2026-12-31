@@ -1,21 +1,26 @@
 <%# This timer counts down to a deadline one hour from page render.
-    The external buttons dispatch pause, resume and reset events on the timer.
-    Reset sets a fresh one-hour deadline. The timer has aria-live="off"
-    and sends the completion message to the shared announcer. %>
+    The external buttons reach the timer's controller to pause it, resume it and set a fresh
+    one-hour deadline, and start disabled until it is connected.
+    autocomplete="off" keeps Firefox from enabling them early on a reload.
+    The timer has aria-live="off" and sends the completion message to the shared announcer.
+    The id lets a Turbo morph tell this timer from another one, so a paused timer does not
+    pass its pause on.
+    demos--countdown is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/countdown.
+    Save it as app/javascript/controllers/demos/countdown_controller.js. %>
 <% countdown_duration = 1.hour %>
-<div class="countdown-demo" data-countdown-duration-ms="<%= countdown_duration.to_i * 1000 %>">
+<div class="countdown-demo" data-controller="demos--countdown"
+     data-demos--countdown-duration-value="<%= countdown_duration.to_i * 1000 %>"
+     data-demos--countdown-stimeo--countdown-outlet="#countdown-demo">
   <div
+    id="countdown-demo"
     class="countdown"
     data-controller="stimeo--countdown"
     role="timer"
     aria-live="off"
     data-stimeo--countdown-deadline-value="<%= countdown_duration.from_now.iso8601 %>"
     data-stimeo--countdown-complete-label-value="<%= t('components.countdown.demo.complete') %>"
-    data-stimeo--countdown-announce-text-value="<%= t('components.countdown.demo.complete') %>"
-    data-action="
-      countdown:pause->stimeo--countdown#pause
-      countdown:resume->stimeo--countdown#resume
-      countdown:reset->stimeo--countdown#reset">
+    data-stimeo--countdown-announce-text-value="<%= t('components.countdown.demo.complete') %>">
     <span class="countdown__unit">
       <span class="countdown__value" data-stimeo--countdown-target="days">0</span>
       <span class="countdown__label"><%= t("components.countdown.demo.days") %></span>
@@ -37,13 +42,22 @@
   </div>
 
   <div class="countdown-demo__controls">
-    <button class="demo-trigger" type="button" data-countdown-pause>
+    <button class="demo-trigger" type="button" disabled autocomplete="off"
+            data-demos--countdown-target="button"
+            data-action="click->demos--countdown#pause
+                         turbo:morph-element->demos--countdown#enableButtons">
       <%= t("components.countdown.demo.pause") %>
     </button>
-    <button class="demo-trigger" type="button" data-countdown-resume>
+    <button class="demo-trigger" type="button" disabled autocomplete="off"
+            data-demos--countdown-target="button"
+            data-action="click->demos--countdown#resume
+                         turbo:morph-element->demos--countdown#enableButtons">
       <%= t("components.countdown.demo.resume") %>
     </button>
-    <button class="demo-trigger" type="button" data-countdown-reset>
+    <button class="demo-trigger" type="button" disabled autocomplete="off"
+            data-demos--countdown-target="button"
+            data-action="click->demos--countdown#reset
+                         turbo:morph-element->demos--countdown#enableButtons">
       <%= t("components.countdown.demo.reset") %>
     </button>
   </div>

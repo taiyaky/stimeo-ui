@@ -3,13 +3,15 @@
     aria-current="step" on the current li, and updates the progress CSS variable
     (--stimeo--step-indicator-ratio). The surrounding stepper dispatches
     stimeo--stepper:change. The indicator listens on window and passes the event to
-    setIndex to follow the stepper's position. %>
-<div class="step-indicator-demo" data-controller="stimeo--stepper"
+    setIndex to follow the stepper's position. The two ids keep that position across a
+    Turbo morph. %>
+<div id="step-indicator-source" class="step-indicator-demo" data-controller="stimeo--stepper"
      data-stimeo--stepper-index-value="1">
   <%# --steps lets the CSS put the track between the first and last dot centres:
       the library's ratio is "how far along the range", and the range runs from
       centre to centre, not edge to edge. %>
   <ol
+    id="step-indicator-progress"
     class="step-indicator"
     style="--steps: 4"
     data-controller="stimeo--step-indicator"

@@ -5,7 +5,8 @@ import { PasswordStrengthController } from "../src/controllers/password_strength
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
-import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /** Must match the controller's private announce debounce. */
@@ -197,6 +198,128 @@ describe("PasswordStrengthController", () => {
     // The readout is visible output, not a live region, so it never lags the meter.
     expect(meter().getAttribute("aria-valuenow")).toBe("3");
     expect(label().textContent).toBe("good");
+  });
+
+  it("exposes the localized level on the meter itself and clears it on empty input", async () => {
+    await start('data-stimeo--password-strength-levels-value=\'["弱い","普通","強い","最強"]\'');
+    label().remove();
+    type("Password1!");
+    expect(meter().getAttribute("aria-valuetext")).toBe("強い");
+    type("");
+    expect(meter().hasAttribute("aria-valuetext")).toBe(false);
+  });
+
+  it("formats the meter independently of announcements and the public event detail", async () => {
+    const attr = "data-stimeo--password-strength-value-text-value";
+    await start(`data-stimeo--password-strength-levels-value='["low","middle","high"]'
+      data-stimeo--password-strength-announce-text-value="Heard {level}"`);
+    const reconciles = capture("reconcile");
+    instance().setScore(new CustomEvent("score", { detail: { score: 2 } }));
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS - 1);
+    root().setAttribute(attr, "{level} ({score}/{max}, {band}), {level}");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(meter().getAttribute("aria-valuetext")).toBe("middle (2/3, good), middle");
+    expect(label().textContent).toBe("middle");
+    expect(announcementMessages).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(announcementMessages).toEqual(["Heard middle"]);
+    root().setAttribute(attr, "");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(meter().getAttribute("aria-valuetext")).toBe("middle");
+    root().setAttribute(attr, "Score {score}");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(meter().getAttribute("aria-valuetext")).toBe("Score 2");
+    root().removeAttribute(attr);
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(meter().getAttribute("aria-valuetext")).toBe("middle");
+    expect(reconciles).toEqual([]);
+    expect(announcementMessages).toEqual(["Heard middle"]);
+    root().setAttribute(attr, "Score {score}/{max}");
+    await vi.advanceTimersByTimeAsync(0);
+    type("");
+    expect(meter().hasAttribute("aria-valuetext")).toBe(false);
+  });
+
+  it.each(["Custom scale", ""])("respects authored meter text %j across renders", async (text) => {
+    await boot(`<div data-controller="stimeo--password-strength">
+      <input type="password" value="abc" data-stimeo--password-strength-target="input"
+             data-action="input->stimeo--password-strength#evaluate">
+      <span role="meter" aria-valuetext="${text}" data-stimeo--password-strength-target="meter"></span>
+    </div>`);
+    expect(meter().getAttribute("aria-valuetext")).toBe(text);
+    root().setAttribute("data-stimeo--password-strength-value-text-value", "Score {score}");
+    await vi.advanceTimersByTimeAsync(0);
+    type("");
+    expect(meter().getAttribute("aria-valuetext")).toBe(text);
+    instance().disconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(meter().getAttribute("aria-valuetext")).toBe(text);
+  });
+
+  it("preserves a meter description the page writes after the controller", async () => {
+    await start("", 'value="abc"');
+    expect(meter().getAttribute("aria-valuetext")).toBe("weak");
+    meter().setAttribute("aria-valuetext", "Application rating");
+    root().setAttribute("data-stimeo--password-strength-value-text-value", "{score}/{max}");
+    await vi.advanceTimersByTimeAsync(0);
+    type("Password1!");
+    expect(meter().getAttribute("aria-valuetext")).toBe("Application rating");
+    type("");
+    instance().disconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(meter().getAttribute("aria-valuetext")).toBe("Application rating");
+  });
+
+  it("moves its description to the first meter and releases it when disconnected", async () => {
+    await start("", 'value="abc"');
+    const previous = meter();
+    const first = document.createElement("div");
+    first.setAttribute("data-stimeo--password-strength-target", "meter");
+    previous.before(first);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.getAttribute("aria-valuetext")).toBe("weak");
+    expect(previous.hasAttribute("aria-valuetext")).toBe(false);
+    first.remove();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.hasAttribute("aria-valuetext")).toBe(false);
+    expect(previous.getAttribute("aria-valuetext")).toBe("weak");
+    instance().disconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(previous.hasAttribute("aria-valuetext")).toBe(false);
+  });
+
+  it("repairs lost meter text on a retained morph and accepts the server's description", async () => {
+    await start("", 'value="abc"');
+    const changes = capture("change");
+    const reconciles = capture("reconcile");
+    const target = meter();
+    for (const attr of target.getAttributeNames().filter((name) => name.includes("aria-valuetext")))
+      target.removeAttribute(attr);
+    target.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await flushMicrotasks();
+    expect(target.getAttribute("aria-valuetext")).toBe("weak");
+    target.setAttribute("aria-valuetext", "Server rating");
+    target.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    await flushMicrotasks();
+    expect(target.getAttribute("aria-valuetext")).toBe("Server rating");
+    expect(changes).toEqual([]);
+    expect(reconciles).toEqual([]);
+  });
+
+  it("clears the copied meter description when the restored field is empty", async () => {
+    await start();
+    type("abc");
+    expect(meter().getAttribute("aria-valuetext")).toBe("weak");
+    input().value = "";
+    if (!application) throw new Error("Missing application");
+    application = await restoreFromCache(
+      application,
+      (restored) => restored.register("stimeo--password-strength", PasswordStrengthController),
+      () => vi.advanceTimersByTimeAsync(0),
+    );
+    expect(meter().hasAttribute("aria-valuetext")).toBe(false);
+    type("Password1!");
+    expect(meter().getAttribute("aria-valuetext")).toBe("good");
   });
 
   it("reflects a server-rendered field value synchronously on connect", async () => {
@@ -695,6 +818,29 @@ describe("PasswordStrengthController", () => {
     expect(announcementMessages).toEqual([]);
   });
 
+  it("announces a level once, whether the meter moves within the page before or after it", async () => {
+    await start(
+      'data-stimeo--password-strength-announce-text-value="{level}" data-stimeo--password-strength-value-text-value="{level}"',
+    );
+    const move = async () => {
+      const strength = root();
+      const { parentElement: container } = strength;
+      strength.remove();
+      container?.append(strength);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    type("Password1!");
+    await move();
+    expect(meter().getAttribute("aria-valuetext")).toBe("good");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(announcementMessages).toEqual(["good"]);
+
+    await move();
+    type("Password1!");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(announcementMessages).toEqual(["good"]);
+  });
+
   it("keeps the reading through turbo:before-cache, which Turbo also dispatches on pages that stay", async () => {
     await start('data-stimeo--password-strength-min-score-value="4"');
     const changes = capture("change");
@@ -722,6 +868,7 @@ describe("PasswordStrengthController", () => {
     const reconciles = capture("reconcile");
     const controller = instance();
     controller.disconnect();
+    await flushMicrotasks();
 
     controller.connect();
     expect(label().textContent).toBe("good");
@@ -798,4 +945,35 @@ describe("PasswordStrengthController", () => {
     await tick();
     await expectNoA11yViolations(document.body);
   });
+});
+
+/** What PasswordStrengthController writes, or reads, while the token of one of its targets is briefly away. */
+describe("PasswordStrengthController with a target that is briefly not one", () => {
+  const types = (value: string) => gap.types("password-strength", "input", value);
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "password-strength",
+      PasswordStrengthController,
+      (part) => `
+    <input ${part("input")} type="password" aria-label="Password"
+           data-action="input->stimeo--password-strength#evaluate">
+    <div ${part("meter")} role="meter" aria-label="Strength"></div>
+    <p ${part("label")}></p>`,
+      "",
+      {
+        input: gap.read(types("Abcdef12345!xyz"), types("abc")),
+        "meter, its number": {
+          ...gap.mirrored("aria-valuenow", types("Abcdef12345!xyz"), types("abc")),
+        },
+        "meter, its text": {
+          open: types("Abcdef12345!xyz"),
+          close: types("abc"),
+          attributes: ["aria-valuetext"],
+          former: "authored",
+        },
+        label: gap.mirrored(".textContent", types("Abcdef12345!xyz"), types("abc")),
+      },
+    ),
+  ]);
 });

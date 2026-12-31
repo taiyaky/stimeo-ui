@@ -7,6 +7,7 @@ import { press as pressKey, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents, type StateEventCapture } from "./helpers/state_events";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 const action = `data-action="click->stimeo--toggle-group#toggle
@@ -1373,6 +1374,38 @@ describe("ToggleGroupController", () => {
       expect(commits.seen).toEqual([]);
     });
 
+    it("fills an element that becomes the container after connect", async () => {
+      await start(withFields());
+      fields().remove();
+      const late = document.createElement("div");
+      root().append(late);
+      await tick();
+      commits.clear();
+
+      late.setAttribute("data-stimeo--toggle-group-target", "fields");
+      await tick();
+
+      expect(submitted()).toEqual(["values[]=bold"]);
+      expect(commits.seen).toEqual([]);
+    });
+
+    it("fills the container that stays once the one ahead of it stops being one", async () => {
+      await start(withFields());
+      const original = fields();
+      const successor = original.cloneNode() as HTMLElement;
+      original.after(successor);
+      await tick();
+      commits.clear();
+
+      original.removeAttribute("data-stimeo--toggle-group-target");
+      await tick();
+
+      expect([...successor.querySelectorAll("input")].map((input) => input.value)).toEqual([
+        "bold",
+      ]);
+      expect(commits.seen).toEqual([]);
+    });
+
     it("mirrors the pressed set into a container that replaces the current one", async () => {
       await start(withFields());
       const events = captureStateEvents("stimeo--toggle-group", ["change", "reconcile"]);
@@ -1432,10 +1465,10 @@ describe("ToggleGroupController", () => {
   // --- Page-driven moves ---
 
   /**
-   * `change` describes one press; a pressed set the page moves — items arriving
-   * or leaving, `mode`, an in-place `aria-pressed` or `data-value` write, a host
-   * the group stands down on — is `reconcile` with the set it settles on, once
-   * per batch and never on connect.
+   * `change` describes one press. When the page changes the pressed set through
+   * item, mode or attribute changes, `reconcile` reports the settled set once
+   * per batch. Connecting is silent unless a morph moved the group and changed
+   * the pressed set.
    */
   describe("page-driven moves", () => {
     let events: StateEventCapture;
@@ -2391,4 +2424,19 @@ describe("ToggleGroupController attribute leases", () => {
     expect(first.getAttribute("tabindex")).toBe("0");
     expect(first.getAttributeNames().filter((name) => name.endsWith("-lease"))).toEqual([]);
   });
+});
+
+/** What ToggleGroupController writes, or reads, while the token of one of its targets is briefly away. */
+describe("ToggleGroupController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "toggle-group",
+      ToggleGroupController,
+      (part) => `
+    <button ${part("item", "bold")} type="button" aria-pressed="false" data-value="b">B</button>
+    <div ${part("fields")}></div>`,
+      'role="group" aria-label="Style" data-stimeo--toggle-group-name-value="style[]"',
+      { fields: gap.submitted(gap.clicks("bold"), gap.clicks("bold")) },
+    ),
+  ]);
 });

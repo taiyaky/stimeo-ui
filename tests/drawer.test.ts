@@ -1,13 +1,23 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DialogController } from "../src/controllers/dialog_controller";
 import { DrawerController } from "../src/controllers/drawer_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { query } from "./helpers/dom";
 import { press as keyboardPress, keyEvent } from "./helpers/keyboard";
-import { expectUpperModalOnTop, openUpperModal, TARGET_SWAPS } from "./helpers/modal_stack";
+import { askToOpen, INNER_DIALOG } from "./helpers/modal_places";
+import {
+  dropInertAndRecords,
+  expectUpperModalOnTop,
+  openUpperModal,
+  TARGET_SWAPS,
+} from "./helpers/modal_stack";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 const markup = (placement = "right") => `
   <p id="background">Background</p>
@@ -251,13 +261,14 @@ describe("DrawerController", () => {
     expect(background.inert).toBe(false);
   });
 
-  it("restores scroll and background when disconnected while open", () => {
+  it("restores scroll and background when disconnected while open", async () => {
     const background = document.getElementById("background") as HTMLElement;
     const root = document.querySelector("[data-controller='stimeo--drawer']") as HTMLElement;
     trigger().click();
     expect(document.body.style.overflow).toBe("hidden");
     const controller = application.getControllerForElementAndIdentifier(root, "stimeo--drawer");
     controller?.disconnect();
+    await flushMicrotasks();
     expect(document.body.style.overflow).toBe("");
     expect(background.inert).toBe(false);
   });
@@ -271,126 +282,113 @@ describe("DrawerController", () => {
     expect(panel().getAttribute("data-state")).toBe("open");
   });
 
-  it("keeps the background inert and scroll locked until the close transition ends", () => {
-    // Force a non-zero transition so hidden + modal teardown defer to transitionend.
-    const spy = vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
-    try {
-      const background = document.getElementById("background") as HTMLElement;
-      trigger().focus();
-      trigger().click();
-      expect(background.inert).toBe(true);
+  it("ends the modal when closing starts and hides the inert panel when the close transition ends", () => {
+    // Force a non-zero transition so `hidden` defers to transitionend.
+    vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+    const background = document.getElementById("background") as HTMLElement;
+    trigger().focus();
+    trigger().click();
+    expect(background.inert).toBe(true);
 
-      document.getElementById("close")?.click(); // start closing (transition pending)
-      // Mid-transition: visually still on screen, so the modal contract must hold.
-      expect(panel().getAttribute("data-state")).toBe("closed");
-      expect(panel().hidden).toBe(false);
-      expect(background.inert).toBe(true);
-      expect(document.body.style.overflow).toBe("hidden");
+    document.getElementById("close")?.click(); // start closing (transition pending)
+    // The modal is over at once: the page is operable again and focus is back.
+    expect(panel().getAttribute("data-state")).toBe("closed");
+    expect(background.inert).toBe(false);
+    expect(document.body.style.overflow).toBe("");
+    expect(document.activeElement).toBe(trigger());
+    // The exit is presentation only: still rendered, and out of reach.
+    expect(panel().hidden).toBe(false);
+    expect(overlay().hidden).toBe(false);
+    expect(panel().hasAttribute("inert")).toBe(true);
+    expect(overlay().hasAttribute("inert")).toBe(true);
 
-      dispatchPanelTransition(panel(), "transitionend", "transform");
-      expect(panel().hidden).toBe(true);
-      expect(background.inert).toBe(false);
-      expect(document.body.style.overflow).toBe("");
-      expect(document.activeElement).toBe(trigger());
-    } finally {
-      spy.mockRestore();
-    }
+    dispatchPanelTransition(panel(), "transitionend", "transform");
+    expect(panel().hidden).toBe(true);
+    expect(overlay().hidden).toBe(true);
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(overlay().hasAttribute("inert")).toBe(false);
   });
 
   it("waits for every transition property and safely completes when the longest is cancelled", () => {
     vi.spyOn(window, "getComputedStyle").mockReturnValue(
       transitionStyle("opacity, transform", "100ms, 200ms", "0ms, 100ms"),
     );
-    const background = document.getElementById("background") as HTMLElement;
     trigger().focus();
     trigger().click();
     document.getElementById("close")?.click();
 
     dispatchPanelTransition(panel(), "transitionend", "opacity");
     expect(panel().hidden).toBe(false);
-    expect(background.inert).toBe(true);
+    expect(panel().hasAttribute("inert")).toBe(true);
     dispatchPanelTransition(panel(), "transitioncancel", "transform");
     expect(panel().hidden).toBe(true);
-    expect(background.inert).toBe(false);
-    expect(document.body.style.overflow).toBe("");
+    expect(panel().hasAttribute("inert")).toBe(false);
   });
 
   it("reopening during the close transition cancels the pending hide", () => {
     // open -> close (transition pending) -> reopen: the stale transitionend
     // listener must be dropped, or the old close would hide the freshly reopened
-    // panel (and tear the modal down) when the exit transition finally ends.
-    const spy = vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
-    try {
-      trigger().focus();
-      trigger().click();
-      document.getElementById("close")?.click(); // close -> pending hide
-      expect(panel().hidden).toBe(false); // mid-transition
-      trigger().click(); // reopen cancels the pending hide
-      expect(panel().getAttribute("data-state")).toBe("open");
-      dispatchPanelTransition(panel(), "transitionend", "transform");
-      expect(panel().hidden).toBe(false); // still open, not hidden by the stale close
-      expect(document.body.style.overflow).toBe("hidden"); // trap stayed active
-    } finally {
-      spy.mockRestore();
-    }
+    // panel when the exit transition finally ends.
+    vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+    trigger().focus();
+    trigger().click();
+    document.getElementById("close")?.click(); // close -> pending hide
+    expect(panel().hidden).toBe(false); // mid-transition
+    expect(panel().hasAttribute("inert")).toBe(true);
+    trigger().click(); // reopen cancels the pending hide
+    expect(panel().getAttribute("data-state")).toBe("open");
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(overlay().hasAttribute("inert")).toBe(false);
+    dispatchPanelTransition(panel(), "transitionend", "transform");
+    expect(panel().hidden).toBe(false); // still open, not hidden by the stale close
+    expect(document.body.style.overflow).toBe("hidden"); // a modal again
   });
 
   it("ignores the previous phase's terminal event after reopening and closing again", () => {
     // open -> close -> reopen -> close. The first close's `transitioncancel` is
     // queued before the reopen but can be dispatched after the second close armed
-    // its own wait; settling on it would tear the modal down while the panel is
-    // still sliding out.
-    const spy = vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+    // its own wait; settling on it would hide the panel while it is still sliding out.
+    vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
     let animations: Animation[] = [];
     Object.defineProperty(panel(), "getAnimations", {
       configurable: true,
       value: () => animations,
     });
-    try {
-      const background = document.getElementById("background") as HTMLElement;
-      trigger().focus();
-      trigger().click();
-      document.getElementById("close")?.click(); // first close -> pending hide
-      trigger().click(); // reopen drops it
-      animations = [runningTransition("transform")];
-      document.getElementById("close")?.click(); // second close arms its own wait
+    trigger().focus();
+    trigger().click();
+    document.getElementById("close")?.click(); // first close -> pending hide
+    trigger().click(); // reopen drops it
+    animations = [runningTransition("transform")];
+    document.getElementById("close")?.click(); // second close arms its own wait
 
-      dispatchPanelTransition(panel(), "transitioncancel", "transform"); // stale, first close
-      expect(panel().hidden).toBe(false);
-      expect(background.inert).toBe(true);
-      expect(document.body.style.overflow).toBe("hidden");
+    dispatchPanelTransition(panel(), "transitioncancel", "transform"); // stale, first close
+    expect(panel().hidden).toBe(false);
+    expect(panel().hasAttribute("inert")).toBe(true);
 
-      animations = [];
-      dispatchPanelTransition(panel(), "transitionend", "transform");
-      expect(panel().hidden).toBe(true);
-      expect(background.inert).toBe(false);
-      expect(document.body.style.overflow).toBe("");
-      expect(document.activeElement).toBe(trigger());
-    } finally {
-      spy.mockRestore();
-    }
+    animations = [];
+    dispatchPanelTransition(panel(), "transitionend", "transform");
+    expect(panel().hidden).toBe(true);
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(trigger());
   });
 
-  it("disconnecting during the close transition drops the pending hide and reverts the side effects", () => {
-    // Turbo can tear the controller down while the exit transition is running:
-    // the side effects must revert immediately, and the pending transitionend
-    // listener must go with it (markup is left to Turbo, so no late mutation).
-    const spy = vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
-    try {
-      const background = document.getElementById("background") as HTMLElement;
-      const root = document.querySelector("[data-controller='stimeo--drawer']") as HTMLElement;
-      trigger().click();
-      document.getElementById("close")?.click(); // close -> pending hide
-      expect(background.inert).toBe(true); // modal contract still holds mid-transition
-      const controller = application.getControllerForElementAndIdentifier(root, "stimeo--drawer");
-      controller?.disconnect();
-      expect(document.body.style.overflow).toBe("");
-      expect(background.inert).toBe(false);
-      dispatchPanelTransition(panel(), "transitionend", "transform");
-      expect(panel().hidden).toBe(false); // no late hide after teardown
-    } finally {
-      spy.mockRestore();
-    }
+  it("disconnecting during the close transition drops the pending hide and gives the inert back", () => {
+    // Turbo can tear the controller down while the exit transition is running: the
+    // panel and overlay must not stay inert with nobody left to give that back, and
+    // the pending transitionend listener must go too (markup is left to Turbo, so no
+    // late mutation).
+    vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+    const root = document.querySelector("[data-controller='stimeo--drawer']") as HTMLElement;
+    trigger().click();
+    document.getElementById("close")?.click(); // close -> pending hide
+    expect(panel().hasAttribute("inert")).toBe(true);
+    expect(overlay().hasAttribute("inert")).toBe(true);
+    const controller = application.getControllerForElementAndIdentifier(root, "stimeo--drawer");
+    controller?.disconnect();
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(overlay().hasAttribute("inert")).toBe(false);
+    dispatchPanelTransition(panel(), "transitionend", "transform");
+    expect(panel().hidden).toBe(false); // no late hide after teardown
   });
 
   it("finishes modal cleanup when a closing panel target is replaced", async () => {
@@ -513,11 +511,12 @@ describe("DrawerController", () => {
       drawerController().close();
       expect(frames).toEqual([false]);
       expect(successor.hidden).toBe(false);
-      expect(document.body.style.overflow).toBe("hidden");
-      vi.advanceTimersByTime(250);
-      expect(successor.hidden).toBe(true);
+      expect(successor.hasAttribute("inert")).toBe(true);
       expect(document.body.style.overflow).toBe("");
       expect(document.activeElement).toBe(trigger());
+      vi.advanceTimersByTime(250);
+      expect(successor.hidden).toBe(true);
+      expect(successor.hasAttribute("inert")).toBe(false);
     },
   );
 
@@ -628,11 +627,9 @@ describe("DrawerController", () => {
     document.getElementById("close")?.click(); // exit transition pending
     const closing = panel();
     const cover = overlay();
-    const background = document.getElementById("background") as HTMLElement;
     const released = vi.spyOn(closing, "removeEventListener");
     expect(cover.hidden).toBe(false);
-    expect(background.inert).toBe(true);
-    expect(document.body.style.overflow).toBe("hidden");
+    expect(cover.hasAttribute("inert")).toBe(true);
     cover.setAttribute("data-state", "open");
 
     closing.remove();
@@ -644,8 +641,8 @@ describe("DrawerController", () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(cover.getAttribute("data-state")).toBe("closed");
     expect(cover.hidden).toBe(true);
-    expect(background.inert).toBe(false);
-    expect(document.body.style.overflow).toBe("");
+    expect(cover.hasAttribute("inert")).toBe(false);
+    expect(closing.hasAttribute("inert")).toBe(false);
   });
 
   it("moves the modal boundary and focus to the remaining overlay after a panel leaves", async () => {
@@ -1122,11 +1119,7 @@ describe("DrawerController", () => {
   it("announces the dialog role, name, and modal state when open", async () => {
     trigger().click();
     const phrases = await captureSpeech({ container: panel(), steps: 1 });
-    expect(phrases).toEqual([
-      "dialog, Settings, modal",
-      "dialog, Settings, modal",
-      "heading, Settings, level 2",
-    ]);
+    expect(phrases).toEqual(["dialog, Settings, modal", "heading, Settings, level 2"]);
   });
 
   // --- State events ---
@@ -1243,9 +1236,12 @@ describe("DrawerController", () => {
       // The deferred hide belongs to the close that was overtaken; applying it
       // would hide a drawer whose state says it is open.
       expect(panel().hidden).toBe(false);
+      // Nor does that close end the modal the handler opened again.
+      expect(document.body.style.overflow).toBe("hidden");
+      expect((document.getElementById("background") as HTMLElement).inert).toBe(true);
     });
 
-    it("releases the modal and schedules no hide when the close handler disconnects it", () => {
+    it("releases the modal and schedules no hide when the close handler disconnects it", async () => {
       vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
       vi.useFakeTimers();
       const instance = controller();
@@ -1257,6 +1253,7 @@ describe("DrawerController", () => {
       root().addEventListener("stimeo--drawer:close", () => instance.disconnect());
 
       instance.close();
+      await flushMicrotasks();
       expect(document.body.style.overflow).toBe("");
       expect((document.getElementById("background") as HTMLElement).inert).toBe(false);
       expect(document.activeElement).toBe(focused);
@@ -1382,10 +1379,11 @@ describe("DrawerController", () => {
       expect(document.body.style.overflow).toBe("hidden");
     });
 
-    it("leaves a drawer that was open at disconnect as it is on a close or a backdrop click", () => {
+    it("leaves a drawer that was open at disconnect as it is on a close or a backdrop click", async () => {
       trigger().click();
       const instance = controller();
       instance.disconnect();
+      await flushMicrotasks();
       capture.clear();
 
       for (const call of [
@@ -1405,6 +1403,36 @@ describe("DrawerController", () => {
       overlay().click();
       expect(shown(instance)).toEqual(["closed", true, "closed", true, false]);
       expect(capture.names()).toEqual(["close"]);
+    });
+
+    it.each([
+      ["close()", (instance: DrawerController) => instance.close()],
+      ["a backdrop click", () => overlay().click()],
+    ] as const)("keeps a nested dialog open on %s after disconnect", async (_, act) => {
+      const instance = controller();
+      trigger().click();
+      instance.disconnect();
+      await flushMicrotasks();
+      expect(document.body.style.overflow).toBe("");
+      panel().insertAdjacentHTML("beforeend", INNER_DIALOG);
+      application.register("stimeo--dialog", DialogController);
+      await tick();
+      const dialogEvents = captureStateEvents("stimeo--dialog", ["open", "close"], panel());
+      askToOpen();
+      expect(dialogEvents.names()).toEqual(["open"]);
+      dialogEvents.clear();
+      capture.clear();
+
+      act(instance);
+
+      expect(capture.seen).toEqual([]);
+      expect(dialogEvents.seen).toEqual([]);
+      expect(shown(instance)).toEqual(["open", false, "open", false, true]);
+      expect(query("#modal").hidden).toBe(false);
+      expect(document.activeElement).toBe(query("#ok"));
+      expect(query("#background").inert).toBe(true);
+      expect(document.body.style.overflow).toBe("hidden");
+      dialogEvents.stop();
     });
 
     it("owns no panel after disconnect, so a leaving one releases and adopts nothing", () => {
@@ -1510,12 +1538,12 @@ describe("DrawerController", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       expect(stateOf(moving)).toEqual(["closed", false, "right"]);
-      expect(document.body.style.overflow).toBe("hidden");
+      expect(moving.hasAttribute("inert")).toBe(true);
 
       vi.advanceTimersByTime(250);
 
       expect(moving.hidden).toBe(true);
-      expect(document.body.style.overflow).toBe("");
+      expect(moving.hasAttribute("inert")).toBe(false);
     });
 
     it("reports nothing while an open panel moves within the element", async () => {
@@ -1839,6 +1867,421 @@ describe("DrawerController", () => {
       expect(writes).toEqual([]);
     });
   });
+
+  it("puts focus on the panel when the overlay is pressed, and the click still closes", () => {
+    drawerController().open();
+    const events = captureStateEvents("stimeo--drawer");
+    const press = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+    overlay().dispatchEvent(press);
+
+    expect(press.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(panel());
+    expect(panel().getAttribute("tabindex")).toBe("-1");
+    expect(events.names()).toEqual([]);
+
+    overlay().click();
+
+    expect(events.reasons()).toEqual(["outside"]);
+    expect(panel().hidden).toBe(true);
+    expect(document.activeElement).toBe(trigger());
+    events.stop();
+  });
+
+  describe("the close transition", () => {
+    const inside = () => document.getElementById("inside") as HTMLButtonElement;
+    /** Opens the drawer and starts an exit transition that stays pending. */
+    const startClosing = () => {
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      drawerController().open();
+      drawerController().close();
+    };
+    /** Drops focus from the element that holds it to the page. */
+    const dropFocus = () => (document.activeElement as HTMLElement).blur();
+    /** The controller's element: the trigger, the overlay and whatever else the shell holds. */
+    const shell = () => trigger().parentElement as HTMLElement;
+    /** Whether the panel and the overlay are `inert`, in that order. */
+    const leaving = () => [panel(), overlay()].map((element) => element.hasAttribute("inert"));
+
+    it("takes no Tab once closing has started", () => {
+      startClosing();
+      const tab = keyEvent("Tab");
+      keyboardPress(trigger(), tab);
+
+      expect(tab.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("takes no press once closing has started", () => {
+      startClosing();
+      const press = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+      overlay().dispatchEvent(press);
+
+      expect(press.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(trigger());
+      expect(panel().hasAttribute("tabindex")).toBe(false);
+    });
+
+    it("takes back the tabindex kept on a panel that held focus once the exit ends", () => {
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      const drawer = drawerController();
+      drawer.open();
+      overlay().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+      // Nowhere to return focus to: the drawer was opened from the page and has no trigger.
+      trigger().remove();
+      drawer.close();
+      expect(document.activeElement).toBe(panel());
+      expect(panel().getAttribute("tabindex")).toBe("-1");
+
+      // An inert panel cannot keep focus; the page takes it.
+      dropFocus();
+      dispatchPanelTransition(panel(), "transitionend", "transform");
+
+      expect(panel().hidden).toBe(true);
+      expect(panel().hasAttribute("tabindex")).toBe(false);
+    });
+
+    it.each([
+      [
+        "stops being a target",
+        (kept: HTMLElement) => kept.removeAttribute("data-stimeo--drawer-target"),
+      ],
+      ["is replaced", (kept: HTMLElement, successor: HTMLElement) => kept.replaceWith(successor)],
+    ])(
+      "takes back the tabindex kept on a panel that %s during the exit",
+      async (_change, change) => {
+        const successor = panel().cloneNode(true) as HTMLElement;
+        vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+        const drawer = drawerController();
+        drawer.open();
+        overlay().dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, cancelable: true }),
+        );
+        // Nowhere to return focus to: the drawer was opened from the page and has no trigger.
+        trigger().remove();
+        drawer.close();
+        const kept = panel();
+        expect(document.activeElement).toBe(kept);
+        expect(kept.getAttribute("tabindex")).toBe("-1");
+
+        // An inert panel cannot keep focus; the page takes it.
+        dropFocus();
+        change(kept, successor);
+        await tick();
+
+        expect(kept.hasAttribute("tabindex")).toBe(false);
+      },
+    );
+
+    it("takes no Escape and reports nothing more while the exit is pending", () => {
+      startClosing();
+      const events = captureStateEvents("stimeo--drawer");
+      const escapeKey = keyEvent("Escape");
+      keyboardPress(document.activeElement as HTMLElement, escapeKey);
+      overlay().click();
+      drawerController().close();
+
+      expect(escapeKey.defaultPrevented).toBe(false);
+      expect(events.names()).toEqual([]);
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(panel().hidden).toBe(false);
+      events.stop();
+
+      dispatchPanelTransition(panel(), "transitionend", "transform");
+
+      expect(panel().hidden).toBe(true);
+    });
+
+    it("writes the leaving state back, inert included, after a morph to the server's markup", async () => {
+      startClosing();
+      // What a morph does: the server's markup comes back, without `inert` or any record.
+      for (const element of [panel(), overlay()]) {
+        dropInertAndRecords(element);
+        element.setAttribute("hidden", "");
+      }
+      shell().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+      await flushMicrotasks();
+
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect([panel().hidden, overlay().hidden]).toEqual([false, false]);
+      expect(leaving()).toEqual([true, true]);
+
+      dispatchPanelTransition(panel(), "transitionend", "transform");
+
+      expect([panel().hidden, overlay().hidden]).toEqual([true, true]);
+      expect(leaving()).toEqual([false, false]);
+    });
+
+    it("gives an overlay that stops being a target during the exit its inert back at once", async () => {
+      startClosing();
+      const former = overlay();
+      expect(former.hasAttribute("inert")).toBe(true);
+
+      former.removeAttribute("data-stimeo--drawer-target");
+      await tick();
+
+      expect(former.hasAttribute("inert")).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(true);
+    });
+
+    describe("beside another modal in the same shell", () => {
+      it("stays inert through the exit when the modal beneath closes first", () => {
+        const beneath = openUpperModal(shell());
+        startClosing();
+        keyboardPress(beneath.first, "Escape");
+
+        expect(beneath.escapes()).toBe(1);
+        expect(leaving()).toEqual([true, true]);
+
+        dispatchPanelTransition(panel(), "transitionend", "transform");
+
+        expect(panel().hidden).toBe(true);
+        expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+      });
+
+      it("stays inert through the exit when a modal opened above it closes first", () => {
+        vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+        drawerController().open();
+        const upper = openUpperModal(shell());
+        drawerController().close();
+        keyboardPress(upper.first, "Escape");
+
+        expect(upper.escapes()).toBe(1);
+        expect(leaving()).toEqual([true, true]);
+
+        dispatchPanelTransition(panel(), "transitionend", "transform");
+
+        expect(panel().hidden).toBe(true);
+        expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+      });
+
+      it("leaves no inert behind when a morph lands after the modal beneath has closed", async () => {
+        const beneath = openUpperModal(shell());
+        startClosing();
+        keyboardPress(beneath.first, "Escape");
+        for (const element of [panel(), overlay()]) dropInertAndRecords(element);
+        shell().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+        await flushMicrotasks();
+
+        expect(leaving()).toEqual([true, true]);
+
+        dispatchPanelTransition(panel(), "transitionend", "transform");
+
+        expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+        drawerController().open();
+        expect(document.activeElement).toBe(inside());
+      });
+
+      it.each(["beneath", "above"])(
+        "stays inert when a morph reaches the page before the shell first and the modal %s then closes",
+        async (position) => {
+          vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+          if (position === "above") drawerController().open();
+          const other = openUpperModal(shell());
+          if (position === "beneath") drawerController().open();
+          drawerController().close();
+          // Turbo reports the elements it rendered in document order: the traps hear of the
+          // paragraph before the shell, and repair, before the drawer hears of its own element.
+          for (const element of [panel(), overlay()]) dropInertAndRecords(element);
+          document
+            .getElementById("background")
+            ?.dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+          shell().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+          await flushMicrotasks();
+          expect(leaving()).toEqual([true, true]);
+
+          keyboardPress(other.first, "Escape");
+          expect(other.escapes()).toBe(1);
+          expect(leaving()).toEqual([true, true]);
+
+          dispatchPanelTransition(panel(), "transitionend", "transform");
+          expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+        },
+      );
+
+      it("stays background of a modal opened during the exit, through its end", () => {
+        startClosing();
+        const upper = openUpperModal(shell());
+
+        dispatchPanelTransition(panel(), "transitionend", "transform");
+
+        expect(overlay().hasAttribute("inert")).toBe(true);
+        expect(upper.operable()).toBe(true);
+
+        keyboardPress(upper.first, "Escape");
+
+        expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+      });
+    });
+
+    it("hands Escape to the modal beneath as soon as closing starts", () => {
+      const beneath = openUpperModal();
+      startClosing();
+
+      expect(document.activeElement).toBe(beneath.first);
+      keyboardPress(beneath.first, "Escape");
+
+      expect(beneath.escapes()).toBe(1);
+      expect(panel().hidden).toBe(false);
+    });
+
+    it("moves focus into the panel when a modal above closes with nowhere to return to before the exit starts", () => {
+      drawerController().open();
+      dropFocus();
+      const upper = openUpperModal();
+      keyboardPress(upper.first, "Escape");
+
+      expect(upper.escapes()).toBe(1);
+      expect(document.activeElement).toBe(inside());
+    });
+
+    it("hands its way back to a modal opened from it when it closes beneath that modal", () => {
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      trigger().focus();
+      drawerController().open();
+      const upper = openUpperModal();
+      drawerController().close();
+
+      expect(document.activeElement).toBe(upper.first);
+      expect(upper.operable()).toBe(true);
+
+      keyboardPress(upper.first, "Escape");
+
+      expect(upper.escapes()).toBe(1);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("takes no focus when a modal above closes with nowhere to return to", () => {
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      drawerController().open();
+      dropFocus();
+      const upper = openUpperModal();
+      drawerController().close();
+      keyboardPress(upper.first, "Escape");
+
+      expect(upper.escapes()).toBe(1);
+      expect(panel().contains(document.activeElement)).toBe(false);
+
+      dispatchPanelTransition(panel(), "transitionend", "transform");
+
+      expect(panel().contains(document.activeElement)).toBe(false);
+    });
+
+    it("opens again as any opening does: the inert is given back and focus moves inside", () => {
+      startClosing();
+      expect(panel().hasAttribute("inert")).toBe(true);
+      dropFocus();
+      drawerController().open();
+
+      expect(panel().hasAttribute("inert")).toBe(false);
+      expect(overlay().hasAttribute("inert")).toBe(false);
+      expect(document.activeElement).toBe(inside());
+      expect(document.body.style.overflow).toBe("hidden");
+      expect(trigger().closest("[inert]")).not.toBeNull();
+
+      dispatchPanelTransition(panel(), "transitionend", "transform");
+
+      expect(panel().hidden).toBe(false);
+    });
+
+    it("returns focus to where the drawer was opened from last, not to where it first opened", () => {
+      const origin = document.createElement("button");
+      document.body.prepend(origin);
+      origin.focus();
+      startClosing();
+      expect(document.activeElement).toBe(origin);
+
+      trigger().focus();
+      drawerController().open();
+      drawerController().close();
+
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("closes once when a focus listener closes the drawer it reopens", () => {
+      startClosing();
+      dropFocus();
+      const events = captureStateEvents("stimeo--drawer");
+      panel().addEventListener("focusin", () => drawerController().close(), { once: true });
+      drawerController().open();
+
+      expect(events.names()).toEqual(["open", "close"]);
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(panel().hidden).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(true);
+      expect(document.body.style.overflow).toBe("");
+      events.stop();
+
+      dispatchPanelTransition(panel(), "transitionend", "transform");
+
+      expect(panel().hidden).toBe(true);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("keeps the drawer open when the focus its closing returns opens it again", () => {
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      trigger().focus();
+      drawerController().open();
+      const events = captureStateEvents("stimeo--drawer");
+      trigger().addEventListener("focus", () => drawerController().open(), { once: true });
+      drawerController().close();
+
+      expect(events.names()).toEqual(["close", "open"]);
+      expect(panel().getAttribute("data-state")).toBe("open");
+      expect(panel().hidden).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(false);
+      expect(document.body.style.overflow).toBe("hidden");
+      events.stop();
+    });
+
+    it("opens above a modal that was opened over it before it closed", () => {
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      drawerController().open();
+      const upper = openUpperModal();
+      drawerController().close();
+      drawerController().open();
+
+      expect(document.activeElement).toBe(inside());
+      expect(upper.operable()).toBe(false);
+
+      keyboardPress(inside(), "Escape");
+
+      expect(upper.escapes()).toBe(0);
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(upper.operable()).toBe(true);
+      expect(document.activeElement).toBe(upper.first);
+    });
+
+    it("keeps an overlay that replaces the leaving one inert until the exit ends", async () => {
+      startClosing();
+      const leaving = overlay();
+      const successor = leaving.cloneNode(false) as HTMLElement;
+      successor.removeAttribute("inert");
+      leaving.before(successor);
+      await tick();
+
+      expect(overlay()).toBe(successor);
+      expect(successor.hidden).toBe(false);
+      expect(successor.hasAttribute("inert")).toBe(true);
+
+      dispatchPanelTransition(panel(), "transitionend", "transform");
+
+      expect(successor.hidden).toBe(true);
+      expect(successor.hasAttribute("inert")).toBe(false);
+    });
+
+    it("gives back the inert a copy of the page carries from an exit that was running", async () => {
+      startClosing();
+      expect(panel().hasAttribute("inert")).toBe(true);
+
+      application = await restoreFromCache(application, (restored) =>
+        restored.register("stimeo--drawer", DrawerController),
+      );
+
+      expect(panel().hidden).toBe(true);
+      expect(panel().hasAttribute("inert")).toBe(false);
+      expect(overlay().hasAttribute("inert")).toBe(false);
+    });
+  });
 });
 
 describe("DrawerController initial open and placement value", () => {
@@ -1907,6 +2350,33 @@ describe("DrawerController initial open and placement value", () => {
     await tick();
     expect(panel.getAttribute("data-state")).toBe("open");
     expect(document.body.style.overflow).toBe("hidden");
+  });
+
+  it("follows an open Value that a morph changes, once per change", async () => {
+    const page = (open: boolean) => {
+      const root = document.createElement("main");
+      root.innerHTML = `
+        <div id="host" data-controller="stimeo--drawer" data-stimeo--drawer-open-value="${open}">
+          <div id="overlay" data-stimeo--drawer-target="overlay">
+            <div id="panel" data-stimeo--drawer-target="panel" role="dialog" aria-label="Menu" hidden>
+              <button data-action="stimeo--drawer#close">Close</button></div></div></div>`;
+      return root;
+    };
+    document.body.replaceChildren(page(false));
+    application = Application.start();
+    application.register("stimeo--drawer", DrawerController);
+    await tick();
+    const main = query("main");
+    const panel = query("#panel");
+
+    morphElement(main, page(true));
+    await tick();
+    expect(panel.hidden).toBe(false);
+
+    query("button", panel).click();
+    morphElement(main, page(true));
+    await tick();
+    expect(panel.hidden).toBe(true);
   });
 
   it("opens on a fresh render whose panel the server wrote open (DOM wins over Value)", async () => {
@@ -2000,4 +2470,16 @@ describe("DrawerController initial open and placement value", () => {
     ) as HTMLElement;
     expect(panel.getAttribute("data-placement")).toBe("right");
   });
+});
+
+/** What DrawerController writes, or reads, while the token of one of its targets is briefly away. */
+describe("DrawerController with a target that is briefly not one", () => {
+  const open = (controller: gap.Actions) => void controller.open?.();
+  const close = (controller: gap.Actions) => void controller.close?.();
+
+  gap.describeTargetGap([
+    ...gap.gapCases("drawer", DrawerController, gap.modal("panel", "dialog"), "", {
+      trigger: gap.read(open, close),
+    }),
+  ]);
 });

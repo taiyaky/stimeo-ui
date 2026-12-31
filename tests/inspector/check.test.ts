@@ -289,6 +289,56 @@ describe("checkSource", () => {
         expect(diagnostic?.message).toContain("valid regular expressions");
       });
 
+      it.each([
+        ['{"high":"High"', "text that is not JSON"],
+        ["[]", "JSON that is not an object"],
+        ["null", "JSON that is not an object"],
+        ['{"high":true}', "a value that is not a string"],
+      ])("rejects a stimeo--meter stateLabels declaration of %s (%s)", (authored) => {
+        const diagnostic = checkSource(
+          `<div data-stimeo--meter-state-labels-value='${authored}'></div>`,
+          manifest,
+        ).find((candidate) => candidate.code === "invalid-value");
+
+        expect(diagnostic).toMatchObject({ severity: "error" });
+        expect(diagnostic?.message).toContain("a JSON object of strings");
+      });
+
+      it.each(['{"high":"High"}', "{}", "", "<%= labels.to_json %>"])(
+        "accepts a stimeo--meter stateLabels declaration of '%s'",
+        (authored) => {
+          expect(
+            codes(`<div data-stimeo--meter-state-labels-value='${authored}'></div>`),
+          ).not.toContain("invalid-value");
+        },
+      );
+
+      it.each([
+        ["stimeo--meter-state-labels", "{&quot;high&quot;:&quot;High&quot;}"],
+        ["stimeo--meter-state-labels", "{&#34;high&#34;:&#x22;It&#39;s &#x1F600; high&#x22;}"],
+        ["stimeo--input-mask-tokens", "{&quot;9&quot;:&quot;(?&lt;digit&gt;[0-9])&quot;}"],
+      ])("reads the escaped JSON of %s as the browser does: %s", (name, authored) => {
+        expect(codes(`<div data-${name}-value="${authored}"></div>`)).not.toContain(
+          "invalid-value",
+        );
+      });
+
+      it.each([
+        ["stimeo--meter-state-labels", "{&quot;high&quot;:true}"],
+        ["stimeo--meter-state-labels", "{&amp;quot;high&amp;quot;:&amp;quot;High&amp;quot;}"],
+        ["stimeo--meter-state-labels", "{&#0;&#x110000;}"],
+        ["stimeo--input-mask-tokens", "{&quot;9&quot;:&quot;[0-9&quot;}"],
+      ])("still rejects escaped JSON of %s that is broken once read: %s", (name, authored) => {
+        expect(codes(`<div data-${name}-value="${authored}"></div>`)).toContain("invalid-value");
+      });
+
+      it("reads a data hash string as written, since the helper escapes it on output", () => {
+        const hash = (json: string): string =>
+          `<%= tag.div data: { "stimeo--meter-state-labels-value": '${json}' } %>`;
+        expect(codes(hash('{"high":"High"}'))).not.toContain("invalid-value");
+        expect(codes(hash("{&quot;high&quot;:&quot;High&quot;}"))).toContain("invalid-value");
+      });
+
       it("checks a manifest that predates the syntax field instead of failing on it", () => {
         // An engine ships ahead of the library it checks, so it has to read a
         // manifest whose controllers carry no `valueSyntaxConstraints` at all.
@@ -333,9 +383,8 @@ describe("checkSource", () => {
       });
 
       it("words a plain JSON-object contract without the regex refinement", () => {
-        // The shipped rules declare `json-object` only with the regexp refinement, so the
-        // base contract — an object whose values are strings — is pinned against
-        // a manifest built for it.
+        // The same Value is read with and without the refinement, so only the
+        // refinement can account for the difference between the two verdicts.
         const host = manifest.controllers["stimeo--input-mask"] as NonNullable<
           (typeof manifest.controllers)[string]
         >;
@@ -906,7 +955,7 @@ describe("checkSource", () => {
       // template is the signal that the parts are now mandatory.
       const multiSelect = (template: string) => `
         <div data-controller="stimeo--multi-select">
-          <input role="combobox" aria-autocomplete="list"
+          <input role="combobox" aria-autocomplete="list" autocomplete="off"
                  data-stimeo--multi-select-target="input">
           <ul role="listbox" aria-label="Options" aria-multiselectable="true"
               data-stimeo--multi-select-target="list"></ul>
@@ -1258,6 +1307,394 @@ describe("checkSource", () => {
       });
     });
 
+    // A dialog has no Value that opens it, so markup in which nothing runs `open`
+    // shows a button that does nothing.
+    describe("an action nothing wires", () => {
+      const DIALOGS = [
+        ["stimeo--dialog", "dialog", "close"],
+        ["stimeo--alert-dialog", "alertdialog", "cancel"],
+      ] as const;
+
+      /** A complete dialog scope; `outside` stands beside the dialog and `inside` in it. */
+      const dialog = (
+        [identifier, role]: readonly [string, string, string],
+        { scope = "", outside = "", inside = "", own = "" } = {},
+      ) => `<div data-controller="${identifier}" ${scope}>
+          ${outside}
+          <div role="${role}" aria-modal="true" aria-label="Terms" hidden
+               data-${identifier}-target="dialog" ${own}>${inside}</div>
+        </div>`;
+      const unwired = (source: string, against: Manifest = manifest) =>
+        checkSource(source, against).filter((d) => d.code === "unwired-action");
+
+      it.each(DIALOGS)("warns when no element of %s runs open", (...kind) => {
+        const [identifier, , closes] = kind;
+        const expected = [
+          expect.objectContaining({
+            code: "unwired-action",
+            severity: "warning",
+            line: 1,
+            column: 1,
+            message: `Nothing in this scope wires "open" of "${identifier}".`,
+            suggestion: `Wire it to a button (data-action="click->${identifier}#open") or to an event on the scope element (data-action="cart:added@window->${identifier}#open"). When only a script opens the dialog, add data-stimeo-ignore="unwired-action" to the scope element.`,
+          }),
+        ];
+
+        expect(checkSource(dialog(kind), manifest)).toEqual(expected);
+        // Declaring the trigger names where focus returns; it opens nothing.
+        expect(
+          checkSource(
+            dialog(kind, {
+              outside: `<button type="button" data-${identifier}-target="trigger">Open</button>`,
+              inside: `<button type="button" data-action="click->${identifier}#${closes}">Close</button>`,
+            }),
+            manifest,
+          ),
+        ).toEqual(expected);
+      });
+
+      it.each(DIALOGS)("asks for no trigger where something else opens %s", (...kind) => {
+        const [identifier] = kind;
+        for (const source of [
+          dialog(kind, { scope: `data-action="cart:added@window->${identifier}#open"` }),
+          dialog(kind, { own: `data-action="cart:added@window->${identifier}#open"` }),
+          dialog(kind, {
+            outside: `<button type="button" data-action="click->${identifier}#open">Open</button>`,
+          }),
+          dialog(kind, {
+            outside: `<%= button_tag "Open", data: { action: "click->${identifier}#open" } %>`,
+          }),
+          dialog(kind, {
+            outside: `<button type="button" data-action="<%= track %> click->${identifier}#open">Open</button>`,
+          }),
+          // The way a Rails helper writes the arrow into the page.
+          dialog(kind, {
+            outside: `<button type="button" data-action="click-&gt;${identifier}#open">Open</button>`,
+          }),
+        ]) {
+          expect(checkSource(source, manifest), source).toEqual([]);
+        }
+      });
+
+      it("judges each scope on the wiring it owns", () => {
+        const kind = DIALOGS[0];
+        const opener = `<button type="button" data-action="click->stimeo--dialog#open">Open</button>`;
+        const nested = `${opener}\n${dialog(kind)}`;
+
+        // The nested scope is on the third line, and the button belongs to the outer one.
+        expect(unwired(dialog(kind, { outside: nested })).map((d) => d.line)).toEqual([3]);
+        // The other way round, the inner button opens the inner dialog alone.
+        expect(
+          unwired(dialog(kind, { outside: dialog(kind, { outside: opener }) })).map((d) => d.line),
+        ).toEqual([1]);
+        // Outside every scope the button opens nothing.
+        expect(unwired(`${opener}${dialog(kind)}`)).toHaveLength(1);
+      });
+
+      it.each([
+        ["a generated action", `<button type="button" data-action="<%= opener %>">Open</button>`],
+        ["a helper with a computed data option", `<%= button_tag "Open", data: opener %>`],
+        [
+          "attributes a tag is given at runtime",
+          `<button type="button" <%= opener %>>Open</button>`,
+        ],
+        [
+          "attributes a helper writes into a tag",
+          `<button <%= tag.attributes(data: { action: "click->stimeo--dialog#open" }) %>>Open</button>`,
+        ],
+        ["a partial", `<%= render "opener" %>`],
+        ["a yield", `<p><%= yield %></p>`],
+        ["a helper that names no data option", `<%= button_tag "Open", opener %>`],
+        ["a variable", `<%= opener %>`],
+        ["a raw output", `<%== opener %>`],
+        ["a block helper", `<%= opener do %>Open<% end %>`],
+        [
+          "a partial inside a rendered container",
+          `<%= tag.div data: { x: 1 } do %><%= render "a" %><% end %>`,
+        ],
+        [
+          "a string of attributes",
+          `<button type="button" <%= 'data-action="click->stimeo--dialog#open"'.html_safe %>>Open</button>`,
+        ],
+        [
+          "a string of attributes with a modifier",
+          `<button type="button" <%= "data-action=click->stimeo--dialog#open" if admin? %>>Open</button>`,
+        ],
+        ["a partial given a data option", `<%= render "opener", data: { testid: "x" } %>`],
+        [
+          "a component given a data option",
+          `<%= render ButtonComponent.new(label: "Open", data: { testid: "x" }) %>`,
+        ],
+        ["a yield given a data option", `<%= yield :opener, data: { testid: "x" } %>`],
+        ["a partial a helper wraps", `<%= tag.p render("opener"), data: { testid: "x" } %>`],
+        ["a translation that holds markup", `<p><%= t(".intro_html") %></p>`],
+        ["a string written unescaped", `<%== "<button>Open</button>" %>`],
+        ["a frame that fetches its content", `<turbo-frame id="a" src="/opener"></turbo-frame>`],
+        [
+          "a frame with a generated address",
+          `<p><turbo-frame id="a" src="<%= opener_path %>"></turbo-frame></p>`,
+        ],
+        [
+          "a rendered frame that fetches its content",
+          `<%= turbo_frame_tag "a", src: opener_path, data: { testid: "x" } %>`,
+        ],
+        [
+          "a frame that fetches its content on sight",
+          `<turbo-frame id="a" data-controller="stimeo--lazy-frame"
+                        data-stimeo--lazy-frame-url-value="/opener"></turbo-frame>`,
+        ],
+        [
+          "a rendered frame that fetches its content on sight",
+          `<%= turbo_frame_tag "a", data: { controller: "stimeo--lazy-frame",
+                                             "stimeo--lazy-frame-url-value": opener_path } %>`,
+        ],
+      ])("stays silent when %s may hold the wiring", (_, outside) => {
+        expect(unwired(dialog(DIALOGS[0], { outside }))).toEqual([]);
+      });
+
+      it("stays silent when the scope or dialog element's own attributes are unread", () => {
+        const [identifier] = DIALOGS[0];
+        for (const source of [
+          dialog(DIALOGS[0], { scope: "<%= attrs %>" }),
+          dialog(DIALOGS[0], { scope: 'data-action="<%= wiring %>"' }),
+          dialog(DIALOGS[0], { own: "<%= attrs %>" }),
+          dialog(DIALOGS[0], { own: 'data-action="<%= wiring %>"' }),
+          `<%= tag.div data: { controller: "${identifier}", **wiring } do %>
+             <div role="dialog" aria-modal="true" aria-label="Terms" hidden
+                  data-${identifier}-target="dialog"></div>
+           <% end %>`,
+        ]) {
+          expect(unwired(source), source).toEqual([]);
+        }
+      });
+
+      it.each([
+        ["text the page translates", `<p><%= t(".intro") %></p>`],
+        ["text with a modifier", `<p><%= t ".intro" if intro %></p>`],
+        ["a string", `<p><%= "Total: #{total}" %></p>`],
+        [
+          "a formatted value",
+          `<p><%= l(due, format: :short) %> <%= number_to_currency(total) %></p>`,
+        ],
+        [
+          "a counted or relative phrase",
+          `<p><%= pluralize(n, "day") %> <%= time_ago_in_words(at) %></p>`,
+        ],
+        ["a tag that renders nothing", `<% if open %><p>Hi</p><% end %><%# render "opener" %>`],
+        ["a generated value of another attribute", `<p class="<%= tone %>" id=<%= id %>>Hi</p>`],
+        ["a string among the attributes", `<p <%= "hidden" if closed %>>Hi</p>`],
+        ["a helper with a data option", `<%= link_to "Render", path, data: { turbo: false } %>`],
+        ["a frame that holds what the file shows", `<turbo-frame id="a"><p>Hi</p></turbo-frame>`],
+        [
+          "a rendered frame that holds what the file shows",
+          `<%= turbo_frame_tag "a", data: { testid: "x" } %>`,
+        ],
+        ["an image", `<img src="/a.png" alt="">`],
+        ["a partial in a comment", `<!-- <%= render "opener" %> -->`],
+        ["output in a script", `<script>var a = <%= render "opener" %></script>`],
+      ])("still warns beside %s", (_, outside) => {
+        expect(unwired(dialog(DIALOGS[0], { outside }))).toHaveLength(1);
+      });
+
+      it.each([
+        ["a form", `<%= form_with model: @card do |f| %><%= f.text_field :name %><% end %>`],
+        ["a partial", `<div><%= render "body" %></div>`],
+        ["a partial given a data option", `<%= render "body", data: { testid: "x" } %>`],
+        ["a frame that fetches its content", `<turbo-frame id="a" src="/body"></turbo-frame>`],
+        ["a helper with a computed data option", `<%= f.text_field :name, data: field %>`],
+        ["a generated action", `<button type="button" data-action="<%= close %>">Close</button>`],
+        ["attributes given at runtime", `<button type="button" <%= attrs %>>Close</button>`],
+      ])(
+        "still warns when %s stands inside the dialog, which nobody can reach yet",
+        (_, inside) => {
+          expect(unwired(dialog(DIALOGS[0], { inside }))).toHaveLength(1);
+        },
+      );
+
+      it("is not hidden by unread markup that another scope or no scope owns", () => {
+        expect(unwired(`<%= render "header" %>${dialog(DIALOGS[0])}`)).toHaveLength(1);
+        const wiredNested = dialog(DIALOGS[0], {
+          outside: `<button type="button" data-action="click->stimeo--dialog#open">Open</button>
+                    <%= render "more" %>`,
+        });
+        expect(unwired(dialog(DIALOGS[0], { outside: wiredNested }))).toHaveLength(1);
+      });
+
+      it("can be ignored where a script opens the dialog", () => {
+        expect(
+          unwired(dialog(DIALOGS[0], { scope: 'data-stimeo-ignore="unwired-action"' })),
+        ).toEqual([]);
+      });
+
+      it("skips a manifest that carries no such rules", () => {
+        const { expectedActions: _omitted, ...entry } = manifest.controllers[
+          "stimeo--dialog"
+        ] as Manifest["controllers"][string];
+        const older = {
+          ...manifest,
+          controllers: { ...manifest.controllers, "stimeo--dialog": entry },
+        };
+        expect(unwired(dialog(DIALOGS[0]))).toHaveLength(1);
+        expect(unwired(dialog(DIALOGS[0]), older)).toEqual([]);
+      });
+    });
+
+    // A press inside a notice is not activity, so a button there leaves the notice
+    // standing unless something in the scope answers it.
+    describe("a notice whose button answers nothing", () => {
+      /** An idle scope whose `target` notice holds `held`; `outside` stands beside it. */
+      const idle = (held: string, { target = "prompt", scope = "", outside = "", own = "" } = {}) =>
+        `<div data-controller="stimeo--idle" ${scope}>
+          <div data-stimeo--idle-target="${target}" hidden ${own}>${held}</div>
+          ${outside}
+        </div>`;
+      const STAY = `<button type="button" data-action="click->session#keep">Stay</button>`;
+      const unwired = (source: string) =>
+        checkSource(source, manifest).filter((d) => d.code === "unwired-action");
+
+      it.each(["prompt", "idle"])("warns at the first button of the %s notice", (target) => {
+        const source = idle(`\n<p>Soon.</p>\n  ${STAY}\n${STAY}`, { target });
+
+        expect(checkSource(source, manifest)).toEqual([
+          expect.objectContaining({
+            code: "unwired-action",
+            severity: "warning",
+            line: 4,
+            column: 3,
+            message: `The "${target}" target of "stimeo--idle" holds a button, and nothing in this scope wires "resume".`,
+            suggestion:
+              'A press inside the notice is not activity, so it leaves the notice standing. Wire the button that answers it (data-action="click->stimeo--idle#resume"). When the button does something else, add data-stimeo-ignore="unwired-action" to it.',
+          }),
+        ]);
+      });
+
+      it.each([
+        ["a button", `<button type="button">Stay</button>`],
+        ["a button whose type is in capitals", `<form><button type="BUTTON">Stay</button></form>`],
+        ["a reset button in a form", `<form><button type="reset">Stay</button></form>`],
+        ["a button without a type outside a form", `<button>Stay</button>`],
+        ["a button of an unknown type outside a form", `<button type="x">Stay</button>`],
+        ["an input button", `<input type="button" value="Stay">`],
+        ["a reset input", `<input type="reset" value="Stay">`],
+        ["a submit input outside a form", `<input type="submit" value="Stay">`],
+        ["an image input outside a form", `<input type="image" alt="Stay" src="a.png">`],
+        ["an element with the button role", `<div role="button" tabindex="0">Stay</div>`],
+        ["a link without a destination", `<a role="button" tabindex="0">Stay</a>`],
+        ["a button deeper in the notice", `<p><span>${STAY}</span></p>`],
+        [
+          "a button the page fills in",
+          `<button type="button" id="<%= id %>"><%= t(".stay") %></button>`,
+        ],
+      ])("counts %s", (_, held) => {
+        expect(unwired(idle(held))).toHaveLength(1);
+      });
+
+      it.each([
+        ["no control", `<p>Soon.</p>`],
+        ["a link", `<a href="/session">Sign in</a>`],
+        ["a link with the button role", `<a href="/session" role="button">Sign in</a>`],
+        ["a text field", `<input type="text" aria-label="Name"><input aria-label="Name">`],
+        ["a checkbox", `<input type="checkbox" aria-label="Later">`],
+        ["a submit button in a form", `<form action="/s"><p><button>Sign in</button></p></form>`],
+        ["a submit input in a form", `<form action="/s"><input type="submit"></form>`],
+        ["a submit button that names its form", `<button form="sign-in">Sign in</button>`],
+        ["an element whose role is generated", `<div role="<%= role %>">Stay</div>`],
+        ["a button whose type is generated", `<button type="<%= type %>">Stay</button>`],
+        ["another role", `<div role="status">Stay</div>`],
+      ])("does not count %s", (_, held) => {
+        expect(unwired(idle(held))).toEqual([]);
+      });
+
+      it("counts a notice that is a button itself", () => {
+        expect(
+          unwired(
+            `<div data-controller="stimeo--idle"><button type="button" data-stimeo--idle-target="prompt" hidden>Tap to go on</button></div>`,
+          ),
+        ).toHaveLength(1);
+      });
+
+      it("does not tell a submit button from another where the form may be out of sight", () => {
+        const button = `<button>Sign in</button>`;
+        for (const around of [
+          `<%= form_with url: "/s" do %>${idle(button)}<% end %>`,
+          `<%= form_with url: "/s", data: { turbo: false } do %>${idle(button)}<% end %>`,
+        ]) {
+          expect(unwired(around), around).toEqual([]);
+          // A button that never submits is one wherever it stands.
+          expect(unwired(around.replace("<button>", `<button type="button">`))).toHaveLength(1);
+        }
+      });
+
+      it("looks only at the notices of its own scope", () => {
+        // Outside the notices a button is the page's own.
+        expect(unwired(idle(`<p>Soon.</p>`, { outside: STAY }))).toEqual([]);
+        expect(unwired(idle(`<p>Soon.</p>`, { target: "fallback", outside: STAY }))).toEqual([]);
+        // A button in a nested scope answers to that scope.
+        const inner = `<div data-controller="stimeo--idle">${STAY}</div>`;
+        expect(unwired(idle(inner))).toEqual([]);
+      });
+
+      it("accepts resume wherever the scope wires it", () => {
+        const resume = "stimeo--idle#resume";
+        for (const source of [
+          idle(`<button type="button" data-action="click->${resume}">Stay</button>`),
+          idle(STAY, { scope: `data-action="stimeo--alert-dialog:cancel->${resume}"` }),
+          idle(STAY, { own: `data-action="click->${resume}"` }),
+          idle(STAY, {
+            outside: `<button type="button" data-action="click->${resume}">x</button>`,
+          }),
+        ]) {
+          expect(checkSource(source, manifest), source).toEqual([]);
+        }
+        // An outer scope's own wiring answers the outer notice alone.
+        const nested = idle(STAY);
+        expect(
+          unwired(
+            `<div data-controller="stimeo--idle"><button type="button" data-action="click->${resume}">x</button>\n${nested}</div>`,
+          ),
+        ).toHaveLength(1);
+      });
+
+      it.each([
+        ["a generated action", `<button type="button" data-action="<%= stay %>">Stay</button>`],
+        ["attributes given at runtime", `<button type="button" <%= stay %>>Stay</button>`],
+        ["a helper with a computed data option", `${STAY}<%= button_tag "x", data: stay %>`],
+        ["a partial", `${STAY}<%= render "answer" %>`],
+        ["a partial deeper in the notice", `${STAY}<p><%= render "answer" %></p>`],
+        ["a partial given a data option", `${STAY}<%= render "answer", data: { testid: "x" } %>`],
+        ["a frame that fetches its content", `${STAY}<turbo-frame id="a" src="/a"></turbo-frame>`],
+      ])("stays silent when %s in the notice may hold the wiring", (_, held) => {
+        expect(unwired(idle(held))).toEqual([]);
+      });
+
+      it("stays silent when attributes elsewhere in the scope may hold the wiring", () => {
+        for (const source of [
+          idle(STAY, { scope: "<%= attrs %>" }),
+          idle(STAY, { scope: 'data-action="<%= wiring %>"' }),
+          idle(STAY, { outside: `<p data-action="<%= wiring %>">x</p>` }),
+          idle(STAY, { outside: `<%= tag.p data: wiring %>` }),
+        ]) {
+          expect(unwired(source), source).toEqual([]);
+        }
+      });
+
+      it("still warns beside a page the layout yields", () => {
+        // On `<body>` the scope holds every view, and none of them is the notice.
+        expect(
+          unwired(idle(STAY, { outside: `<%= render "header" %><main><%= yield %></main>` })),
+        ).toHaveLength(1);
+        expect(
+          unwired(idle(STAY, { outside: `<turbo-frame id="a" src="/a"></turbo-frame>` })),
+        ).toHaveLength(1);
+      });
+
+      it("moves on to the next button when the first is ignored", () => {
+        const signOut = `<button type="button" data-stimeo-ignore="unwired-action">Sign out</button>`;
+        expect(unwired(idle(signOut))).toEqual([]);
+        expect(unwired(idle(`${signOut}\n${STAY}`)).map((d) => d.line)).toEqual([3]);
+      });
+    });
+
     describe("required actions", () => {
       const separator = (attributes: string, content = "") => `
         <div data-controller="stimeo--separator" ${attributes}>${content}</div>`;
@@ -1318,6 +1755,29 @@ describe("checkSource", () => {
             ),
           ),
         ).not.toContain("missing-required-action");
+      });
+
+      it("leaves an action undecided on a tag whose attributes are generated", () => {
+        const focusable = (attributes: string) =>
+          codes(
+            separator(
+              `data-stimeo--separator-focusable-value="true" aria-controls="pane" ${attributes}`,
+            ),
+          );
+        expect(focusable("<%= attrs %>")).not.toContain("missing-required-action");
+        expect(focusable('<%= "hidden" if closed %>')).toContain("missing-required-action");
+        // A helper that splats a hash may be handed the action in it.
+        const helper = (options: string) =>
+          codes(
+            `<%= tag.div data: { controller: "stimeo--separator", ` +
+              `"stimeo--separator-focusable-value": "true"${options} } %>`,
+          );
+        expect(helper("")).toContain("missing-required-action");
+        expect(helper(", **attrs")).not.toContain("missing-required-action");
+        // An action list that is written down is judged whatever stands beside it.
+        expect(focusable('data-action="click->x#y" <%= attrs %>')).toContain(
+          "missing-required-action",
+        );
       });
 
       it("decodes the focusable condition exactly as Stimulus does", () => {
@@ -1458,6 +1918,12 @@ describe("checkSource", () => {
         source: `<span
         data-stimeo--menu-target="menu" data-controller="<%= kind %>"></span>`,
       },
+      {
+        host: "an HTML ancestor with generated attributes",
+        source: `<div class="field" <%= attrs %>>
+  <span data-stimeo--menu-target="menu"></span>
+</div>`,
+      },
     ])("warns when a generated host may own a target ($host)", ({ source }) => {
       const unplaced = only(source, "orphan-target");
       expect(unplaced).toMatchObject({
@@ -1468,6 +1934,49 @@ describe("checkSource", () => {
         suggestion:
           "Generated attributes on the target element or an ancestor may declare the controller at runtime.",
       });
+    });
+
+    it.each([
+      ["words that set no value", '<%= "hidden" if closed %>'],
+      ["a written controller list", 'data-controller="x" <%= attrs %>'],
+    ])("fails an orphan target below a tag with %s", (_label, attributes) => {
+      const orphan = only(
+        `<div ${attributes}><span data-stimeo--menu-target="menu"></span></div>`,
+        "orphan-target",
+      );
+      expect(orphan?.severity).toBe("error");
+    });
+
+    it("lets generated attributes hide a target of the scope around them, not of their own", () => {
+      const missing = (source: string) => only(source, "missing-required-target")?.severity;
+      const field = 'data-controller="stimeo--form-field"';
+      expect(missing(`<div ${field}><input <%= attrs %>></div>`)).toBe("warning");
+      expect(missing(`<div ${field} <%= attrs %>><input></div>`)).toBe("error");
+    });
+
+    it.each([
+      ["attributes", '<p data-stimeo--form-field-target="error" <%= attrs %>></p>', "error"],
+      [
+        "a data: hash",
+        '<%= tag.p data: { "stimeo--form-field-target": "error" }, **attrs %>',
+        "error",
+      ],
+      [
+        "a data: hash that a later value may replace",
+        '<%= tag.p data: { "stimeo--form-field-target": "error", **defaults } %>',
+        "warning",
+      ],
+      [
+        "attributes of another controller",
+        '<p data-stimeo--menu-target="menu" <%= attrs %>></p>',
+        "warning",
+      ],
+    ])("reads the one target an element declares, written as %s", (_label, element, severity) => {
+      const missing = checkSource(
+        `<div data-controller="stimeo--menu stimeo--form-field">${element}</div>`,
+        manifest,
+      ).find((d) => d.code === "missing-required-target" && d.message.includes("form-field"));
+      expect(missing?.severity).toBe(severity);
     });
 
     it("hints at a missing required target only when part of the scope is unreadable", () => {
@@ -1490,7 +1999,7 @@ describe("checkSource", () => {
       expect(hidden).toMatchObject({
         severity: "warning",
         suggestion:
-          "Part of this scope is rendered by a helper or a non-literal data: hash, so the target may exist at runtime.",
+          "Part of this scope is rendered by a helper, a non-literal data: hash or generated attributes, so the target may exist at runtime.",
       });
     });
 
@@ -1850,7 +2359,7 @@ describe("checkSource", () => {
 
       const multiSelect = `
         <div data-controller="stimeo--multi-select">
-          <input role="combobox" aria-autocomplete="list"
+          <input role="combobox" aria-autocomplete="list" autocomplete="off"
                  data-stimeo--multi-select-target="input">
           <ul role="listbox" aria-label="Options" aria-multiselectable="true"
               data-stimeo--multi-select-target="list"></ul>
@@ -2242,6 +2751,20 @@ describe("checkSource", () => {
         ).toEqual([]);
       });
 
+      it("leaves reach undecided on a tag whose attributes are generated", () => {
+        const thumb = (attributes: string) =>
+          codes(
+            slider(
+              `<div role="slider" aria-label="Volume" data-stimeo--slider-target="thumb" ${attributes}></div>`,
+            ),
+          );
+        expect(thumb("<%= attrs %>")).not.toContain("keyboard-inaccessible");
+        expect(thumb('<%= "hidden" if closed %>')).toContain("keyboard-inaccessible");
+        expect(thumb('tabindex="<%= index %>"')).not.toContain("keyboard-inaccessible");
+        // A tabindex that is written down is judged whatever stands beside it.
+        expect(thumb('tabindex="-1" <%= attrs %>')).toContain("keyboard-inaccessible");
+      });
+
       it("flags a Tab-stop target that is removed from the Tab order (tabindex=-1)", () => {
         // reach:"tab" — the slider thumb is a steady Tab stop, so tabindex="-1"
         // strands it out of the Tab order and must be caught (a presence-only
@@ -2483,6 +3006,184 @@ describe("checkSource", () => {
       });
     });
 
+    // `active` reports activity, and a press inside a dialog is activity from its first
+    // event on: closing the dialog on `active` takes it away in the middle of the press.
+    describe("an event that closes the dialog its own press comes from", () => {
+      const ACTIVE = "stimeo--idle:active";
+      /** An idle scope with `values`, holding a dialog-like scope that carries `action`. */
+      const page = (action: string, values = "", receiver = "stimeo--dialog") =>
+        `<div data-controller="stimeo--idle ${receiver}" ${values}\n data-action="${action}"></div>`;
+      const conflicts = (source: string, against: Manifest = manifest) =>
+        checkSource(source, against).filter((d) => d.code === "composition-mismatch");
+      const OFF = 'data-stimeo--idle-resume-on-activity-value="false"';
+
+      it.each([
+        ["stimeo--dialog", "close"],
+        ["stimeo--alert-dialog", "cancel"],
+        ["stimeo--alert-dialog", "confirm"],
+        ["stimeo--confirm", "cancel"],
+        ["stimeo--confirm", "confirm"],
+        ["stimeo--drawer", "close"],
+        ["stimeo--sidebar", "close"],
+        ["stimeo--command-palette", "close"],
+      ])("warns when active runs %s#%s", (receiver, method) => {
+        const source = page(`${ACTIVE}->${receiver}#${method}`, "", receiver);
+
+        expect(conflicts(source)).toEqual([
+          expect.objectContaining({
+            severity: "warning",
+            line: 2,
+            column: 2,
+            message: `"${ACTIVE}" runs "${method}" of "${receiver}" while "resumeOnActivity" of "stimeo--idle" is "true".`,
+            suggestion:
+              'A press inside the dialog is activity from its first event on, so the dialog closes before the press completes. Set data-stimeo--idle-resume-on-activity-value="false" and wire what the dialog dispatches when it is answered to resume (for example, stimeo--alert-dialog:cancel->stimeo--idle#resume:self).',
+          }),
+        ]);
+        // No machine fix: turning the value off alone leaves a notice nothing ends.
+        expect(conflicts(source)[0]?.fix).toBeUndefined();
+        expect(conflicts(page(`${ACTIVE}->${receiver}#${method}`, OFF, receiver))).toEqual([]);
+      });
+
+      it("reads the value as Stimulus does", () => {
+        const on = (value: string) =>
+          conflicts(
+            page(
+              `${ACTIVE}->stimeo--dialog#close`,
+              `data-stimeo--idle-resume-on-activity-value="${value}"`,
+            ),
+          );
+
+        for (const value of ["true", "", "no"]) expect(on(value), value).toHaveLength(1);
+        for (const value of ["false", "&#102;alse", "0", "<%= resume %>"])
+          expect(on(value), value).toEqual([]);
+      });
+
+      it("concerns no other event, action or component", () => {
+        for (const [action, receiver] of [
+          ["stimeo--idle:prompt->stimeo--dialog#close", "stimeo--dialog"],
+          ["stimeo--idle:idle->stimeo--dialog#close", "stimeo--dialog"],
+          ["click->stimeo--dialog#close", "stimeo--dialog"],
+          [`${ACTIVE}->stimeo--dialog#open`, "stimeo--dialog"],
+          [`${ACTIVE}->stimeo--menu#close`, "stimeo--menu"],
+        ] as const) {
+          expect(conflicts(page(action, "", receiver)), action).toEqual([]);
+        }
+      });
+
+      it.each([
+        ["no list", "", 1],
+        ["an empty attribute", `data-stimeo--idle-events-value=""`, 1],
+        ["a list that is not JSON", `data-stimeo--idle-events-value="keydown"`, 1],
+        ["a list that is no array", `data-stimeo--idle-events-value="{}"`, 1],
+        ["a key press", `data-stimeo--idle-events-value='["scroll","keydown"]'`, 1],
+        ["a mouse press", `data-stimeo--idle-events-value='["mousedown"]'`, 1],
+        ["a touch", `data-stimeo--idle-events-value='["touchstart"]'`, 1],
+        ["a pointer press", `data-stimeo--idle-events-value='["pointerdown"]'`, 1],
+        ["nothing", `data-stimeo--idle-events-value="[]"`, 0],
+        ["only what starts no press", `data-stimeo--idle-events-value='["scroll","click"]'`, 0],
+        ["a generated list", `data-stimeo--idle-events-value="<%= events %>"`, 0],
+        // The way a Rails helper writes a list into the page.
+        [
+          "a key press, escaped",
+          `data-stimeo--idle-events-value="[&quot;scroll&quot;,&quot;keydown&quot;]"`,
+          1,
+        ],
+        [
+          "only what starts no press, escaped",
+          `data-stimeo--idle-events-value="[&quot;scroll&quot;]"`,
+          0,
+        ],
+      ])("judges the watched events when they declare %s", (_, values, count) => {
+        expect(conflicts(page(`${ACTIVE}->stimeo--dialog#close`, values))).toHaveLength(count);
+      });
+
+      describe("reach", () => {
+        const idle = (inner = "", values = "") =>
+          `<div data-controller="stimeo--idle" ${values}>${inner}</div>`;
+        const dialog = (event: string, inner = "", options = "") =>
+          `<div data-controller="stimeo--dialog" data-action="${event}->stimeo--dialog#close${options}">${inner}</div>`;
+
+        it("follows the event up from the detector", () => {
+          expect(conflicts(dialog(ACTIVE, idle()))).toHaveLength(1);
+          expect(conflicts(dialog(ACTIVE, `<p>${idle()}</p>`))).toHaveLength(1);
+          // An event travels up, not down or across.
+          expect(conflicts(idle(dialog(ACTIVE)))).toEqual([]);
+          expect(conflicts(idle() + dialog(ACTIVE))).toEqual([]);
+        });
+
+        it("covers the whole file for a listener on the window or the document", () => {
+          for (const target of ["window", "document"]) {
+            expect(conflicts(idle(dialog(`${ACTIVE}@${target}`))), target).toHaveLength(1);
+            expect(conflicts(idle() + dialog(`${ACTIVE}@${target}`)), target).toHaveLength(1);
+          }
+          // Without a detector in the file nothing says how it is set up.
+          expect(conflicts(dialog(`${ACTIVE}@window`))).toEqual([]);
+        });
+
+        it("keeps a listener with :self to the detector on its own element", () => {
+          expect(conflicts(page(`${ACTIVE}->stimeo--dialog#close:self`))).toHaveLength(1);
+          expect(conflicts(dialog(ACTIVE, idle(), ":self"))).toEqual([]);
+          expect(conflicts(idle() + dialog(`${ACTIVE}@window`, "", ":self"))).toEqual([]);
+        });
+
+        it("reports one wiring once, when any detector it hears is a conflict", () => {
+          const action = `${ACTIVE}@window`;
+          expect(conflicts(idle() + idle() + dialog(action))).toHaveLength(1);
+          expect(conflicts(idle("", OFF) + idle() + dialog(action))).toHaveLength(1);
+          expect(conflicts(idle("", OFF) + idle("", OFF) + dialog(action))).toEqual([]);
+          expect(conflicts(idle() + dialog(action) + dialog(action))).toHaveLength(2);
+        });
+
+        it("leaves out a dialog that stands inside the notice", () => {
+          // A press there comes from inside a notice, which is not activity.
+          for (const target of ["prompt", "idle"]) {
+            const notice = `<div data-stimeo--idle-target="${target}">${dialog(`${ACTIVE}@window`)}</div>`;
+            expect(conflicts(idle(notice)), target).toEqual([]);
+          }
+          const beside = `<div data-stimeo--idle-target="prompt"></div>${dialog(`${ACTIVE}@window`)}`;
+          expect(conflicts(idle(beside))).toHaveLength(1);
+          const fallback = `<div data-stimeo--idle-target="fallback">${dialog(`${ACTIVE}@window`)}</div>`;
+          expect(conflicts(idle(fallback))).toHaveLength(1);
+        });
+      });
+
+      it("stays silent where the detector or the wiring cannot be read", () => {
+        const action = `${ACTIVE}->stimeo--dialog#close`;
+        for (const source of [
+          page(action, "<%= attrs %>"),
+          page(action, `<%= 'data-stimeo--idle-resume-on-activity-value="false"'.html_safe %>`),
+          page(`${action}<%= options %>`),
+          `<%= tag.div data: { controller: "stimeo--idle stimeo--dialog", action: "${action}", **more } %>`,
+        ]) {
+          expect(conflicts(source), source).toEqual([]);
+        }
+        expect(
+          conflicts(
+            `<%= tag.div data: { controller: "stimeo--idle stimeo--dialog", action: "${action}" } %>`,
+          ),
+        ).toHaveLength(1);
+      });
+
+      it("can be ignored on the element that carries the wiring", () => {
+        expect(
+          conflicts(
+            page(`${ACTIVE}->stimeo--dialog#close`, 'data-stimeo-ignore="composition-mismatch"'),
+          ),
+        ).toEqual([]);
+      });
+
+      it("skips a manifest that carries no such rules", () => {
+        const { eventConflicts: _omitted, ...entry } = manifest.controllers[
+          "stimeo--idle"
+        ] as Manifest["controllers"][string];
+        const older = {
+          ...manifest,
+          controllers: { ...manifest.controllers, "stimeo--idle": entry },
+        };
+        expect(conflicts(page(`${ACTIVE}->stimeo--dialog#close`), older)).toEqual([]);
+      });
+    });
+
     describe("cross-controller composition values", () => {
       // Sortable's documented composition:
       // roving on the list keeps the handles one Tab stop, pointer-drag on
@@ -2714,6 +3415,13 @@ describe("checkSource", () => {
         );
       });
 
+      it("leaves the companion undecided on a tag whose attributes are generated", () => {
+        expect(codes(overflow("<%= attrs %>"))).not.toContain("missing-companion");
+        expect(codes(overflow('<%= "inert" if closed %>'))).toContain("missing-companion");
+        // A controller list that is written down is judged whatever stands beside it.
+        expect(codes(overflow('data-controller="x" <%= attrs %>'))).toContain("missing-companion");
+      });
+
       it("is suppressible via data-stimeo-ignore on the element", () => {
         expect(codes(overflow('data-stimeo-ignore="missing-companion"'))).toEqual([]);
       });
@@ -2878,6 +3586,85 @@ describe("checkSource", () => {
       });
     });
 
+    // A text field whose controller draws its own suggestion list also gets the
+    // browser's list of earlier entries, unless `autocomplete` says otherwise.
+    describe("the browser's own suggestion list", () => {
+      /** Each input target with everything but the attribute under test. */
+      const FIELDS = [
+        ["stimeo--combobox", ""],
+        ["stimeo--multi-select", ""],
+        ["stimeo--command-palette", 'aria-label="Search"'],
+      ] as const;
+      const field = (identifier: string, attributes: string) =>
+        `<input role="combobox" aria-autocomplete="list" ${attributes}
+                data-${identifier}-target="input">`;
+      const about = (identifier: string, input: string) =>
+        checkSource(`<div data-controller="${identifier}">${input}</div>`, manifest).filter(
+          (d) => d.code === "missing-aria",
+        );
+
+      it.each(FIELDS)("warns when the input of %s has no autocomplete", (identifier, name) => {
+        expect(about(identifier, field(identifier, name))).toEqual([
+          expect.objectContaining({
+            severity: "warning",
+            message: `"${identifier}" recommends autocomplete on its "input" target.`,
+            suggestion:
+              'Add autocomplete="off" to the input target, or its purpose value where the field collects information about the user (for example, autocomplete="country-name").',
+          }),
+        ]);
+      });
+
+      it.each(FIELDS)("accepts any written autocomplete on %s", (identifier, name) => {
+        // A field for the user's own data keeps its purpose value, so the rule
+        // asks for a decision and not for one particular answer.
+        for (const value of ["off", "on", "email", "section-a shipping country-name"]) {
+          expect(
+            about(identifier, field(identifier, `${name} autocomplete="${value}"`)),
+            value,
+          ).toEqual([]);
+        }
+      });
+
+      it.each(FIELDS)("reports an empty autocomplete on %s as unanswered", (identifier, name) => {
+        // An empty attribute is the same as none: the browser decides.
+        const [diagnostic, ...rest] = about(
+          identifier,
+          field(identifier, `${name} autocomplete=""`),
+        );
+        expect(rest).toEqual([]);
+        expect(diagnostic).toMatchObject({ severity: "warning" });
+        expect(diagnostic?.message).toContain("autocomplete is empty");
+      });
+
+      it.each(FIELDS)("stays silent where %s renders the input at runtime", (identifier, name) => {
+        expect(
+          about(identifier, field(identifier, `${name} autocomplete="<%= purpose %>"`)),
+        ).toEqual([]);
+        expect(
+          about(
+            identifier,
+            `<%= text_field_tag :q, nil, data: { "${identifier}-target": "input" } %>`,
+          ),
+        ).toEqual([]);
+        for (const attributes of [
+          "<%= attrs %>",
+          "<%= tag.attributes(autocomplete: purpose) %>",
+          `<%= 'autocomplete="off"'.html_safe %>`,
+          `autocomplete="" <%= attrs %>`,
+        ]) {
+          expect(about(identifier, field(identifier, `${name} ${attributes}`)), attributes).toEqual(
+            [],
+          );
+        }
+      });
+
+      it.each(FIELDS)("still warns on %s beside a word that sets no value", (identifier, name) => {
+        expect(
+          about(identifier, field(identifier, `${name} <%= "disabled" if closed %>`)),
+        ).toHaveLength(1);
+      });
+    });
+
     // ARIA levels its accessible-name requirements — required, recommended, and
     // conditional on the rest of the page. The rules mirror those levels rather
     // than collapsing them into one severity, so the check says "broken" only
@@ -2894,6 +3681,18 @@ describe("checkSource", () => {
         expect(missing).toHaveLength(1);
         expect(missing[0]?.severity).toBe("error");
         expect(missing[0]?.message).toContain("requires");
+      });
+
+      it("leaves a name undecided on a tag whose attributes are generated", () => {
+        const tree = (attributes: string) => `
+          <ul data-controller="stimeo--tree-view" role="tree" ${attributes}>
+            <li role="treeitem" data-stimeo--tree-view-target="item">A</li>
+          </ul>`;
+        expect(missingAria(tree("<%= label %>"))).toEqual([]);
+        expect(missingAria(tree('<%= "hidden" unless ready %>'))).toHaveLength(1);
+        // A value that is written down is judged whatever stands beside it.
+        const list = `<ul data-controller="stimeo--tree-view" role="list" <%= label %>></ul>`;
+        expect(codes(list)).toContain("invalid-aria-value");
       });
 
       it("reports a recommended name as a warning, and words it as a recommendation", () => {
@@ -2936,7 +3735,8 @@ describe("checkSource", () => {
         it("exempts a native input combobox while still requiring the popup's name", () => {
           const missing = missingAria(`
             <div data-controller="stimeo--combobox">
-              <input role="combobox" aria-autocomplete="list" data-stimeo--combobox-target="input">
+              <input role="combobox" aria-autocomplete="list" autocomplete="off"
+                     data-stimeo--combobox-target="input">
               <ul role="listbox" data-stimeo--combobox-target="list"></ul>
             </div>`);
           // The input is exempt (a <label for> may sit in another partial); the
@@ -2950,7 +3750,8 @@ describe("checkSource", () => {
           // same combobox has no <label for> to reach and stays checked.
           const missing = missingAria(`
             <div data-controller="stimeo--combobox">
-              <div role="combobox" aria-autocomplete="list" data-stimeo--combobox-target="input"></div>
+              <div role="combobox" aria-autocomplete="list" autocomplete="off"
+                   data-stimeo--combobox-target="input"></div>
               <ul role="listbox" aria-label="Fruit" data-stimeo--combobox-target="list"></ul>
             </div>`);
           expect(missing).toHaveLength(1);
@@ -5133,7 +5934,7 @@ describe("checkSource", () => {
               severity: "warning",
               message,
               suggestion:
-                "Part of this scope is rendered by a helper or a non-literal data: hash, so the target may exist at runtime.",
+                "Part of this scope is rendered by a helper, a non-literal data: hash or generated attributes, so the target may exist at runtime.",
             }),
           ]);
         });

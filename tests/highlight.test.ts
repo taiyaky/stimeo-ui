@@ -4,7 +4,7 @@ import { HighlightController } from "../src/controllers/highlight_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { installRecyclingTimers, tick } from "./helpers/timing";
+import { flushMicrotasks, installRecyclingTimers, tick } from "./helpers/timing";
 
 /*
  * Behavioral tests for `HighlightController`, driven by a mocked clock: the
@@ -353,21 +353,88 @@ describe("HighlightController", () => {
     expect(root().hasAttribute("data-highlight")).toBe(false);
   });
 
-  it("clears a child hook when the container is moved in-page mid-highlight", async () => {
-    await mount(
-      '<div id="from"><ul data-controller="stimeo--highlight" ' +
-        'data-stimeo--highlight-observe-value="true"></ul></div><div id="to"></div>',
-    );
+  const CONTAINER =
+    '<div id="from"><ul data-controller="stimeo--highlight" ' +
+    'data-stimeo--highlight-observe-value="true"></ul></div><div id="to"></div>';
+
+  it("goes on with a child's emphasis when the container moves within the page", async () => {
+    await mount(CONTAINER);
+    const heard: string[] = [];
+    for (const name of ["start", "end"]) {
+      document.addEventListener(`stimeo--highlight:${name}`, () => heard.push(name));
+    }
     const list = root();
     const li = document.createElement("li");
     list.appendChild(li);
     await flush();
-    expect(li.getAttribute("data-highlight")).toBe("true");
+    vi.advanceTimersByTime(1000);
 
-    // The move disconnects and reconnects the container, killing the removal timer.
     query("#to").appendChild(list);
     await flush();
+    expect(li.getAttribute("data-highlight")).toBe("true");
+
+    vi.advanceTimersByTime(499);
+    expect(li.getAttribute("data-highlight")).toBe("true");
+    vi.advanceTimersByTime(1);
     expect(li.hasAttribute("data-highlight")).toBe(false);
+    expect(heard).toEqual(["start", "end"]);
+
+    const next = document.createElement("li");
+    list.appendChild(next);
+    await flush();
+    expect(next.getAttribute("data-highlight")).toBe("true");
+  });
+
+  it.each([
+    ["leaves the page and comes back", "", flush],
+    ["is carried to the next page", "data-turbo-permanent", flushMicrotasks],
+  ])("ends the emphasis of a child whose container %s", async (_, attributes, away) => {
+    await mount(CONTAINER.replace("<ul", `<ul ${attributes}`));
+    const ends = vi.fn();
+    document.addEventListener("stimeo--highlight:end", ends);
+    const list = root();
+    const li = document.createElement("li");
+    list.appendChild(li);
+    await flush();
+
+    list.remove();
+    await away();
+    query("#to").appendChild(list);
+    await flush();
+
+    expect(li.hasAttribute("data-highlight")).toBe(false);
+    vi.advanceTimersByTime(2000);
+    expect(ends).not.toHaveBeenCalled();
+  });
+
+  it("drops its own emphasis silently when it moves once motion is unwanted", async () => {
+    await mount('<p data-controller="stimeo--highlight">Row</p><div id="to"></div>');
+    const ends = vi.fn();
+    document.addEventListener("stimeo--highlight:end", ends);
+
+    setReducedMotion(true);
+    query("#to").appendChild(root());
+    await flush();
+
+    expect(root().hasAttribute("data-highlight")).toBe(false);
+    vi.advanceTimersByTime(2000);
+    expect(ends).not.toHaveBeenCalled();
+  });
+
+  it("highlights itself for the full duration again when it moves within the page", async () => {
+    await mount('<p data-controller="stimeo--highlight">Row</p><div id="to"></div>');
+    const heard: string[] = [];
+    for (const name of ["start", "end"]) {
+      document.addEventListener(`stimeo--highlight:${name}`, () => heard.push(name));
+    }
+    vi.advanceTimersByTime(1000);
+
+    query("#to").appendChild(root());
+    await flush();
+    vi.advanceTimersByTime(1499);
+    expect(heard).toEqual(["start"]);
+    vi.advanceTimersByTime(1);
+    expect(heard).toEqual(["start", "end"]);
   });
 
   it("drops the whole ledger on disconnect so a recycled id cannot cancel another row", async () => {
@@ -385,7 +452,9 @@ describe("HighlightController", () => {
       // A handle really was handed out, so the collision below is a collision.
       expect(idA).toBeTypeOf("number");
 
-      // The in-page move disconnects the container, releasing `a`'s timer handle.
+      // Leaving the page disconnects the container, releasing `a`'s timer handle.
+      list.remove();
+      await flush();
       query("#to").appendChild(list);
       await flush();
 

@@ -33,6 +33,10 @@ export default defineConfig({
       // happy-dom reports a replaceWith as an insertion followed by a removal; this
       // restores the browser order, where the departing target's callback runs first.
       "tests/setup/browser-replace-order.ts",
+      // happy-dom wraps a <form> and a <select> in a proxy and lets the element behind it
+      // out in attribute records and closest(); this gives each one identity, so Stimulus
+      // keeps one controller on a <form> whose attributes change.
+      "tests/setup/browser-form-identity.ts",
       // happy-dom's MediaQueryList drops the options of addEventListener and keeps one
       // window resize hook per callback; this keeps its listeners as a browser does.
       "tests/setup/browser-media-query-listeners.ts",

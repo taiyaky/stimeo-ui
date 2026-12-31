@@ -6,6 +6,7 @@ import { LiveCounterController } from "../src/cable/live_counter_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
@@ -662,6 +663,69 @@ describe("LiveCounterController", () => {
     expect(value().textContent).toBe("130");
   });
 
+  describe("when the element moves", () => {
+    /** Puts the counter into a container of its own, and lets the server confirm it there. */
+    const settleIn = async (element: HTMLElement) => {
+      const container = document.createElement("section");
+      document.querySelector("main")?.append(container);
+      container.append(element);
+      await tick();
+      mixin?.connected?.();
+    };
+
+    it("takes the echo of a guess made before a move within the page for that guess's", async () => {
+      await mount();
+      trigger().click();
+
+      await settleIn(root());
+
+      expect(descriptors).toHaveLength(2);
+      mixin?.received?.({ delta: 1, by: "alice" });
+      expect(value().textContent).toBe("129");
+      mixin?.received?.({ delta: 1, by: "alice" });
+      expect(value().textContent).toBe("130");
+    });
+
+    it("keeps a guess in an element Turbo carries to the next page", async () => {
+      await mount();
+      trigger().click();
+      const element = root();
+      element.setAttribute("data-turbo-permanent", "");
+
+      element.remove();
+      await flushMicrotasks();
+      await settleIn(element);
+
+      mixin?.received?.({ delta: 1, by: "alice" });
+      expect(value().textContent).toBe("129");
+    });
+
+    it("drops a guess whose channel changed on the way", async () => {
+      await mount();
+      trigger().click();
+
+      const element = root();
+      element.setAttribute("data-stimeo--live-counter-channel-value", "OtherChannel");
+      await settleIn(element);
+
+      mixin?.received?.({ delta: 1, by: "alice" });
+      expect(value().textContent).toBe("130");
+    });
+
+    it("drops a guess when the element leaves the page before it comes back", async () => {
+      await mount();
+      trigger().click();
+
+      const element = root();
+      element.remove();
+      await tick();
+      await settleIn(element);
+
+      mixin?.received?.({ delta: 1, by: "alice" });
+      expect(value().textContent).toBe("130");
+    });
+  });
+
   it("clears a rejected hook when the identifier changes", async () => {
     await mount({ confirm: false });
     mixin?.rejected?.();
@@ -849,6 +913,15 @@ describe("LiveCounterController", () => {
     expect(value().textContent).toBe("129");
   });
 
+  it("reads out a count that arrived just before the element moved within the page", async () => {
+    await mount({ attrs: announcing });
+    const spoken = await announcements(() => {
+      mixin?.received?.({ count: 200 });
+      document.querySelector("main")?.prepend(root());
+    });
+    expect(spoken).toEqual(["200 likes"]);
+  });
+
   it("drops a pending announcement on disconnect", async () => {
     await mount({ attrs: announcing });
     const spoken = await announcements(() => {
@@ -904,4 +977,26 @@ describe("LiveCounterController", () => {
       expect(trigger().hasAttribute("data-live-counter-disabled")).toBe(false);
     });
   }
+});
+
+/** What LiveCounterController writes, or reads, while the token of one of its targets is briefly away. */
+describe("LiveCounterController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "live-counter",
+      LiveCounterController,
+      (part) => `<b>Likes</b> <span ${part("value")}>1</span>`,
+      "",
+      {
+        value: {
+          open: (controller) => void controller.increment?.({ params: { delta: 2 } }),
+          close: (controller) => void controller.increment?.({ params: { delta: -2 } }),
+          attributes: [".textContent"],
+          former: "own",
+          kept: true,
+          ownElement: true,
+        },
+      },
+    ),
+  ]);
 });

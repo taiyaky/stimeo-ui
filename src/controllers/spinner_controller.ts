@@ -1,12 +1,15 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
 import { AttributeLease } from "../utils/attribute_lease";
-import { setDefaultAttribute } from "../utils/default_attribute";
 import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { MinDurationFloor } from "../utils/min_duration_floor";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { retreatFocus } from "../utils/retreat_focus";
 import { TaskTimeout } from "../utils/safe_timeout";
+import { dropCopiedBusy } from "../utils/turbo_busy";
 
 /**
  * Headless loading-indicator behavior built on the `aria-busy` practice (no
@@ -45,17 +48,21 @@ import { TaskTimeout } from "../utils/safe_timeout";
  *   the controller then ends it as `stop` would; `hide` follows only if it was shown.
  *
  * `hide`, `show`, `timeout`, and `reconcile` dispatch `{}`. The last of those
- * reports that a connection returned to idle a cycle no instance was running — a page
- * restored from the Turbo cache in the middle of a load.
+ * reports that a cycle went back to idle without a `stop`: a connection found one no
+ * instance was running — a page restored from the Turbo cache in the middle of a load —
+ * or a Turbo morph brought another `data-state` of the server's.
  *
- * @remarks
- * Behavior only — the visual spinner is the consumer's, alongside the text and
- * `aria-hidden="true"`. `TaskTimeout` owns the timers. They survive an in-page move,
- * and `DetachGate` releases them on a real detach. A load in progress is
- * never undone on `turbo:before-cache`, which Turbo also dispatches on pages that stay
- * (a promoted frame navigation, a state-less `popstate`, a refresh of a cached URL, a
- * `data-turbo-permanent` element carried to the next page): the load is still running
- * there, and its `stop` still hides the spinner and announces the result.
+ * @remarks Behavior only — the visual spinner is the consumer's, alongside the text and
+ * `aria-hidden="true"`. `TaskTimeout` owns the timers. They survive an in-page move, and
+ * `DetachGate` releases them on a real detach. A load in progress is never undone on
+ * `turbo:before-cache`, which Turbo also dispatches on pages that stay (a promoted frame
+ * navigation, a state-less `popstate`, a refresh of a cached URL, a `data-turbo-permanent` element
+ * carried to the next page): the load is still running there, and its `stop` still hides the
+ * spinner and announces the result. A Turbo morph leaves the load running while the server repeats
+ * its `data-state` and the element retains an authored `id` or `data-value`, with all present keys
+ * matching. A changed server state, changed identity, or absence of both keys ends the load. The
+ * state, like what the targets borrow, goes back to the author's once the identifier leaves an
+ * element that stays on the page.
  */
 export class SpinnerController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -78,13 +85,9 @@ export class SpinnerController extends Controller<HTMLElement> {
   static actions = ["start", "stop"] as const;
   static events = ["hide", "show", "timeout", "reconcile"] as const;
 
-  declare readonly indicatorTarget: HTMLElement;
   declare readonly indicatorTargets: HTMLElement[];
-  declare readonly regionTarget: HTMLElement;
   declare readonly regionTargets: HTMLElement[];
   declare readonly messageTarget: HTMLElement;
-  declare readonly hasIndicatorTarget: boolean;
-  declare readonly hasRegionTarget: boolean;
   declare readonly hasMessageTarget: boolean;
 
   declare delayValue: number;
@@ -96,10 +99,28 @@ export class SpinnerController extends Controller<HTMLElement> {
   readonly #timers = new TaskTimeout();
   readonly #floor = new MinDurationFloor(this.#timers);
   readonly #gate = new DetachGate();
+  /** Owns the `data-state` that carries the phase. */
+  readonly #stateLease = new AttributeLease<HTMLElement>("data-state", this);
   /** Owns the `aria-busy` written on each region, so one that departs gets its own back. */
-  readonly #busyLease = new AttributeLease<HTMLElement>("aria-busy", this.identifier);
+  readonly #busyLease = new AttributeLease<HTMLElement>("aria-busy", this);
   /** Owns the `hidden` written on each indicator, so one that departs gets its own back. */
-  readonly #hiddenLease = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #hiddenLease = new AttributeLease<HTMLElement>("hidden", this);
+  /** Settles once on what a morph brought. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle());
+  /** The indicator that shows the phase, and the earlier ones not given back yet. */
+  readonly #indicators = new HeldTarget(
+    this,
+    "indicator",
+    () => this.indicatorTargets,
+    (indicator) => this.#hiddenLease.return(indicator),
+  );
+  /** The region that reads busy, and the earlier ones not given back yet. */
+  readonly #regions = new HeldTarget(
+    this,
+    "region",
+    () => this.regionTargets,
+    (region) => this.#busyLease.return(region),
+  );
   /** Whether `connect()` has run and `disconnect()` has not since. */
   #connected = false;
   /**
@@ -107,6 +128,8 @@ export class SpinnerController extends Controller<HTMLElement> {
    * idle, cleared when the cycle returns to idle or its timers are dropped.
    */
   #cycling = false;
+  /** Whether this instance has connected before; a page restored from the cache has new ones. */
+  #lived = false;
 
   /** Pending show-delay timer id, or `null` when no start is awaiting its delay. */
   #delayTimerId: number | null = null;
@@ -116,21 +139,39 @@ export class SpinnerController extends Controller<HTMLElement> {
   override connect(): void {
     this.#connected = true;
     this.#gate.cancel();
-    if (this.#state !== "idle" && !this.#cycling) {
-      // `pending` and `loading` live exactly as long as the cycle that wrote them.
-      // Reading one back with no cycle of this instance behind it means the markup
-      // outlived the cycle — a page restored from Turbo's cache, or an element
-      // re-attached too late to count as a move — so nothing is left to advance or end
-      // it and `start()` would refuse every later load. Fall back to idle, giving the
-      // busy flag and the indicator their idle values, and report it: `hide` would
-      // claim the load finished.
-      this.#setBusy(false);
-      this.#showIndicator(false);
-      this.element.setAttribute("data-state", "idle");
-      this.dispatch("reconcile", { detail: {} });
-      return;
-    }
-    setDefaultAttribute(this.element, "data-state", "idle");
+    this.#indicators.connect();
+    this.#regions.connect();
+    if (!this.#lived) this.#returnCopied(this.#isStale);
+    this.#lived = true;
+    this.#morphs.observe(this.element);
+    this.#settle();
+  }
+
+  /**
+   * Whether the phase shown has no cycle of this instance behind it: `pending` and `loading`
+   * live exactly as long as the cycle that wrote them. Reading one back without it means the
+   * markup outlived the cycle — a page restored from Turbo's cache, or an element re-attached
+   * too late to count as a move. A cycle whose phase the server replaced is over too, and so is
+   * one whose element a morph rendered for another item, even with the same phase.
+   */
+  get #isStale(): boolean {
+    if (!this.#cycling) return this.#state !== "idle";
+    return this.#stateLease.displaced(this.element) || this.#stateLease.isOther(this.element);
+  }
+
+  /**
+   * Brings the element and the targets to the phase shown. Nothing is left to advance or end a
+   * stale one, and `start()` would refuse every later load, so it falls back to idle, and that is
+   * reported: `hide` would claim the load finished.
+   */
+  #settle(): void {
+    const isStale = this.#isStale;
+    if (isStale) this.#dropCycle();
+    this.#setPhase(isStale ? "idle" : this.#state);
+    // A region is the author's until a load takes it.
+    if (isStale || this.#cycling) this.#setBusy(this.#busy);
+    this.#showIndicator(this.#state === "loading");
+    if (isStale) this.dispatch("reconcile", { detail: {} });
   }
 
   /**
@@ -141,8 +182,8 @@ export class SpinnerController extends Controller<HTMLElement> {
    * while `data-state` still says `loading`, and nothing but the next cycle would
    * bring it back.
    */
-  indicatorTargetConnected(target: HTMLElement): void {
-    this.#hiddenLease.write(target, this.#state === "loading" ? null : "");
+  indicatorTargetConnected(): void {
+    if (this.#connected) this.#showIndicator(this.#state === "loading");
   }
 
   /**
@@ -150,13 +191,13 @@ export class SpinnerController extends Controller<HTMLElement> {
    * `disconnect()`, and while connected re-applies the current phase to the one that stays.
    */
   indicatorTargetDisconnected(indicator: HTMLElement): void {
-    if (!this.indicatorTargets.includes(indicator)) this.#hiddenLease.return(indicator);
+    this.#indicators.depart(indicator);
     if (this.#connected) this.#showIndicator(this.#state === "loading");
   }
 
   /** Applies the current busy state to a region inserted or replaced after `connect()`. */
-  regionTargetConnected(region: HTMLElement): void {
-    if (this.#connected) this.#busyLease.write(region, String(this.#busy));
+  regionTargetConnected(): void {
+    if (this.#connected) this.#setBusy(this.#busy);
   }
 
   /**
@@ -164,7 +205,7 @@ export class SpinnerController extends Controller<HTMLElement> {
    * `disconnect()`, and while connected resyncs the region that stays.
    */
   regionTargetDisconnected(region: HTMLElement): void {
-    if (!this.regionTargets.includes(region)) this.#busyLease.return(region);
+    this.#regions.depart(region);
     if (this.#connected) this.#setBusy(this.#busy);
   }
 
@@ -172,6 +213,7 @@ export class SpinnerController extends Controller<HTMLElement> {
     // Symmetric with `connect()` regardless of why the disconnect came: an in-page
     // move re-subscribes, and only the timers are held back for the reconnect.
     this.#connected = false;
+    this.#morphs.disconnect();
     this.#gate.disconnected(this, () => this.#teardown());
   }
 
@@ -182,6 +224,7 @@ export class SpinnerController extends Controller<HTMLElement> {
       // stop→start within that window must keep the spinner visible. Restore the
       // busy state and cancel the pending hide instead of returning a no-op, which
       // would let the stale hide fire and flicker the spinner away mid-load.
+      this.#cycling = true;
       this.#setBusy(true);
       this.#floor.cancel();
       this.#armTimeout();
@@ -194,7 +237,7 @@ export class SpinnerController extends Controller<HTMLElement> {
     this.#floor.cancel();
     this.#armTimeout();
     if (this.#safeDelay > 0) {
-      this.element.setAttribute("data-state", "pending");
+      this.#setPhase("pending");
       this.#delayTimerId = this.#timers.set(() => {
         this.#delayTimerId = null;
         this.#show();
@@ -213,7 +256,7 @@ export class SpinnerController extends Controller<HTMLElement> {
       this.#cancelDelay();
       this.#cycling = false;
       this.#setBusy(false);
-      this.element.setAttribute("data-state", "idle");
+      this.#setPhase("idle");
       return;
     }
     if (state !== "loading") return;
@@ -230,7 +273,7 @@ export class SpinnerController extends Controller<HTMLElement> {
   #show(): void {
     this.#floor.begin();
     this.#showIndicator(true);
-    this.element.setAttribute("data-state", "loading");
+    this.#setPhase("loading");
     this.dispatch("show", { detail: {} });
     // loading ↔ ready is the transition worth reading; the spinner itself is
     // visual and carries no words.
@@ -244,36 +287,66 @@ export class SpinnerController extends Controller<HTMLElement> {
    */
   #hide(): void {
     this.#cycling = false;
+    if (this.#indicators.current) retreatFocus(this.#indicators.current, null);
+    // A listener of that focus move can start the next load, which the indicator stays for.
+    if (this.#cycling) return;
     this.#showIndicator(false);
-    this.element.setAttribute("data-state", "idle");
+    this.#setPhase("idle");
     this.dispatch("hide", { detail: {} });
     announce(fillTemplate(this.announceReadyTextValue, {}));
   }
 
   /**
-   * Drops the timers on a real detach, and with them the cycle. The markup keeps
-   * whatever it last held: an element on its way out of the document has no reader
-   * left, and one whose `data-controller` dropped the identifier no longer resolves its
-   * own targets, so the rollback could only ever be partial; the indicator's `hidden`
-   * and a region's `aria-busy` are the exceptions, given back by their target
-   * callbacks. A copy of the markup that connects again — a page restored from the
-   * cache — is returned to idle by `connect()`.
+   * Drops the cycle on a real detach. An element that stays on the page without the identifier
+   * gets its own `data-state` back, as its targets do through their callbacks. Any other keeps the
+   * phase it last showed, with the region and the indicator that follow from it: one on its way
+   * out of the document has no reader left, and one its application let go of may come back. A
+   * `connect()` returns what it finds there to idle.
    */
   #teardown(): void {
+    this.#dropCycle();
+    if (this.element.isConnected && DetachGate.isDetached(this)) {
+      this.#stateLease.return(this.element);
+    }
+  }
+
+  /** Ends the cycle and its timers, leaving what the markup shows. */
+  #dropCycle(): void {
     this.#timers.clearAll();
     this.#delayTimerId = null;
     this.#timeoutTimerId = null;
     this.#cycling = false;
   }
 
-  /** Shows or hides the indicator (if present). */
-  #showIndicator(shown: boolean): void {
-    if (this.hasIndicatorTarget) this.#hiddenLease.write(this.indicatorTarget, shown ? null : "");
+  /**
+   * Gives each region back what a copy of the page has on record of an earlier load, and takes
+   * off the mark of a Turbo request that ran then: a load whose timeout ended it first leaves
+   * that mark on record, as what the region goes back to.
+   */
+  #returnCopied(stale: boolean): void {
+    for (const region of this.regionTargets) {
+      if (this.#busyLease.return(region) || stale) dropCopiedBusy(region);
+    }
   }
 
-  /** Reflects busy state onto the controlled region (if present). */
+  /** Shows or hides the indicator that is first, and hides an earlier one. */
+  #showIndicator(shown: boolean): void {
+    this.#indicators.show((indicator, isCurrent) => {
+      if (isCurrent && shown) this.#hiddenLease.write(indicator, null);
+      else this.#hiddenLease.write(indicator, "", () => retreatFocus(indicator, null));
+    });
+  }
+
+  /**
+   * Reflects busy state onto the region that is first; an earlier one is not busy. What
+   * replaced the last write since is what the region goes back to: a form Turbo submits was
+   * marked by Turbo when the load took it, and has no mark once the submission is over.
+   */
   #setBusy(busy: boolean): void {
-    if (this.hasRegionTarget) this.#busyLease.write(this.regionTarget, String(busy));
+    this.#regions.show((region, isCurrent) => {
+      this.#busyLease.adopt(region, { ifChanged: true });
+      this.#busyLease.write(region, String(isCurrent && busy));
+    });
   }
 
   /**
@@ -303,6 +376,11 @@ export class SpinnerController extends Controller<HTMLElement> {
       this.#timers.clear(this.#delayTimerId);
       this.#delayTimerId = null;
     }
+  }
+
+  /** Publishes the phase on `data-state`. */
+  #setPhase(phase: string): void {
+    this.#stateLease.write(this.element, phase);
   }
 
   /** Current lifecycle phase as reflected on `data-state`. */

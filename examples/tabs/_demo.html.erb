@@ -1,49 +1,58 @@
 <%# Markup for the tabs (APG Tabs / automatic activation) demo.
     stimeo--tabs provides aria-selected, roving tabindex, arrow-key switching, and panel
     visibility control. The initially selected tab has aria-selected="true" and
-    non-selected panels carry hidden (to prevent SSR flicker). %>
-<div class="tabs" data-controller="stimeo--tabs">
-  <div class="tabs__list" role="tablist" aria-label="<%= t("components.tabs.demo.label") %>"
-       data-stimeo--tabs-target="list">
-    <button class="tabs__tab" role="tab" id="tab-overview" aria-controls="panel-overview"
-            aria-selected="true"
-            data-stimeo--tabs-target="tab"
-            data-action="click->stimeo--tabs#select
-                         keydown->stimeo--tabs#onKeydown"><%= t(
-              "components.tabs.demo.overview"
-            ) %></button>
-    <button class="tabs__tab" role="tab" id="tab-profile" aria-controls="panel-profile"
-            aria-selected="false" tabindex="-1"
-            data-stimeo--tabs-target="tab"
-            data-action="click->stimeo--tabs#select
-                         keydown->stimeo--tabs#onKeydown"><%= t(
-              "components.tabs.demo.profile"
-            ) %></button>
-    <button class="tabs__tab" role="tab" id="tab-billing" aria-controls="panel-billing"
-            aria-selected="false" tabindex="-1"
-            data-stimeo--tabs-target="tab"
-            data-action="click->stimeo--tabs#select
-                         keydown->stimeo--tabs#onKeydown"><%= t(
-              "components.tabs.demo.billing"
-            ) %></button>
+    non-selected panels carry hidden (to prevent SSR flicker).
+    demos--tabs is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/tabs.
+    Save it as app/javascript/controllers/demos/tabs_controller.js. %>
+<div data-controller="demos--tabs"
+     data-action="stimeo--tabs:change->demos--tabs#showChange"
+     data-demos--tabs-change-value="<%= t("catalog.readout.tabs_change") %>">
+  <div class="tabs" data-controller="stimeo--tabs">
+    <div class="tabs__list" role="tablist" aria-label="<%= t("components.tabs.demo.label") %>"
+         data-stimeo--tabs-target="list">
+      <button class="tabs__tab" role="tab" id="tab-overview" aria-controls="panel-overview"
+              aria-selected="true"
+              data-stimeo--tabs-target="tab"
+              data-action="click->stimeo--tabs#select
+                           keydown->stimeo--tabs#onKeydown"><%= t(
+                "components.tabs.demo.overview"
+              ) %></button>
+      <button class="tabs__tab" role="tab" id="tab-profile" aria-controls="panel-profile"
+              aria-selected="false" tabindex="-1"
+              data-stimeo--tabs-target="tab"
+              data-action="click->stimeo--tabs#select
+                           keydown->stimeo--tabs#onKeydown"><%= t(
+                "components.tabs.demo.profile"
+              ) %></button>
+      <button class="tabs__tab" role="tab" id="tab-billing" aria-controls="panel-billing"
+              aria-selected="false" tabindex="-1"
+              data-stimeo--tabs-target="tab"
+              data-action="click->stimeo--tabs#select
+                           keydown->stimeo--tabs#onKeydown"><%= t(
+                "components.tabs.demo.billing"
+              ) %></button>
+    </div>
+
+    <div class="tabs__panel" role="tabpanel" id="panel-overview" aria-labelledby="tab-overview"
+         tabindex="0" data-stimeo--tabs-target="panel"><%= t(
+           "components.tabs.demo.overview_content"
+         ) %></div>
+    <div class="tabs__panel" role="tabpanel" id="panel-profile" aria-labelledby="tab-profile"
+         tabindex="0" data-stimeo--tabs-target="panel" hidden><%= t(
+           "components.tabs.demo.profile_content"
+         ) %></div>
+    <div class="tabs__panel" role="tabpanel" id="panel-billing" aria-labelledby="tab-billing"
+         tabindex="0" data-stimeo--tabs-target="panel" hidden><%= t(
+           "components.tabs.demo.billing_content"
+         ) %></div>
   </div>
 
-  <div class="tabs__panel" role="tabpanel" id="panel-overview" aria-labelledby="tab-overview"
-       data-stimeo--tabs-target="panel"><%= t("components.tabs.demo.overview_content") %></div>
-  <div class="tabs__panel" role="tabpanel" id="panel-profile" aria-labelledby="tab-profile"
-       data-stimeo--tabs-target="panel" hidden><%= t(
-         "components.tabs.demo.profile_content"
-       ) %></div>
-  <div class="tabs__panel" role="tabpanel" id="panel-billing" aria-labelledby="tab-billing"
-       data-stimeo--tabs-target="panel" hidden><%= t(
-         "components.tabs.demo.billing_content"
-       ) %></div>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--tabs-target="output"
+          data-action="turbo:morph-element->demos--tabs#keepText">—</span>
+  </p>
 </div>
-
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout
-        data-change-template="<%= t("catalog.readout.tabs_change") %>">—</span>
-</p>

@@ -1,18 +1,24 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TransitionController } from "../src/controllers/transition_controller";
+import { isLeaving } from "../src/utils/retreat_focus";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
-import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import {
+  disconnectAndStopApplication,
+  reconnectKeepingFocus,
+  restoreFromCache,
+} from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphAttributes } from "./helpers/turbo_morph";
 
 /*
  * Behavioral tests for `TransitionController`: the enter/leave class staging,
  * completion through the shared TransitionCompletion (per-property terminal events,
  * transitioncancel, pseudo-element exclusion, bounded fallback, synchronous 0ms
  * settle), the timeout-Value override, the hidden sync, the state hook and events,
- * reduced-motion fast-path, interruption, toggle, teardown, and a transition across
- * Turbo's cache.
+ * reduced-motion fast-path, interruption, toggle, teardown, a transition across
+ * Turbo's cache, and the `inert` and the focus move of an element that is leaving.
  */
 
 let originalMatchMedia: typeof window.matchMedia;
@@ -670,6 +676,272 @@ describe("TransitionController", () => {
     await vi.advanceTimersByTimeAsync(0);
     vi.advanceTimersByTime(500); // the safety timeout must not fire post-teardown
     expect(entered).toEqual([]);
+  });
+
+  /**
+   * From the `leave()` call until the element is hidden, or the leave ends early, the element
+   * is on screen as presentation only.
+   */
+  describe("while the element is leaving", () => {
+    const mountWithNeighbours = async (attrs = "", hidden = "") => {
+      document.body.innerHTML = `
+        <button id="before">Before</button>
+        <div id="panel" data-controller="stimeo--transition" ${ATTRS}
+             data-stimeo--transition-timeout-value="200" ${attrs} ${hidden}>
+          <button id="inside">Inside</button></div>
+        <button id="next">Next</button>`;
+      application = Application.start();
+      application.register("stimeo--transition", TransitionController);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const inside = () => query<HTMLButtonElement>("#inside");
+    const next = () => query<HTMLButtonElement>("#next");
+    const inert = () => el().hasAttribute("inert");
+    /** Records each completion with what the element looks like as it is reported. */
+    const captureCompletions = () => {
+      const seen: string[] = [];
+      for (const name of ["entered", "left"]) {
+        el().addEventListener(`stimeo--transition:${name}`, () =>
+          seen.push(
+            `${name} / ${el().hidden ? "hidden" : "shown"} / ${inert() ? "inert" : "live"}`,
+          ),
+        );
+      }
+      return seen;
+    };
+
+    it("is inert from the call, through the staging frame and the wait, until it is hidden", async () => {
+      await mountWithNeighbours();
+      const seen = captureCompletions();
+
+      instance().leave();
+      expect(el().getAttribute("inert")).toBe("");
+      expect(isLeaving(inside())).toBe(true);
+      vi.advanceTimersToNextFrame();
+      expect(has("opacity-0")).toBe(true);
+      expect(el().getAttribute("inert")).toBe("");
+      vi.advanceTimersByTime(199);
+      expect(el().getAttribute("inert")).toBe("");
+      expect(seen).toEqual([]);
+
+      vi.advanceTimersByTime(1);
+
+      expect(seen).toEqual(["left / hidden / live"]);
+      expect(inert()).toBe(false);
+      expect(isLeaving(inside())).toBe(false);
+    });
+
+    it("moves focus inside it to the next Tab stop before it turns inert or is staged", async () => {
+      await mountWithNeighbours();
+      const seen: string[] = [];
+      next().addEventListener("focus", () =>
+        seen.push(`${state()} / ${inert()} / ${el().className}`),
+      );
+      inside().focus();
+
+      instance().leave();
+
+      expect(seen).toEqual(["leaving / false / "]);
+      expect(document.activeElement).toBe(next());
+      expect(inert()).toBe(true);
+      expect(has("ease-in")).toBe(true);
+    });
+
+    it("leaves focus outside it where it is", async () => {
+      await mountWithNeighbours();
+      query("#before").focus();
+      const move = vi.spyOn(next(), "focus");
+
+      instance().leave();
+
+      expect(move).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(query("#before"));
+    });
+
+    it("moves focus out before it hides at once under reduced motion", async () => {
+      setReducedMotion(true);
+      await mountWithNeighbours();
+      const seen = captureCompletions();
+      next().addEventListener("focus", () => seen.push(`focus / ${el().hidden}`));
+      inside().focus();
+
+      instance().leave();
+
+      expect(seen).toEqual(["focus / false", "left / hidden / live"]);
+      expect(document.activeElement).toBe(next());
+    });
+
+    it("is live again as soon as it turns back, before and after the staging frame", async () => {
+      await mountWithNeighbours();
+      for (const staged of [false, true]) {
+        instance().leave();
+        if (staged) vi.advanceTimersToNextFrame();
+        expect(inert()).toBe(true);
+
+        instance().enter();
+
+        expect(inert()).toBe(false);
+        expect(isLeaving(inside())).toBe(false);
+        vi.advanceTimersToNextFrame();
+        expect(inert()).toBe(false);
+        vi.advanceTimersByTime(200);
+        expect(state()).toBe("entered");
+        expect(inert()).toBe(false);
+      }
+    });
+
+    it("is never inert while it enters", async () => {
+      await mountWithNeighbours("", "hidden");
+      instance().enter();
+      expect(inert()).toBe(false);
+      vi.advanceTimersToNextFrame();
+      expect(inert()).toBe(false);
+    });
+
+    it("runs the enter the focus it moves out asks for, and no leave", async () => {
+      await mountWithNeighbours();
+      const seen = captureCompletions();
+      next().addEventListener("focus", () => instance().enter());
+      inside().focus();
+
+      instance().leave();
+
+      expect(state()).toBe("entering");
+      expect(inert()).toBe(false);
+      expect(has("ease-in")).toBe(false);
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersByTime(500);
+      expect(seen).toEqual(["entered / shown / live"]);
+      expect(el().className).toBe("");
+    });
+
+    it("runs one leave when the focus it moves out turns it back and leaves again", async () => {
+      await mountWithNeighbours();
+      const seen = captureCompletions();
+      const frames = vi.spyOn(window, "requestAnimationFrame");
+      next().addEventListener("focus", () => {
+        instance().enter();
+        instance().leave();
+      });
+      inside().focus();
+
+      instance().leave();
+
+      // The enter and the inner leave each staged one frame; the outer leave gave way.
+      expect(frames).toHaveBeenCalledTimes(2);
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersByTime(500);
+      expect(seen).toEqual(["left / hidden / live"]);
+      expect(el().className).toBe("");
+      expect(inert()).toBe(false);
+    });
+
+    it("stays inert across an in-page move", async () => {
+      await mountWithNeighbours();
+      instance().leave();
+      vi.advanceTimersToNextFrame();
+
+      reconnectKeepingFocus(instance());
+      await flushMicrotasks();
+
+      expect(inert()).toBe(true);
+      vi.advanceTimersByTime(200);
+      expect(el().hidden).toBe(true);
+      expect(inert()).toBe(false);
+    });
+
+    it("gives the inert back once it is really detached", async () => {
+      await mountWithNeighbours();
+      const node = el();
+      instance().leave();
+      node.remove();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(node.hasAttribute("inert")).toBe(false);
+      expect(node.hidden).toBe(false);
+    });
+
+    /** The server's markup for the element while it is shown. */
+    const rendered = {
+      "data-controller": "stimeo--transition",
+      "data-stimeo--transition-timeout-value": "200",
+    };
+
+    it("writes its inert again after a morph, and gives it back at the end", async () => {
+      await mountWithNeighbours();
+      instance().leave();
+      vi.advanceTimersToNextFrame();
+      morphAttributes(el(), rendered);
+      // The control: the morph took the inert off.
+      expect(inert()).toBe(false);
+
+      await flushMicrotasks();
+
+      expect(el().getAttribute("inert")).toBe("");
+      vi.advanceTimersByTime(200);
+      expect(el().hidden).toBe(true);
+      expect(inert()).toBe(false);
+    });
+
+    it("writes its inert again when the element moves in the turn of the morph", async () => {
+      await mountWithNeighbours();
+      instance().leave();
+      vi.advanceTimersToNextFrame();
+      morphAttributes(el(), rendered);
+      expect(inert()).toBe(false);
+
+      reconnectKeepingFocus(instance());
+      await flushMicrotasks();
+
+      expect(inert()).toBe(true);
+    });
+
+    it("writes no inert on a morph while it is not leaving", async () => {
+      await mountWithNeighbours();
+      morphAttributes(el(), rendered);
+      await flushMicrotasks();
+      expect(inert()).toBe(false);
+
+      instance().leave();
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersByTime(200);
+      morphAttributes(el(), rendered);
+      await flushMicrotasks();
+      expect(inert()).toBe(false);
+    });
+
+    it("writes nothing on a morph once it is detached", async () => {
+      await mountWithNeighbours();
+      const node = el();
+      const subscriptions = vi.spyOn(node, "addEventListener");
+      instance().disconnect();
+      instance().connect();
+      const morphs = subscriptions.mock.calls.filter(([name]) => name === "turbo:morph-element");
+      expect(morphs).toHaveLength(1);
+      const options = morphs[0]?.[2];
+      const signal = typeof options === "object" ? options.signal : undefined;
+      expect(signal?.aborted).toBe(false);
+      node.remove();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signal?.aborted).toBe(true);
+    });
+
+    it("gives back the inert a restored page was copied with", async () => {
+      await mountWithNeighbours();
+      instance().leave();
+      vi.advanceTimersToNextFrame();
+      expect(inert()).toBe(true);
+
+      application = await restoreFromCache(
+        application,
+        (restored) => restored.register("stimeo--transition", TransitionController),
+        () => vi.advanceTimersByTimeAsync(0),
+      );
+
+      expect(state()).toBe("entered");
+      expect(inert()).toBe(false);
+      expect(el().getAttributeNames()).not.toContain("data-stimeo--transition-inert-lease");
+    });
   });
 
   it("has no a11y violations", async () => {

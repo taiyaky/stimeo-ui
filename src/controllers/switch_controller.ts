@@ -2,8 +2,9 @@ import { Controller } from "@hotwired/stimulus";
 import { setAttributeIfChanged } from "../utils/attribute_write";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
 import { setDefaultAttribute } from "../utils/default_attribute";
-import { commitField, writeField } from "../utils/field_mirror";
+import { commitField, mirrorValue } from "../utils/field_mirror";
 import { inheritsFieldsetDisabled } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
 import { isInteractiveHost } from "../utils/interactive_host";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
@@ -65,7 +66,8 @@ const OBSERVED_ANCESTOR_ATTRIBUTES = ["contenteditable"];
  *   a retained-element morph that writes `aria-checked` or strips it (the state
  *   then falls back to the `"false"` default), or a host that stops supporting
  *   the switch and takes back the `aria-checked` this controller supplied. It
- *   carries the same detail, once per batch of changes, and never on connect.
+ *   carries the same detail, once per batch of changes, and on connect only for
+ *   a state that a morph changed as it moved the switch.
  * - The optional `field` target mirrors the state as `"true"` / `"false"` so the
  *   switch can be submitted and read server-side. A toggle the user made emits
  *   a native bubbling `change` from that field, the way a form control does, so
@@ -83,14 +85,16 @@ export class SwitchController extends Controller<HTMLElement> {
   static actions = ["onKeydown", "toggle"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly hasFieldTarget: boolean;
+  declare readonly fieldTargets: HTMLInputElement[];
 
   /** Defaults this instance introduced, with the value it last wrote, so it may remove them. */
   readonly #ownedDefaults = new Map<string, string>();
   /** One pass per batch of retained-element changes, field arrivals and Turbo morphs. */
-  readonly #pass = new MorphRenderWatcher(() => this.#reconcile());
-  /** The checked state last published: read on connect, then committed or reported. */
+  readonly #pass = new MorphRenderWatcher(() => this.#reconcile(), { acrossMoves: true });
+  /**
+   * The checked state last published: read on connect, unless a morph moved the switch, then
+   * committed or reported.
+   */
   #committedChecked = false;
 
   readonly #attributeObserver = new AuthoredMutationWatcher((records) => {
@@ -105,18 +109,23 @@ export class SwitchController extends Controller<HTMLElement> {
     event.stopImmediatePropagation();
   };
 
+  /** The form field that submits the value, and the earlier ones still held. */
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
+
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
 
   /**
    * Ensures the switch exposes a role and is keyboard-reachable, and takes the
-   * state it finds as the one a later move is measured from, reporting nothing.
+   * state it finds as the one a later move is measured from, reporting nothing. As a
+   * morph moves the switch, the pass it resumes measures from the state published last.
    */
   override connect(): void {
     this.#releaseDefaultsRewrittenWhileAway();
+    this.#fields.connect();
     this.#reconcileDefaults();
     this.#mirrorField(false);
-    this.#committedChecked = this.#checked;
+    if (!this.#pass.isResuming(this.element)) this.#committedChecked = this.#checked;
     this.#listeners.add(this.element, "click", this.#onClickCapture, { capture: true });
     this.#pass.observe(this.element);
     this.#observeAttributes();
@@ -128,7 +137,8 @@ export class SwitchController extends Controller<HTMLElement> {
   }
 
   /** Brings the field that stays to the current state when an earlier one leaves. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     this.#pass.schedule();
   }
 
@@ -208,9 +218,8 @@ export class SwitchController extends Controller<HTMLElement> {
 
   /** Mirrors the checked state into the optional form field. */
   #mirrorField(notify: boolean): void {
-    if (!this.hasFieldTarget) return;
-    const moved = writeField(this.fieldTarget, this.#checked ? "true" : "false");
-    if (moved && notify) commitField(this.fieldTarget);
+    const field = mirrorValue(this.#fields, this.#checked ? "true" : "false");
+    if (field && notify) commitField(field);
   }
 
   /** Records a newly introduced default without claiming authored markup. */

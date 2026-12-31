@@ -6,6 +6,7 @@ import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /*
@@ -179,13 +180,16 @@ describe("DirectUploadController", () => {
     expect(announcements).toEqual(["late.png uploaded"]);
   });
 
-  it("re-arms removeOnDone across an in-page move and never removes failed rows", async () => {
+  it("restarts the full removal delay for only completed rows after an in-page move", async () => {
     await mount('data-stimeo--direct-upload-remove-on-done-value="true"');
     fire("direct-upload:initialize", { id: 1, file: { name: "a.png" } });
     fire("direct-upload:end", { id: 1, file: { name: "a.png" } });
+    const completed = firstRow();
     fire("direct-upload:initialize", { id: 2, file: { name: "b.png" } });
     fire("direct-upload:error", { id: 2, file: { name: "b.png" }, error: "boom" });
     fire("direct-upload:end", { id: 2, file: { name: "b.png" } });
+    fire("direct-upload:initialize", { id: 3, file: { name: "c.png" } });
+    vi.advanceTimersByTime(REMOVE_DELAY / 2);
 
     // Moving the element disconnects and reconnects the same instance; the
     // teardown cancelled the pending removal, so connect() re-arms it.
@@ -194,9 +198,15 @@ describe("DirectUploadController", () => {
     shelter.append(element());
     await vi.advanceTimersByTimeAsync(0);
 
-    vi.advanceTimersByTime(REMOVE_DELAY);
-    expect(rows()).toHaveLength(1);
-    expect(firstRow().getAttribute("data-upload-state")).toBe("error");
+    vi.advanceTimersByTime(REMOVE_DELAY / 2);
+    expect(completed.isConnected).toBe(true);
+    vi.advanceTimersByTime(REMOVE_DELAY / 2 - 1);
+    expect(completed.isConnected).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(rows().map((row) => row.getAttribute("data-upload-state"))).toEqual([
+      "error",
+      "uploading",
+    ]);
   });
 
   it("keeps a pending removal through turbo:before-cache", async () => {
@@ -299,6 +309,26 @@ describe("DirectUploadController", () => {
     // Generated rows only ever live under the current list.
     expect(oldList.children).toHaveLength(0);
     expect(rows()).toHaveLength(1);
+  });
+
+  it("goes on in its list when another one stood first only while its token was away", async () => {
+    await mount();
+    const behind = document.createElement("div");
+    behind.setAttribute("data-stimeo--direct-upload-target", "list");
+    list().after(behind);
+    await vi.advanceTimersByTimeAsync(0);
+
+    gap.withoutAttribute(list(), "data-stimeo--direct-upload-target", () =>
+      fire("direct-upload:initialize", { id: 1, file: { name: "a.png" } }),
+    );
+    expect(behind.children).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(0);
+    fire("direct-upload:progress", { id: 1, progress: 40, file: { name: "a.png" } });
+
+    expect(behind.children).toHaveLength(0);
+    expect(list().children).toHaveLength(1);
+    expect(firstRow().getAttribute("aria-valuenow")).toBe("40");
+    expect(element().getAttribute("data-upload-progress")).toBe("40");
   });
 
   it("reports no upload a restored page no longer shows", async () => {
@@ -838,6 +868,18 @@ describe("DirectUploadController", () => {
     expect(rows()).toHaveLength(1);
   });
 
+  it("keeps just one removal timer per completed row while connected", async () => {
+    await mountQuiet('data-stimeo--direct-upload-remove-on-done-value="true"');
+    const instance = controller();
+    fire("direct-upload:end", { id: 1, file: { name: "a.png" } });
+    fire("direct-upload:initialize", { id: 2, file: { name: "b.png" } });
+    expect(vi.getTimerCount()).toBe(1);
+    instance.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+    instance.connect();
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
   it("marks every row it renders with its upload id", async () => {
     await mount();
     fire("direct-upload:initialize", { id: 1, file: { name: "a.png" } });
@@ -1186,4 +1228,27 @@ describe("DirectUploadController", () => {
     fire("direct-upload:end", { id: 2, file: { name: "b.png" } });
     await expectNoA11yViolations(query("#harness"));
   });
+});
+
+/** What DirectUploadController writes, or reads, while the token of one of its targets is briefly away. */
+describe("DirectUploadController with a target that is briefly not one", () => {
+  const uploads = (id: number) => () =>
+    document.dispatchEvent(
+      new CustomEvent("direct-upload:initialize", { detail: { id, file: { name: "a.png" } } }),
+    );
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "direct-upload",
+      DirectUploadController,
+      (part) => `
+    <ul ${part("list")}></ul>
+    <template ${part("row")}><li id="upload" role="progressbar"><span data-field="name"></span></li></template>`,
+      "",
+      {
+        list: gap.read(uploads(1), uploads(2)),
+        row: gap.read(uploads(1), uploads(2)),
+      },
+    ),
+  ]);
 });

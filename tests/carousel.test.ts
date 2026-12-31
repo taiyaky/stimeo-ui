@@ -6,6 +6,7 @@ import { expectNoA11yViolations } from "./helpers/a11y";
 import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import { describeTargetGap, gapCases, keys, type Part, read } from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 const markup = (attrs = "") => `
@@ -1385,23 +1386,27 @@ describe("CarouselController", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       expect(edges).toEqual(["pause"]);
-      expect(host.dataset.state).toBe("paused");
+      expect(host.dataset.state).toBeUndefined();
     });
 
     it("ends the run with pause when the identifier leaves a carousel still in the document", async () => {
       // A morph that drops the controller keeps the element, and the level hook
-      // must stop claiming a rotation nothing drives any more.
+      // must stop claiming a rotation nothing drives any more: it reads `paused`
+      // where `pause` is heard, and goes back to the author's value after that.
       await start(
         'data-stimeo--carousel-autoplay-value="true" data-stimeo--carousel-interval-value="500"',
       );
       const host = root();
       const edges = recordRunEdges();
+      const heard: unknown[] = [];
+      host.addEventListener("stimeo--carousel:pause", () => heard.push(host.dataset.state));
 
       host.setAttribute("data-controller", "");
       await vi.advanceTimersByTimeAsync(0);
 
       expect(edges).toEqual(["pause"]);
-      expect(host.dataset.state).toBe("paused");
+      expect(heard).toEqual(["paused"]);
+      expect(host.dataset.state).toBeUndefined();
       vi.advanceTimersByTime(2000);
       expect(states()).toEqual([null, null, null]);
       expect(slides().map((slide) => slide.hidden)).toEqual([false, true, true]);
@@ -2370,6 +2375,19 @@ describe("CarouselController", () => {
       expect(repairs).toEqual([{ index: 0, total: 4 }]);
     });
 
+    it("shows the first of two active slides once a script put the carousel elsewhere", async () => {
+      await startMovable("");
+      click(pickers()[2]);
+      const slide = document.createElement("div");
+      slide.dataset.state = "active";
+      slide.setAttribute("data-stimeo--carousel-target", "slide");
+
+      viewport().prepend(slide);
+      await moveRoot();
+
+      expect(states()).toEqual(["active", "inactive", "inactive", "inactive"]);
+    });
+
     it("re-establishes selection and the Tab stop when the active pair is removed", async () => {
       await start();
       click(pickers()[2]);
@@ -2692,3 +2710,93 @@ describe("CarouselController", () => {
     });
   });
 });
+
+const rotates = (controller: Record<string, () => unknown>) => void controller.togglePlay?.();
+const carousel = (part: Part) => `
+  <button id="toggle" type="button" data-stimeo--carousel-target="playToggle">Rotate</button>
+  <div ${part("viewport")}>
+    <div role="group" aria-label="1 of 2" data-stimeo--carousel-target="slide">One</div>
+    <div role="group" aria-label="2 of 2" data-stimeo--carousel-target="slide">Two</div>
+  </div>
+  <div ${part("pickerList", "list")} role="tablist" aria-label="Slides" style="direction: rtl">
+    <button id="one" type="button" role="tab" data-stimeo--carousel-target="picker">One</button>
+    <button id="two" type="button" role="tab" data-stimeo--carousel-target="picker">Two</button>
+    <button id="three" type="button" role="tab" data-stimeo--carousel-target="picker">Three</button>
+  </div>`;
+describe("a slide whose target attribute is away for a moment", () => {
+  let application: Application;
+
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.innerHTML = "";
+  });
+
+  it("still counts, so a step taken meanwhile shows the slide it would without the gap", async () => {
+    document.body.innerHTML = markup();
+    application = Application.start();
+    application.register("stimeo--carousel", CarouselController);
+    await tick();
+    const [first, second, third] = ["s1", "s2", "s3"].map(
+      (id) => document.getElementById(id) as HTMLElement,
+    ) as [HTMLElement, HTMLElement, HTMLElement];
+    const name = "data-stimeo--carousel-target";
+    const next = document.querySelector<HTMLElement>(`[${name}="next"]`);
+
+    second.removeAttribute(name);
+    next?.click();
+    second.setAttribute(name, "slide");
+    await tick();
+
+    expect([first, second, third].map((slide) => slide.dataset.state)).toEqual([
+      "inactive",
+      "active",
+      "inactive",
+    ]);
+    expect([first, second, third].map((slide) => slide.hidden)).toEqual([true, false, true]);
+  });
+
+  it("gets the author's attributes back once it stays away", async () => {
+    document.body.innerHTML = markup();
+    application = Application.start();
+    application.register("stimeo--carousel", CarouselController);
+    await tick();
+    const second = document.getElementById("s2") as HTMLElement;
+
+    second.removeAttribute("data-stimeo--carousel-target");
+    await tick();
+
+    expect(second.dataset.state).toBeUndefined();
+    expect([second.hidden, second.hasAttribute("inert")]).toEqual([true, false]);
+  });
+
+  it("does not count once it lost the attribute while the carousel was off the page", async () => {
+    document.body.innerHTML = markup();
+    application = Application.start();
+    application.register("stimeo--carousel", CarouselController);
+    await tick();
+    const host = document.querySelector("section") as HTMLElement;
+    const [second, third] = ["s2", "s3"].map((id) => document.getElementById(id) as HTMLElement);
+    host.remove();
+    await tick();
+    second?.removeAttribute("data-stimeo--carousel-target");
+    document.body.append(host);
+    await tick();
+
+    host.querySelector<HTMLElement>('[data-stimeo--carousel-target="next"]')?.click();
+
+    expect(second?.dataset.state).toBeUndefined();
+    expect(third?.dataset.state).toBe("active");
+  });
+});
+
+describeTargetGap(
+  gapCases("carousel", CarouselController, carousel, 'aria-label="Photos"', {
+    viewport: {
+      open: rotates,
+      close: rotates,
+      attributes: ["aria-live", "aria-atomic"],
+      former: "same",
+    },
+    pickerList: read(keys("ArrowRight", "one"), keys("ArrowLeft", "three")),
+  }),
+);

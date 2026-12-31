@@ -1,18 +1,31 @@
 <%# The external button toggles the focus scope. Activation focuses the input
     and keeps Tab within the scope. Escape or Release restores focus.
-    The surrounding content remains interactive. %>
-<div class="focus-demo">
+    The surrounding content remains interactive.
+    The scope's id keeps it trapped, or released, when a Turbo morph renders the page again.
+    demos--focus is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/focus.
+    Save it as app/javascript/controllers/demos/focus_controller.js.
+    The button starts disabled and stays so until that controller has reached the scope's.
+    autocomplete="off" keeps Firefox from enabling it early on a reload. %>
+<div class="focus-demo" data-controller="demos--focus"
+     data-action="stimeo--focus:activate->demos--focus#updateButton
+                  stimeo--focus:deactivate->demos--focus#updateButton"
+     data-demos--focus-activate-value="<%= t('components.focus.demo.activate') %>"
+     data-demos--focus-deactivate-value="<%= t('components.focus.demo.deactivate') %>"
+     data-demos--focus-stimeo--focus-outlet="#focus-demo-scope">
   <button
     type="button"
     class="demo-trigger"
-    data-focus-demo-activate
-    aria-pressed="false"
-    data-activate-label="<%= t('components.focus.demo.activate') %>"
-    data-deactivate-label="<%= t('components.focus.demo.deactivate') %>">
+    disabled
+    autocomplete="off"
+    data-demos--focus-target="button"
+    data-action="click->demos--focus#toggle
+                 turbo:morph-element->demos--focus#updateButton"
+    aria-pressed="false">
     <%= t("components.focus.demo.activate") %>
   </button>
 
-  <div class="focus-demo__scope" data-controller="stimeo--focus">
+  <div id="focus-demo-scope" class="focus-demo__scope" data-controller="stimeo--focus">
     <p class="focus-demo__hint"><%= t("components.focus.demo.hint") %></p>
     <label class="focus-demo__field">
       <span><%= t("components.focus.demo.field") %></span>

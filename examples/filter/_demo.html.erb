@@ -62,7 +62,10 @@
     <% end %>
   </ul>
 
-  <p class="filter-demo__empty" role="status" data-stimeo--filter-target="empty" hidden>
-    <%= t("components.filter.demo.empty") %>
-  </p>
+  <%# The role="status" element never hides, so that a screen reader announces the message. %>
+  <div role="status">
+    <p class="filter-demo__empty" data-stimeo--filter-target="empty" hidden>
+      <%= t("components.filter.demo.empty") %>
+    </p>
+  </div>
 </div>

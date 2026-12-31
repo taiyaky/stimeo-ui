@@ -2,17 +2,25 @@
     has aria-current="page". The disclosure button controls the three middle
     items listed in aria-controls. The links are local fragments with Turbo
     disabled. For normal Turbo navigation, use destination URLs and remove
-    data-turbo="false". %>
-<div id="breadcrumb-demo" class="breadcrumb-demo" data-turbo="false">
+    data-turbo="false".
+    demos--width-slider is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/breadcrumb.
+    Save it as app/javascript/controllers/demos/width_slider_controller.js. %>
+<div id="breadcrumb-demo" class="breadcrumb-demo" data-turbo="false"
+     data-controller="demos--width-slider">
   <%# The width slider controls how much room the trail has before it collapses. %>
   <label class="demo-width-control">
     <span><%= t("components.breadcrumb.demo.width") %></span>
-    <input type="range" min="220" max="640" value="352" data-breadcrumb-demo-width>
+    <input type="range" min="220" max="640" value="352"
+           data-demos--width-slider-target="slider"
+           data-action="input->demos--width-slider#resize">
   </label>
 
   <nav
     class="breadcrumb"
+    style="max-width: 352px;"
     data-controller="stimeo--breadcrumb"
+    data-demos--width-slider-target="box"
     aria-label="<%= t("components.breadcrumb.demo.label") %>">
     <ol class="breadcrumb__list" data-stimeo--breadcrumb-target="list">
       <li class="breadcrumb__item">
@@ -20,6 +28,7 @@
       </li>
       <li class="breadcrumb__item" data-stimeo--breadcrumb-target="ellipsis" hidden>
         <button
+          id="breadcrumb-more"
           type="button"
           class="breadcrumb__ellipsis"
           aria-expanded="false"

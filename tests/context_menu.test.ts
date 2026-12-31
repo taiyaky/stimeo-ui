@@ -7,7 +7,7 @@ import { keyEvent, press as pressKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
  * Behavioral tests for {@link ContextMenuController}: contextmenu/keyboard
@@ -306,7 +306,7 @@ describe("ContextMenuController", () => {
     expect(menu().hidden).toBe(false);
   });
 
-  it("leaves Escape to the page after disconnect", () => {
+  it("leaves Escape to the page after disconnect", async () => {
     const instance = application.getControllerForElementAndIdentifier(
       query("[data-controller='stimeo--context-menu']"),
       "stimeo--context-menu",
@@ -314,6 +314,7 @@ describe("ContextMenuController", () => {
     contextmenu(0, 0);
 
     instance.disconnect();
+    await flushMicrotasks();
     const pressed = press(query("#copy"), "Escape");
 
     expect(pressed.defaultPrevented).toBe(false);
@@ -379,10 +380,12 @@ describe("ContextMenuController", () => {
       copy.setAttribute("data-state", "closed");
       return copy;
     };
-    /** A server-rendered copy of the menu with `hidden` as given and no coordinate. */
+    /**
+     * A server-rendered copy of the menu with `hidden` as given and no coordinate: the same item
+     * by its id.
+     */
     const staleMenu = (hidden: boolean): HTMLElement => {
       const copy = menu().cloneNode(true) as HTMLElement;
-      copy.id = "ctx-successor";
       copy.removeAttribute("style");
       copy.hidden = hidden;
       for (const item of copy.querySelectorAll("[id]")) item.removeAttribute("id");
@@ -534,16 +537,53 @@ describe("ContextMenuController", () => {
       },
     );
 
-    it("focuses the menu replaced synchronously by an open subscriber", () => {
+    it("opens the menu that took over in the same task, and leaves the earlier one alone", () => {
+      const original = menu();
       const successor = staleMenu(true);
+      const shown: string[] = [];
+      root().addEventListener(
+        "stimeo--context-menu:open",
+        () =>
+          shown.push(...[successor, original].filter(({ hidden }) => !hidden).map(({ id }) => id)),
+        { once: true },
+      );
+      original.before(successor);
+      contextmenu(30, 40);
+
+      expect(shown).toEqual([successor.id]);
+      expect(coordinate(successor)).toEqual(["30px", "40px"]);
+      expect(coordinate(original)).toEqual(["", ""]);
+      expect(document.activeElement).toBe(successor.querySelector("[role='menuitem']"));
+    });
+
+    it("focuses the menu replaced synchronously by an open subscriber, once it is shown", () => {
+      const successor = staleMenu(true);
+      const shownAtFocus: boolean[] = [];
+      successor.addEventListener("focusin", () => shownAtFocus.push(!successor.hidden));
       root().addEventListener("stimeo--context-menu:open", () => menu().replaceWith(successor), {
         once: true,
       });
       contextmenu(10, 20);
 
+      // A browser gives no focus to an item of a hidden menu.
+      expect(shownAtFocus).toEqual([true]);
       expect(successor.hidden).toBe(false);
       expect(coordinate(successor)).toEqual(["10px", "20px"]);
       expect(document.activeElement).toBe(successor.querySelector("[role='menuitem']"));
+    });
+
+    it("reads closed on the region when an open subscriber hides the menu", () => {
+      root().addEventListener(
+        "stimeo--context-menu:open",
+        () => {
+          menu().hidden = true;
+        },
+        { once: true },
+      );
+      contextmenu(10, 20);
+
+      expect(region().getAttribute("data-state")).toBe("closed");
+      expect(menu().contains(document.activeElement)).toBe(false);
     });
 
     it("keeps coordinates written by the page while moving between menus", async () => {
@@ -936,10 +976,11 @@ describe("ContextMenuController", () => {
 
     it.each([true, false])(
       "uses the region geometry only when its target exists (%s)",
-      (present) => {
+      async (present) => {
         const anchor = region();
         vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 40, 80, 100));
         if (!present) anchor.removeAttribute("data-stimeo--context-menu-target");
+        await tick();
         instance().open();
         expect(menu().style.getPropertyValue("--stimeo--context-menu-x")).toBe(
           present ? "60px" : "0px",
@@ -962,18 +1003,22 @@ describe("ContextMenuController", () => {
       },
     );
 
-    it.each(["open", "close"])("tolerates a removed menu target when asked to %s", (operation) => {
-      instance().open();
-      expect(menu().hidden).toBe(false);
-      instance().activate();
-      expect(menu().hidden).toBe(true);
-      const removed = menu();
-      removed.removeAttribute("data-stimeo--context-menu-target");
-      expect(() =>
-        operation === "open" ? instance().open() : instance().activate(),
-      ).not.toThrow();
-      expect(removed.hidden).toBe(true);
-    });
+    it.each(["open", "close"])(
+      "tolerates a removed menu target when asked to %s",
+      async (operation) => {
+        instance().open();
+        expect(menu().hidden).toBe(false);
+        instance().activate();
+        expect(menu().hidden).toBe(true);
+        const removed = menu();
+        removed.removeAttribute("data-stimeo--context-menu-target");
+        await tick();
+        expect(() =>
+          operation === "open" ? instance().open() : instance().activate(),
+        ).not.toThrow();
+        expect(removed.hidden).toBe(true);
+      },
+    );
 
     it.each(["unowned", "owned"])(
       "moves up from an %s key host with a normal forward control",

@@ -1,25 +1,33 @@
 <%# Markup for the switch (APG Switch) demo.
     The controller element itself is a role="switch" button, with state expressed only via
-    aria-checked. Space/Enter and click toggle it. The look switches on aria-checked in
-    the Playground's CSS. %>
-<button
-  type="button"
-  class="switch"
-  role="switch"
-  aria-checked="false"
-  data-controller="stimeo--switch"
-  data-action="click->stimeo--switch#toggle keydown->stimeo--switch#onKeydown">
-  <span class="switch__track" aria-hidden="true"><span class="switch__thumb"></span></span>
-  <span class="switch__label"><%= t("components.switch.demo.label") %></span>
-  <%# The hidden field carries the on/off state into the form; it is optional.
-      A hidden input is not interactive content, so it is valid inside the button. %>
-  <input type="hidden" name="notify" data-stimeo--switch-target="field" />
-</button>
+    aria-checked. Space, Enter and clicks toggle the switch. The demo styles each
+    state with the aria-checked attribute selector.
+    demos--field-readout is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/switch.
+    Save it as app/javascript/controllers/demos/field_readout_controller.js. %>
+<div data-controller="demos--field-readout"
+     data-demos--field-readout-empty-value="<%= t("catalog.readout.empty") %>"
+     data-action="change->demos--field-readout#update
+                  stimeo--switch:reconcile->demos--field-readout#update">
+  <button
+    type="button"
+    class="switch"
+    role="switch"
+    aria-checked="false"
+    data-controller="stimeo--switch"
+    data-action="click->stimeo--switch#toggle keydown->stimeo--switch#onKeydown">
+    <span class="switch__track" aria-hidden="true"><span class="switch__thumb"></span></span>
+    <span class="switch__label"><%= t("components.switch.demo.label") %></span>
+    <%# The hidden field carries the on/off state into the form; it is optional.
+        A hidden input is not interactive content, so it is valid inside the button. %>
+    <input type="hidden" name="notify" data-stimeo--switch-target="field" />
+  </button>
 
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.field") %></span>
-  <span class="demo-readout__value" data-readout
-        data-empty-text="<%= t("catalog.readout.empty") %>">—</span>
-</p>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.field") %></span>
+    <span class="demo-readout__value" data-demos--field-readout-target="output"
+          data-action="turbo:morph-element->demos--field-readout#update">—</span>
+  </p>
+</div>

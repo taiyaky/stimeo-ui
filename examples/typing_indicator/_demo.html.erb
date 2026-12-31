@@ -7,11 +7,12 @@
     localizable; {name}/{names} are substituted by the controller. The status slot is
     plain visible copy — assistive tech is reached through the page's shared announcer
     instead, so the announce-one/announce-many values carry the spoken wording with
-    the same {name}/{names} syntax. Leaving them off shows the indicator without announcing it. %>
+    the same {name}/{names} syntax. Leaving them off shows the indicator without announcing it.
+    The id lets the data hook stay while a Turbo morph renders the page again. %>
 <% guest = t("components.typing_indicator.demo.guest_name", token: SecureRandom.hex(2)) %>
 <% announce_one = t("components.typing_indicator.demo.announce_one") %>
 <% announce_many = t("components.typing_indicator.demo.announce_many") %>
-<div class="typing-demo"
+<div id="typing-demo" class="typing-demo"
      data-controller="stimeo--typing-indicator"
      data-stimeo--typing-indicator-channel-value="TypingChannel"
      data-stimeo--typing-indicator-params-value='{"room":"<%= TypingChannel::ROOM %>"}'

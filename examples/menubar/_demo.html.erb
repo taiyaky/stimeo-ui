@@ -3,85 +3,96 @@
     handles roving between top items (left/right keys), opening a menu with
     ArrowDown/Enter, up/down movement and typeahead within a menu, moving sideways to
     an adjacent menu, returning on Escape, and closing on outside click / Tab. Top
-    items ↔ menus are linked via aria-controls / id. The look is in demo.css. %>
-<div
-  class="menubar"
-  data-controller="stimeo--menubar"
-  role="menubar"
-  aria-label="<%= t("components.menubar.demo.label") %>"
->
-  <button
-    type="button"
-    class="demo-baritem"
-    role="menuitem"
-    aria-haspopup="menu"
-    aria-expanded="false"
-    aria-controls="menubar-file"
-    data-stimeo--menubar-target="top"
-    data-action="click->stimeo--menubar#toggle keydown->stimeo--menubar#onTopKeydown">
-    <%= t("components.menubar.demo.menus.file.label") %>
-  </button>
-  <ul
-    id="menubar-file"
-    class="menubar__menu"
-    role="menu"
-    aria-label="<%= t("components.menubar.demo.menus.file.label") %>"
-    hidden
-    data-stimeo--menubar-target="menu"
+    items ↔ menus are linked via aria-controls / id. With an id of its own, a top item
+    also keeps the tab stop when Turbo morphs the page. The look is in demo.css.
+    demos--event-readout is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/menubar.
+    Save it as app/javascript/controllers/demos/event_readout_controller.js. %>
+<div data-controller="demos--event-readout"
+     data-action="stimeo--menubar:open->demos--event-readout#show
+                  stimeo--menubar:close->demos--event-readout#show">
+  <div
+    class="menubar"
+    data-controller="stimeo--menubar"
+    role="menubar"
+    aria-label="<%= t("components.menubar.demo.label") %>"
   >
-    <% %w[new open save].each do |action| %>
-      <li role="none">
-        <button
-          type="button"
-          class="demo-menuitem"
-          role="menuitem"
-          tabindex="-1"
-          data-stimeo--menubar-target="item"
-          data-action="click->stimeo--menubar#activate keydown->stimeo--menubar#onItemKeydown">
-          <%= t("components.menubar.demo.menus.file.items.#{action}") %>
-        </button>
-      </li>
-    <% end %>
-  </ul>
+    <button
+      id="menubar-file-top"
+      type="button"
+      class="demo-baritem"
+      role="menuitem"
+      aria-haspopup="menu"
+      aria-expanded="false"
+      aria-controls="menubar-file"
+      data-stimeo--menubar-target="top"
+      data-action="click->stimeo--menubar#toggle keydown->stimeo--menubar#onTopKeydown">
+      <%= t("components.menubar.demo.menus.file.label") %>
+    </button>
+    <ul
+      id="menubar-file"
+      class="menubar__menu"
+      role="menu"
+      aria-label="<%= t("components.menubar.demo.menus.file.label") %>"
+      hidden
+      data-stimeo--menubar-target="menu"
+    >
+      <% %w[new open save].each do |action| %>
+        <li role="none">
+          <button
+            type="button"
+            class="demo-menuitem"
+            role="menuitem"
+            tabindex="-1"
+            data-stimeo--menubar-target="item"
+            data-action="click->stimeo--menubar#activate keydown->stimeo--menubar#onItemKeydown">
+            <%= t("components.menubar.demo.menus.file.items.#{action}") %>
+          </button>
+        </li>
+      <% end %>
+    </ul>
 
-  <button
-    type="button"
-    class="demo-baritem"
-    role="menuitem"
-    aria-haspopup="menu"
-    aria-expanded="false"
-    aria-controls="menubar-edit"
-    data-stimeo--menubar-target="top"
-    data-action="click->stimeo--menubar#toggle keydown->stimeo--menubar#onTopKeydown">
-    <%= t("components.menubar.demo.menus.edit.label") %>
-  </button>
-  <ul
-    id="menubar-edit"
-    class="menubar__menu"
-    role="menu"
-    aria-label="<%= t("components.menubar.demo.menus.edit.label") %>"
-    hidden
-    data-stimeo--menubar-target="menu"
-  >
-    <% %w[cut copy paste].each do |action| %>
-      <li role="none">
-        <button
-          type="button"
-          class="demo-menuitem"
-          role="menuitem"
-          tabindex="-1"
-          data-stimeo--menubar-target="item"
-          data-action="click->stimeo--menubar#activate keydown->stimeo--menubar#onItemKeydown">
-          <%= t("components.menubar.demo.menus.edit.items.#{action}") %>
-        </button>
-      </li>
-    <% end %>
-  </ul>
+    <button
+      id="menubar-edit-top"
+      type="button"
+      class="demo-baritem"
+      role="menuitem"
+      aria-haspopup="menu"
+      aria-expanded="false"
+      aria-controls="menubar-edit"
+      data-stimeo--menubar-target="top"
+      data-action="click->stimeo--menubar#toggle keydown->stimeo--menubar#onTopKeydown">
+      <%= t("components.menubar.demo.menus.edit.label") %>
+    </button>
+    <ul
+      id="menubar-edit"
+      class="menubar__menu"
+      role="menu"
+      aria-label="<%= t("components.menubar.demo.menus.edit.label") %>"
+      hidden
+      data-stimeo--menubar-target="menu"
+    >
+      <% %w[cut copy paste].each do |action| %>
+        <li role="none">
+          <button
+            type="button"
+            class="demo-menuitem"
+            role="menuitem"
+            tabindex="-1"
+            data-stimeo--menubar-target="item"
+            data-action="click->stimeo--menubar#activate keydown->stimeo--menubar#onItemKeydown">
+            <%= t("components.menubar.demo.menus.edit.items.#{action}") %>
+          </button>
+        </li>
+      <% end %>
+    </ul>
+  </div>
+
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--event-readout-target="output"
+          data-action="turbo:morph-element->demos--event-readout#keepText">—</span>
+  </p>
 </div>
-
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout>—</span>
-</p>

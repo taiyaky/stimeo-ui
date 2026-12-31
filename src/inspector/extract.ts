@@ -8,6 +8,31 @@
 
 const NAMESPACE_PREFIX = "stimeo--";
 
+/** The named character references that escaping text for HTML writes. */
+const NAMED_REFERENCES: ReadonlyMap<string, string> = new Map([
+  ["amp", "&"],
+  ["apos", "'"],
+  ["gt", ">"],
+  ["lt", "<"],
+  ["quot", '"'],
+]);
+
+/**
+ * The value a browser reads from attribute text as written, with numeric references and
+ * the named ones that escaping produces replaced: `{&quot;a&quot;:1}` → `{"a":1}`.
+ * Other names stay as written.
+ */
+export function decodeCharacterReferences(text: string): string {
+  return text.replace(
+    /&(?:#(\d+)|#[xX]([\da-fA-F]+)|([a-z]+));/g,
+    (reference, decimal?: string, hex?: string, name?: string) => {
+      if (name !== undefined) return NAMED_REFERENCES.get(name) ?? reference;
+      const code = decimal === undefined ? Number.parseInt(hex ?? "", 16) : Number(decimal);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "\uFFFD";
+    },
+  );
+}
+
 /**
  * Converts a Stimulus value name to its attribute token, mirroring Stimulus's
  * own dasherize (e.g. `rootMargin` → `root-margin`).
@@ -139,6 +164,10 @@ export interface ActionDescriptor {
    * points at the descriptor's start, which is where one would be spelled.
    */
   readonly eventStart: number;
+  /** Whether the listener stands on the window or the document instead of the element. */
+  readonly global: boolean;
+  /** Whether the `:self` option limits it to events dispatched on the element itself. */
+  readonly self: boolean;
 }
 
 /** The element a descriptor is written on, as far as the event default needs it. */
@@ -167,6 +196,9 @@ const DEFAULT_EVENT_NAMES: Readonly<Record<string, string>> = {
   textarea: "input",
 };
 
+/** The arrow after a descriptor's event, plain or escaped as a Rails helper writes it. */
+const ARROW = /->|-&gt;/;
+
 /** The event an omitted descriptor resolves to on `host`, or `""` for none. */
 function defaultEventFor(host: DescriptorHost | undefined): string {
   if (!host) return "";
@@ -194,25 +226,32 @@ export function actionDescriptors(
     const hash = descriptor.indexOf("#");
     if (hash === -1) continue;
     let lhs = descriptor.slice(0, hash);
-    const arrow = lhs.indexOf("->");
+    const arrow = ARROW.exec(lhs);
     let eventType = "";
-    if (arrow !== -1) {
-      eventType = lhs.slice(0, arrow);
-      lhs = lhs.slice(arrow + 2);
+    let global = false;
+    if (arrow) {
+      eventType = lhs.slice(0, arrow.index);
+      lhs = lhs.slice(arrow.index + arrow[0].length);
       const at = eventType.indexOf("@");
-      if (at !== -1) eventType = eventType.slice(0, at);
+      if (at !== -1) {
+        eventType = eventType.slice(0, at);
+        global = true;
+      }
     } else {
       eventType = defaultEventFor(host);
     }
     if (!lhs.startsWith(NAMESPACE_PREFIX)) continue;
-    const method = /^[a-zA-Z_$][\w$]*/.exec(descriptor.slice(hash + 1))?.[0] ?? "";
+    const call = descriptor.slice(hash + 1);
+    const method = /^[a-zA-Z_$][\w$]*/.exec(call)?.[0] ?? "";
     descriptors.push({
       identifier: lhs,
-      identifierStart: start + (arrow === -1 ? 0 : arrow + 2),
+      identifierStart: start + hash - lhs.length,
       method,
       methodStart: start + hash + 1,
       eventType,
       eventStart: start,
+      global,
+      self: call.split(":").includes("self", 1),
     });
   }
   return descriptors;

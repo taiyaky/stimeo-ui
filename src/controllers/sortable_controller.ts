@@ -1,12 +1,13 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { isRtl } from "../utils/logical_scroll";
 import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
-import { TransientHooks } from "../utils/transient_hooks";
-
-/** The hook a connection may find written by an earlier, now-gone one. */
-const TRANSIENT = new TransientHooks({ attributes: ["data-sortable-dragging"] });
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { targetSelector } from "../utils/target_selector";
 
 /** The four steps a consumer can give wording to. */
 type AnnounceKey = "grabbed" | "moved" | "dropped" | "canceled";
@@ -28,6 +29,42 @@ interface SortSession {
   lastPrimary: number;
 }
 
+/** The items of a list by name, in their order; `null` where one of them has no name of its own. */
+type Order = readonly string[] | null;
+
+/** The order the user gave the items, and the order of the page it replaced. */
+interface OwnOrder {
+  readonly before: Order;
+  readonly now: Order;
+}
+
+/** What an item is known by in the page the server renders next: its `id` and `data-value`. */
+const nameOf = (item: Element): string => `${item.id} ${item.getAttribute("data-value") ?? ""}`;
+
+const orderOf = (items: readonly Element[]): Order => {
+  const names = items.map(nameOf);
+  return names.includes(" ") || new Set(names).size < names.length ? null : names;
+};
+
+const isSameOrder = (one: Order | undefined, other: Order | undefined): boolean =>
+  !!one && one.join("\n") === other?.join("\n");
+
+/** The most of `places` that stand in ascending order already. */
+const inOrder = (places: readonly number[]): Set<number> => {
+  /** The place that ends the shortest run of each length, and the one before each place. */
+  const ends: number[] = [];
+  const previous = new Map<number, number | undefined>();
+  for (const place of places) {
+    let at = ends.length;
+    while ((ends[at - 1] ?? -1) > place) at -= 1;
+    previous.set(place, ends[at - 1]);
+    ends[at] = place;
+  }
+  const run = new Set<number>();
+  for (let place = ends.at(-1); place !== undefined; place = previous.get(place)) run.add(place);
+  return run;
+};
+
 /**
  * Headless, accessible **sortable** (single-list reorder) — the a11y-first
  * drag-and-drop that is the flagship consumer of the
@@ -42,10 +79,11 @@ interface SortSession {
  * (WCAG 2.1.1 / 2.5.7 / 4.1.3).
  *
  * Markup contract (identifier: `stimeo--sortable`):
- *   <div data-controller="stimeo--sortable">
+ *   <div id="cards" data-controller="stimeo--sortable">
  *     <ul data-stimeo--sortable-target="list" data-controller="stimeo--roving"
  *         data-stimeo--roving-orientation-value="vertical">
- *       <li data-stimeo--sortable-target="item" data-stimeo--sortable-name="Card A"
+ *       <li id="card_7" data-stimeo--sortable-target="item"
+ *           data-stimeo--sortable-name="Card A"
  *           data-controller="stimeo--pointer-drag"
  *           data-stimeo--pointer-drag-axis-value="y">
  *         <span>Card A</span>
@@ -82,9 +120,18 @@ interface SortSession {
  * broadcast makes the board collaborative). The DOM order is the single source
  * of truth: items are read live on every event, so rows appended by Turbo need
  * no rewiring, and a Turbo cache restore reconnects idempotently (`connect()`
- * clears the transient root hook; a drag cannot survive a navigation). The event
- * listeners and a pending lost-item check are all it holds, and `disconnect()`
- * releases both. Multi-list / kanban, nested DnD, auto-scroll at the edges, and
+ * clears the transient root hook; a drag cannot survive a navigation).
+ *
+ * **A Turbo morph leaves the user's order standing** as long as the server renders
+ * the items in the order they had before the user moved one: that page knows
+ * nothing of the move. Any other order is the server's own word and is followed,
+ * and so is a page with an item more or less. Each item needs an `id` (or a
+ * `data-value`) of its own for that. A server that refuses the move renders the
+ * same order as before, so the page has to put it back itself: replace the list
+ * without a morph. An item being moved stays held, in its place, through a morph
+ * and through a move of the list within the page.
+ *
+ * Multi-list / kanban, nested DnD, auto-scroll at the edges, and
  * virtualized lists are deliberately out of this single-list scope.
  */
 export class SortableController extends Controller<HTMLElement> {
@@ -98,8 +145,7 @@ export class SortableController extends Controller<HTMLElement> {
   };
   static events = ["reorder"] as const;
 
-  declare readonly hasListTarget: boolean;
-  declare readonly listTarget: HTMLElement;
+  declare readonly listTargets: HTMLElement[];
   declare readonly itemTargets: HTMLElement[];
   declare orientationValue: string;
   declare announceGrabbedTextValue: string;
@@ -107,18 +153,39 @@ export class SortableController extends Controller<HTMLElement> {
   declare announceDroppedTextValue: string;
   declare announceCanceledTextValue: string;
 
+  /** The element that lays the items out, whose writing direction a horizontal move follows. */
+  readonly #lists = new HeldTarget(this, "list", () => this.listTargets);
+  readonly #dragging = new AttributeLease("data-sortable-dragging", this);
   #session: SortSession | null = null;
-  /** Defers the lost-item check to after the mutation batch (see below). */
-  readonly #settle = new MicrotaskCoalescer(() => this.#dropLostSession());
+  /** The order on the page while it is the user's, and nothing else has changed it since. */
+  #own: OwnOrder | null = null;
+  /** Whether the morph under way renders the order the user's replaced. */
+  #rendersBefore = false;
+  /** The server's lists whose order has been read; every row of one asks. */
+  readonly #read = new WeakSet<Element>();
+  /** Tells a move of the element within the page from its departure. */
+  readonly #gate = new DetachGate();
+  /** Settles the order once a morph has put every item in its place. */
+  readonly #morphRender = new MorphRenderWatcher(() => this.#follow(), { acrossMoves: true });
+  /** Defers what the arrival and the loss of items ask for to after the mutation batch. */
+  readonly #settle = new MicrotaskCoalescer(() => {
+    this.#checkOrder();
+    this.#dropLostSession();
+  });
 
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
 
   override connect(): void {
+    this.#gate.cancel();
     // A drag cannot survive a navigation: drop the hook a Turbo cache snapshot
     // may have preserved mid-drag (idempotent reconnect).
-    TRANSIENT.reset(this.element);
+    this.#reflect();
+    this.#lists.connect();
     this.#settle.activate();
+    this.#settle.schedule();
+    this.#morphRender.observe(this.element);
+    this.#listeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
     this.#listeners.add(this.element, "stimeo--pointer-drag:start", this.#onDragStart);
     this.#listeners.add(this.element, "stimeo--pointer-drag:move", this.#onDragMove);
     this.#listeners.add(this.element, "stimeo--pointer-drag:end", this.#onDragEnd);
@@ -127,9 +194,33 @@ export class SortableController extends Controller<HTMLElement> {
 
   override disconnect(): void {
     this.#listeners.dispose();
+    this.#morphRender.disconnect();
     this.#settle.cancel();
-    this.#session = null;
-    this.element.removeAttribute("data-sortable-dragging");
+    this.#gate.disconnected(this, () => {
+      this.#session = null;
+      this.#own = null;
+      this.#rendersBefore = false;
+      this.#dragging.return(this.element);
+    });
+  }
+
+  /** Shows on the element whether an item is being moved. */
+  #reflect(): void {
+    this.#dragging.write(this.element, this.#session ? "true" : null);
+  }
+
+  /** Takes hold of the list when it arrives. */
+  listTargetConnected(): void {
+    this.#lists.resolve();
+  }
+
+  /** Lets go of a list that no longer resolves as the target. */
+  listTargetDisconnected(list: HTMLElement): void {
+    this.#lists.depart(list);
+  }
+
+  itemTargetConnected(): void {
+    this.#settle.schedule();
   }
 
   /**
@@ -143,9 +234,89 @@ export class SortableController extends Controller<HTMLElement> {
    * one-at-a-time session for the rest of the page's life, with the root hook
    * stuck on and every later grab refused with no way out.
    */
-  itemTargetDisconnected(item: HTMLElement): void {
-    if (this.#session?.item !== item) return;
+  itemTargetDisconnected(): void {
     this.#settle.schedule();
+  }
+
+  /** Forgets the user's order once something other than the user or a morph has changed it. */
+  #checkOrder(): void {
+    if (!this.#own || this.#rendersBefore) return;
+    if (!isSameOrder(orderOf(this.#items()), this.#own.now)) this.#own = null;
+  }
+
+  /**
+   * Reads the order a morph is about to render, once, before it has moved an item. Where that
+   * is the one the user's replaced, the new rows are put in the user's order first, so that the
+   * morph finds every item in its place: the focus in it, its grab and its scroll position stay.
+   */
+  readonly #onBeforeMorph = (event: Event): void => {
+    const { newElement } = (event as CustomEvent<{ newElement?: Element }>).detail;
+    if (!this.#own || this.#rendersBefore || !newElement || DetachGate.isDetached(this)) return;
+    const target = event.target as HTMLElement;
+    const item = targetSelector(this.identifier, "item");
+    const isRow = target.matches(item);
+    // The morph of a list's content alone, a Stream's `update`, starts with its first row.
+    const next = isRow ? newElement.parentElement : newElement;
+    if (!next || this.#read.has(next)) return;
+    const rows = Array.from(next.children).filter((child) => child.matches(item));
+    if (rows.length === 0) return;
+
+    const items = this.#items();
+    const isList = target === items[0]?.parentElement;
+    // An element the morph has just made for a list, whose rows tell which list it is.
+    if (!isList && !isRow) return;
+    this.#read.add(next);
+    // Another list's, or some of the rows, each on its own: whether any went shows afterwards.
+    if (!isList && (rows.length < items.length || !items.includes(target))) return;
+    if (!isSameOrder(orderOf(rows), this.#own.before)) {
+      this.#own = null;
+      return;
+    }
+    this.#rendersBefore = true;
+    this.#morphRender.schedule();
+    if (isList) this.#prepare(next, rows, items);
+  };
+
+  /** Puts the new `rows` where the page has the `items` they stand for. */
+  #prepare(next: Element, rows: Element[], items: HTMLElement[]): void {
+    const present: Node[] = Array.from(items[0]?.parentElement?.childNodes ?? []);
+    const newRows = new Set<Node>(rows);
+    const others = Array.from(next.childNodes).filter((node) => !newRows.has(node));
+    // With something else added or gone beside the items, only the morph can tell their places.
+    if (present.length !== rows.length + others.length) return;
+    const byName = new Map(rows.map((row) => [nameOf(row), row]));
+    const placed = new Set<Node>(items);
+    const inPlace = present.map((node) =>
+      placed.has(node) ? byName.get(nameOf(node as Element)) : others.shift(),
+    );
+    next.append(...inPlace.filter((node) => node !== undefined));
+  }
+
+  /** Puts the user's order back where a morph has left the one it replaced. */
+  #follow(): void {
+    this.#reflect();
+    if (!this.#rendersBefore) return;
+    this.#rendersBefore = false;
+    const items = this.#items();
+    const now = this.#own?.now ?? [];
+    const places = new Map(items.map((item, place) => [nameOf(item), place]));
+    const wanted = now.map((name) => places.get(name)).filter((place) => place !== undefined);
+    // The morph has changed the rows after all, which is for the check of the order to answer.
+    if (wanted.length < items.length) return;
+
+    const { activeElement } = document;
+    const settled = inOrder(wanted);
+    wanted.reduceRight<HTMLElement | undefined>((ahead, place) => {
+      const item = items[place] as HTMLElement;
+      if (settled.has(place)) return item;
+      if (ahead) ahead.before(item);
+      else items.at(-1)?.after(item);
+      return item;
+    }, undefined);
+    // A redraw is no move of the user's, who can have scrolled away from the row since.
+    if (this.element.contains(activeElement)) {
+      (activeElement as HTMLElement).focus({ preventScroll: true });
+    }
   }
 
   #dropLostSession(): void {
@@ -154,12 +325,12 @@ export class SortableController extends Controller<HTMLElement> {
     const items = this.#items();
     if (items.includes(session.item)) return;
     this.#session = null;
-    this.element.removeAttribute("data-sortable-dragging");
+    this.#reflect();
     // An element that is still in the document (a morph took only its target
     // attribute) goes back where it was picked up. Nothing is announced either
     // way: the row is no longer one of the items, so there is no position to
     // read out — what matters is that the next grab is not refused.
-    if (session.item.isConnected) this.#restore(session, items);
+    if (session.item.isConnected) this.#restore(session, items, { preventScroll: true });
   }
 
   /** Picks the item up: remembers its neighbours and announces the grab. */
@@ -178,7 +349,7 @@ export class SortableController extends Controller<HTMLElement> {
       predecessor: items[index - 1] ?? null,
       lastPrimary: 0,
     };
-    this.element.setAttribute("data-sortable-dragging", "true");
+    this.#reflect();
     this.#announce("grabbed", item);
   };
 
@@ -203,7 +374,7 @@ export class SortableController extends Controller<HTMLElement> {
     const items = this.#items();
     if (this.#itemFor(event.target, items) !== session.item) return;
     this.#session = null;
-    this.element.removeAttribute("data-sortable-dragging");
+    this.#reflect();
     this.#announce("dropped", session.item);
     const to = items.indexOf(session.item);
     const from = this.#pickupSlot(session, items) ?? to;
@@ -219,7 +390,7 @@ export class SortableController extends Controller<HTMLElement> {
     const items = this.#items();
     if (this.#itemFor(event.target, items) !== session.item) return;
     this.#session = null;
-    this.element.removeAttribute("data-sortable-dragging");
+    this.#reflect();
     this.#restore(session, items);
     this.#announce("canceled", session.item);
   };
@@ -249,13 +420,14 @@ export class SortableController extends Controller<HTMLElement> {
   }
 
   /** Puts the item back where it was picked up from. */
-  #restore(session: SortSession, items: HTMLElement[]): void {
+  #restore(session: SortSession, items: HTMLElement[], focus?: FocusOptions): void {
     const slot = this.#pickupSlot(session, items);
     if (slot === null) return;
     this.#insertAt(
       session.item,
       items.filter((candidate) => candidate !== session.item),
       slot,
+      focus,
     );
   }
 
@@ -351,8 +523,15 @@ export class SortableController extends Controller<HTMLElement> {
    * the last slot is *after the last item* rather than after whatever else the
    * container holds (a live region, a footer), which would put the row outside
    * the reading order the list publishes.
+   *
+   * @param focus - How focus goes back to the item. A move of the user's brings it into view.
    */
-  #insertAt(item: HTMLElement, scope: HTMLElement[], index: number): void {
+  #insertAt(
+    item: HTMLElement,
+    scope: HTMLElement[],
+    index: number,
+    focus: FocusOptions = {},
+  ): void {
     const clamped = Math.max(0, Math.min(index, scope.length));
     const ahead = scope[clamped] ?? null;
     const behind = ahead ? null : (scope[scope.length - 1] ?? null);
@@ -365,8 +544,15 @@ export class SortableController extends Controller<HTMLElement> {
     // arrow press — restore it so focus rides the moved item.
     const active = document.activeElement;
     const hadFocus = active instanceof HTMLElement && item.contains(active);
+    const order = orderOf(this.#items());
+    const before = isSameOrder(order, this.#own?.now) ? this.#own?.before : order;
     parent.insertBefore(item, ahead ?? neighbour.nextSibling);
-    if (hadFocus) active.focus();
+    this.#own = { before: before ?? null, now: orderOf(this.#items()) };
+    if (!hadFocus) return;
+    // WebKit keeps in place what is on screen as the next layout finds that the item has left
+    // it, and that undoes a scroll `focus()` made before it. So the layout comes first.
+    item.getBoundingClientRect();
+    active.focus(focus);
   }
 
   /**
@@ -435,11 +621,6 @@ export class SortableController extends Controller<HTMLElement> {
     return this.itemTargets;
   }
 
-  /** The element that lays the items out: the `list` target when present, else the element. */
-  get #list(): HTMLElement {
-    return this.hasListTarget ? this.listTarget : this.element;
-  }
-
   get #isVertical(): boolean {
     return this.orientationValue !== "horizontal";
   }
@@ -457,6 +638,6 @@ export class SortableController extends Controller<HTMLElement> {
    * unaffected: writing direction does not mirror the block axis.
    */
   get #isReversed(): boolean {
-    return !this.#isVertical && isRtl(this.#list);
+    return !this.#isVertical && isRtl(this.#lists.resolve() ?? this.element);
   }
 }

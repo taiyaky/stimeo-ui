@@ -4,6 +4,7 @@ import {
   actionIdentifiers,
   controllerIdentifiers,
   dasherize,
+  decodeCharacterReferences,
   isStimeoDataAttr,
   parseTargetAttr,
   parseValueAttr,
@@ -100,6 +101,8 @@ describe("extract helpers", () => {
         methodStart: 20,
         eventType: "click",
         eventStart: 0,
+        global: false,
+        self: false,
       },
       {
         identifier: "stimeo--menu",
@@ -108,6 +111,8 @@ describe("extract helpers", () => {
         methodStart: 49,
         eventType: "keydown",
         eventStart: 27,
+        global: false,
+        self: false,
       },
     ]);
     // Default-event form, non-stimeo controllers skipped, options stripped.
@@ -119,6 +124,8 @@ describe("extract helpers", () => {
         methodStart: 12,
         eventType: "",
         eventStart: 0,
+        global: false,
+        self: false,
       },
     ]);
     expect(actionDescriptors("click->stimeo--dialog#close:prevent")).toEqual([
@@ -129,6 +136,8 @@ describe("extract helpers", () => {
         methodStart: 22,
         eventType: "click",
         eventStart: 0,
+        global: false,
+        self: false,
       },
     ]);
     // A global scope names the same event type as its element-bound spelling.
@@ -140,8 +149,38 @@ describe("extract helpers", () => {
         methodStart: 31,
         eventType: "keydown",
         eventStart: 0,
+        global: true,
+        self: false,
       },
     ]);
+  });
+
+  it("reads the arrow as a Rails helper writes it into the page", () => {
+    const value = "keydown@window-&gt;stimeo--dialog#close";
+    const [descriptor] = actionDescriptors(value);
+    expect(descriptor).toMatchObject({
+      identifier: "stimeo--dialog",
+      method: "close",
+      eventType: "keydown",
+      global: true,
+    });
+    expect(value.slice(descriptor?.identifierStart)).toBe("stimeo--dialog#close");
+  });
+
+  it("tells where a descriptor listens and whether it takes its own events alone", () => {
+    const on = (descriptor: string) => {
+      const [found] = actionDescriptors(descriptor);
+      return [found?.eventType, found?.global, found?.self];
+    };
+
+    expect(on("click->stimeo--dialog#close")).toEqual(["click", false, false]);
+    expect(on("click@window->stimeo--dialog#close")).toEqual(["click", true, false]);
+    expect(on("click@document->stimeo--dialog#close:self")).toEqual(["click", true, true]);
+    expect(on("click->stimeo--dialog#close:prevent:self:stop")).toEqual(["click", false, true]);
+    // `:!self` turns the option off, and a longer name is another option.
+    expect(on("click->stimeo--dialog#close:!self")).toEqual(["click", false, false]);
+    expect(on("click->stimeo--dialog#close:selfish")).toEqual(["click", false, false]);
+    expect(on("click->stimeo--dialog#self")).toEqual(["click", false, false]);
   });
 
   it("resolves an omitted event from the host element, as Stimulus does", () => {
@@ -187,6 +226,18 @@ describe("extract helpers", () => {
   it("leaves the event empty when no host element is given", () => {
     // The identifier-only reader has no element to ask.
     expect(actionDescriptors("stimeo--otp#onInput")[0]?.eventType).toBe("");
+  });
+
+  it.each([
+    ["&quot;&apos;&lt;&gt;&amp;", "\"'<>&"],
+    ["&#34;&#x22;&#X1f600;&#1114111;", '""\u{1F600}\u{10FFFF}'],
+    // Text escaped twice is escaped once after a single reading.
+    ["&amp;quot;", "&quot;"],
+    // No character has these numbers.
+    ["&#0;&#x110000;", "\uFFFD\uFFFD"],
+    ["&nbsp;&constructor;&quot &; a&b", "&nbsp;&constructor;&quot &; a&b"],
+  ])("reads the attribute text %s as %s", (written, read) => {
+    expect(decodeCharacterReferences(written)).toBe(read);
   });
 
   it("recognizes stimeo data attributes", () => {

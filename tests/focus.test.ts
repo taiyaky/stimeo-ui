@@ -1,10 +1,11 @@
 import { Application } from "@hotwired/stimulus";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FocusController } from "../src/controllers/focus_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { keyEvent, press as pressKey } from "./helpers/keyboard";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
@@ -65,6 +66,17 @@ describe("FocusController", () => {
     await tick();
     instance().activate();
     expect(document.activeElement).toBe(query("#b"));
+  });
+
+  it("focuses the first focusable when the initial target has just been removed", async () => {
+    await mount();
+    query("#b").setAttribute("data-stimeo--focus-target", "initial");
+    await tick();
+
+    query("#b").remove();
+    instance().activate();
+
+    expect(document.activeElement).toBe(query("#a"));
   });
 
   it("cycles Tab and Shift+Tab within the scope", async () => {
@@ -197,12 +209,13 @@ describe("FocusController", () => {
     expect(departed.getAttribute("tabindex")).toBeNull();
   });
 
-  it("releases an active scope at once when it disconnects in place", async () => {
+  it("releases an active scope a microtask after it disconnects in place with no reconnect", async () => {
     await mount('data-stimeo--focus-inert-value="true"');
     instance().activate();
     expect(query("#outside").inert).toBe(true);
 
     instance().disconnect();
+    await flushMicrotasks();
 
     expect(query("#outside").inert).toBe(false);
   });
@@ -291,6 +304,7 @@ describe("FocusController", () => {
     const outside = query("#outside");
     const controller = instance();
     controller.disconnect();
+    await flushMicrotasks();
     outside.focus();
     declareInert(true);
     expect(outside.inert).toBe(false);
@@ -372,12 +386,74 @@ describe("FocusController", () => {
     expect(press.defaultPrevented).toBe(false);
   });
 
+  it.each([
+    ["the scope moved it to as it turned on", "true", "a"],
+    ["the user was on before the scope connected", "false", "c"],
+  ])("returns focus to the control %s when a script moves the scope", async (_, auto, id) => {
+    await mount(`data-stimeo--focus-auto-value="${auto}"`);
+    scope().removeAttribute("data-controller");
+    await tick();
+    query("#c").focus();
+    scope().setAttribute("data-stimeo--focus-trap-value", "true");
+    scope().setAttribute("data-controller", "stimeo--focus");
+    await tick();
+    expect(document.activeElement).toBe(query(`#${id}`));
+
+    // A script's move takes the focus off the control.
+    document.body.append(scope());
+    await tick();
+
+    expect(document.activeElement).toBe(query(`#${id}`));
+    expect(scope().getAttribute("data-focus-trapped")).toBe("true");
+  });
+
+  it.each<[string, () => void]>([
+    [
+      "the scope is hidden",
+      () => {
+        scope().hidden = true;
+      },
+    ],
+    [
+      "a listener of the focus it moves turns it off",
+      () => query("#a").addEventListener("focus", () => instance().deactivate(), { once: true }),
+    ],
+  ])("reports no activation from its trap value where %s", async (_, prepare) => {
+    await mount();
+    prepare();
+    const heard: string[] = [];
+    for (const type of ["activate", "deactivate"]) {
+      scope().addEventListener(`stimeo--focus:${type}`, () => heard.push(type));
+    }
+
+    scope().setAttribute("data-stimeo--focus-trap-value", "true");
+    await tick();
+
+    expect(heard).not.toContain("activate");
+    expect(scope().hasAttribute("data-focus-trapped")).toBe(false);
+  });
+
+  it("leaves no timer behind when the scope goes with the focus it held", async () => {
+    await mount('data-stimeo--focus-trap-value="true"');
+    vi.useFakeTimers();
+    try {
+      query("#a").blur();
+      scope().remove();
+      await flushMicrotasks();
+
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("drops the state hook on disconnect without announcing a release", async () => {
     await mount('data-stimeo--focus-trap-value="true"');
     const events: string[] = [];
     scope().addEventListener("stimeo--focus:deactivate", () => events.push("deactivate"));
 
     instance().disconnect();
+    await flushMicrotasks();
 
     expect(scope().hasAttribute("data-focus-trapped")).toBe(false);
     expect(events).toEqual([]);
@@ -464,4 +540,22 @@ describe("FocusController", () => {
     await mount('data-stimeo--focus-trap-value="true"');
     await expectNoA11yViolations(scope());
   });
+});
+
+/** What FocusController writes, or reads, while the token of one of its targets is briefly away. */
+describe("FocusController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "focus",
+      FocusController,
+      (part) => `<button id="first">First</button><button ${part("initial")}>Second</button>`,
+      "",
+      {
+        initial: gap.read(
+          (controller) => void controller.activate?.(),
+          (controller) => void controller.deactivate?.(),
+        ),
+      },
+    ),
+  ]);
 });

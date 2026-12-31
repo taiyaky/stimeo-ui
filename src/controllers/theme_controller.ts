@@ -3,6 +3,8 @@ import { actionSource } from "../utils/action_source";
 import { hasModifierChord, isReservedArrowChord, logicalArrowStep } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { validSelector } from "../utils/declared_value";
+import { DetachGate } from "../utils/detach_gate";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { RovingTabindex, rovingMove } from "../utils/roving_tabindex";
@@ -36,7 +38,7 @@ const DEFAULT_TARGET = "html";
  * Two markup contracts (identifier: `stimeo--theme`):
  *
  * Canonical 3-value radiogroup (use this when `system` is offered):
- *   <div data-controller="stimeo--theme" data-stimeo--theme-mode-value="system"
+ *   <div id="theme" data-controller="stimeo--theme" data-stimeo--theme-mode-value="system"
  *        role="radiogroup" aria-label="Theme">
  *     <button data-stimeo--theme-target="option" role="radio"
  *             data-action="click->stimeo--theme#set"
@@ -50,14 +52,15 @@ const DEFAULT_TARGET = "html";
  *   </div>
  *
  * Auxiliary 2-value toggle (light↔dark only — `system` is not representable):
- *   <button data-controller="stimeo--theme" data-action="click->stimeo--theme#toggle"
+ *   <button id="theme" data-controller="stimeo--theme" data-action="click->stimeo--theme#toggle"
  *           aria-pressed="false">Dark mode</button>
  *
  * `change` dispatches `{ mode, resolved, reason }` when a selection or the OS preference moves
  * one of the two. `reconcile` dispatches `{ mode, resolved }` when a `mode`
  * declaration that changes after connect moves one of them — the declaration
  * itself, or a stored choice that outranks it — or a `storageKey` change brings the
- * choice saved under the new key. Connecting is silent.
+ * choice saved under the new key. Connecting is silent, except where a morph changed one of
+ * them as it moved the element.
  *
  * @remarks
  * Behavior only — the actual palette is the consumer's CSS keyed off `data-theme`
@@ -84,6 +87,10 @@ const DEFAULT_TARGET = "html";
  * The radiogroup stays one Tab stop through `RovingTabindex`, re-derived
  * whenever an option enters or leaves, so a set rendered after connect or swapped
  * by a Turbo morph carries the same single stop as any other.
+ *
+ * **A Turbo morph preserves the choice** even if the browser did not store it, provided the
+ * server repeats its `mode` declaration and the element retains an authored `id` or `data-value`.
+ * Every present key must match.
  */
 export class ThemeController extends Controller<HTMLElement> {
   static override targets = ["option"];
@@ -120,9 +127,13 @@ export class ThemeController extends Controller<HTMLElement> {
   /** The storage key last read, so a `storageKey` callback naming it again reads nothing. */
   #storageKeyRead: string | null = null;
 
+  /** Owns the `mode` Value a choice writes. */
+  readonly #chosen = new AttributeLease<HTMLElement>(`data-${this.identifier}-mode-value`, this);
+  /** Owns the `aria-pressed` of the 2-value contract's button. */
+  readonly #pressed = new AttributeLease<HTMLElement>("aria-pressed", this);
   /** Returns option semantics to the author when an option leaves this group. */
-  readonly #checked = new AttributeLease<HTMLElement>("aria-checked", this.identifier);
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
+  readonly #checked = new AttributeLease<HTMLElement>("aria-checked", this);
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
   /** Owns the single Tab stop across the option set (APG radiogroup). */
   readonly #roving = new RovingTabindex(
     () => this.optionTargets,
@@ -189,16 +200,26 @@ export class ThemeController extends Controller<HTMLElement> {
     if (mode) this.#setMode(mode);
   };
 
-  readonly #morph = new MorphRenderWatcher(() => {
-    this.#applyTheme();
-    this.#reconcileControls();
-  });
+  readonly #morph = new MorphRenderWatcher(
+    () => {
+      // A Value written and rendered over within one task is no change to Stimulus.
+      this.#followMode();
+      this.#applyTheme();
+      this.#reconcileControls();
+    },
+    { acrossMoves: true },
+  );
+
+  /** Where the focus goes from an option that a morph takes: it is on the option chosen. */
+  readonly #optionFocus = new ItemFocus(() => this.optionTargets, { isAtStop: true });
 
   override connect(): void {
+    const isResuming = this.#morph.isResuming(this.element);
     this.#morph.observe(this.element);
+    this.#optionFocus.observe(this.element);
     this.#storageKeyRead = this.storageKeyValue;
     const stored = this.#readStored();
-    if (stored) this.modeValue = stored;
+    if (stored) this.#writeMode(stored);
 
     this.#media = window.matchMedia?.("(prefers-color-scheme: dark)") ?? null;
     if (this.#media) this.#listeners.add(this.#media, "change", this.#onMediaChange);
@@ -207,14 +228,19 @@ export class ThemeController extends Controller<HTMLElement> {
     this.#connected = true;
     this.#applyTheme();
     this.#syncControls();
-    // Connecting is not a change: seed the baseline instead of announcing one.
-    this.#published = this.#current;
+    // Connecting is not a change: seed the baseline instead of announcing one. As a morph
+    // moves the element, the pass it resumes compares with what was reported last.
+    if (!isResuming) this.#published = this.#current;
   }
 
   override disconnect(): void {
     this.#morph.disconnect();
+    this.#optionFocus.disconnect();
     this.#connected = false;
     this.#listeners.dispose();
+    if (!this.element.isConnected || !DetachGate.isDetached(this)) return;
+    this.#chosen.return(this.element);
+    this.#pressed.return(this.element);
   }
 
   /** Validates the `target` declaration once, so the render path never parses. */
@@ -237,13 +263,22 @@ export class ThemeController extends Controller<HTMLElement> {
   modeValueChanged(): void {
     // Stimulus runs this for the initial declaration before `connect()`, which renders
     // that declaration itself.
-    if (!this.#connected) return;
+    if (this.#connected) this.#followMode();
+  }
+
+  /**
+   * Applies the declared mode where it is not the one on screen, unless a stored one outranks it.
+   *
+   * @stimeoRuntimeOnly `mode` and the choice stored under `storageKey` decide which mode is drawn;
+   *   the bodies that draw it are the render roots, and each Value has its callback.
+   */
+  #followMode(): void {
     // A Value that already names the mode on screen is how the controller's own writes
     // come back; resolving it against storage again would undo a selection whose save
     // failed.
     if (this.modeValue === this.#published.mode) return;
     const stored = this.#readStored();
-    if (stored !== null && this.modeValue !== stored) this.modeValue = stored;
+    if (stored !== null && this.modeValue !== stored) this.#writeMode(stored);
     this.#applyTheme();
     this.#reconcileControls();
   }
@@ -262,7 +297,7 @@ export class ThemeController extends Controller<HTMLElement> {
     this.#storageKeyRead = key;
     const stored = this.#readStored();
     if (stored === null || stored === this.modeValue) return;
-    this.modeValue = stored;
+    this.#writeMode(stored);
     this.#applyTheme();
     this.#reconcileControls();
   }
@@ -307,9 +342,11 @@ export class ThemeController extends Controller<HTMLElement> {
   /**
    * Central mode change: persist, apply to the root, resync controls, and report a real
    * move as `change`.
+   *
+   * @stimeoRuntimeOnly `storageKey` names where this one choice is saved.
    */
   #setMode(mode: ThemeMode, reason: StateReason = "user"): void {
-    this.modeValue = mode;
+    this.#writeMode(mode);
     this.#writeStored(mode);
     this.#commit(reason);
   }
@@ -396,8 +433,13 @@ export class ThemeController extends Controller<HTMLElement> {
     // the button itself. A radiogroup whose options have not rendered yet is not
     // that, and must not be told it is a toggle.
     if (this.#isToggleButton) {
-      this.element.setAttribute("aria-pressed", String(this.#resolved() === "dark"));
+      this.#pressed.write(this.element, String(this.#resolved() === "dark"));
     }
+  }
+
+  /** Declares `mode` on the element. */
+  #writeMode(mode: ThemeMode): void {
+    this.#chosen.write(this.element, mode);
   }
 
   /** Whether the controller element is the button of the 2-value contract. */

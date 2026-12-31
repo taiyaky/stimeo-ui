@@ -13,7 +13,8 @@ import {
   reconnectKeepingFocus,
   restoreFromCache,
 } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import * as gap from "./helpers/target_gap";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /** Must match the controller's private announcement debounce. */
 const ANNOUNCE_MS = 200;
@@ -645,7 +646,7 @@ describe("CharacterCounterController", () => {
     expect(reconciles).toEqual([OVER, { length: 2, remaining: 8, over: false }]);
   });
 
-  it("reports nothing on a simulated focus-preserving reconnect while the returning field composes again", async () => {
+  it("reports the count once on a simulated focus-preserving reconnect while the returning field composes again", async () => {
     const { a, changes, reconciles } = await handOffWhileComposing("xxxxxxxxxxxx", true);
     a.value = "abcdef";
     root().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
@@ -661,14 +662,14 @@ describe("CharacterCounterController", () => {
     controller().connect();
     await vi.advanceTimersByTimeAsync(0);
     expect(output().textContent).toBe("7");
-    expect(reconciles).toEqual([OVER]);
+    expect(reconciles).toEqual([OVER, ACCEPTED]);
 
     composeDraft(a, "abcdef似に");
     a.value = "abcdef似";
     a.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(ANNOUNCE_MS + 1);
     expect(changes).toEqual([{ length: 7, remaining: 3, over: false }]);
-    expect(reconciles).toEqual([OVER]);
+    expect(reconciles).toEqual([OVER, ACCEPTED]);
   });
 
   it("reconciles nothing early for a new conversion while a pass is held and another is queued", async () => {
@@ -800,6 +801,35 @@ describe("CharacterCounterController", () => {
     expect(changes).toEqual([]);
     expect(reconciles).toEqual([OVER, { length: 6, remaining: 14, over: false }]);
   });
+
+  it.each([20, 5])(
+    "reconciles a pending maximum of %i before the next edit when composition ends behind a temporary first field",
+    async (max) => {
+      const { a, changes, reconciles } = await handOffWhileComposing("xxxxxxxxxxxx", true);
+      root().setAttribute("data-stimeo--character-counter-max-value", String(max));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reconciles).toEqual([OVER]);
+
+      a.value = "abcdef";
+      const other = putFirst("xy");
+      a.dispatchEvent(keyEvent("Process", { isComposing: false }));
+      other.remove();
+      await flushMicrotasks();
+      const reconciled = { length: 6, remaining: max - 6, over: 6 > max };
+      expect(output().textContent).toBe(String(reconciled.remaining));
+      expect(a.getAttribute("aria-invalid")).toBe(reconciled.over ? "true" : null);
+      expect(reconciles).toEqual([OVER, reconciled]);
+      expect(changes).toEqual([]);
+
+      type("xy", a);
+      await vi.advanceTimersByTimeAsync(ANNOUNCE_MS + 1);
+      expect(output().textContent).toBe(String(max - 2));
+      expect(a.hasAttribute("aria-invalid")).toBe(false);
+      expect(changes).toEqual([{ length: 2, remaining: max - 2, over: false }]);
+      expect(reconciles).toEqual([OVER, reconciled]);
+      expect(announcementMessages).toEqual([`${max - 2} left`]);
+    },
+  );
 
   it("keeps a held pass for the commit when a new conversion starts before a field put first leaves", async () => {
     const { a, changes, reconciles } = await handOffWhileComposing("xxxxxxxxxxxx", true);
@@ -976,6 +1006,70 @@ describe("CharacterCounterController", () => {
     expect(announcementMessages).toEqual(["Count 7"]);
     await vi.advanceTimersByTimeAsync(1);
     expect(announcer().textContent).toBe("Count 7");
+  });
+
+  it("selects the message from the settled count at, above, and below the limit", async () => {
+    await start(`
+      data-stimeo--character-counter-max-value="3"
+      data-stimeo--character-counter-announce-text-value="{remaining} left; {over}; {overBy}"
+      data-stimeo--character-counter-announce-over-text-value="{overBy} extra; {over}; {length}/{max}"`);
+    type("abc");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    type("abcd");
+    await vi.advanceTimersByTimeAsync(50);
+    type("abcde");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS - 1);
+    expect(announcementMessages).toEqual(["0 left; false; 0"]);
+    await vi.advanceTimersByTimeAsync(1);
+    type("a");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(announcementMessages).toEqual([
+      "0 left; false; 0",
+      "2 extra; true; 5/3",
+      "2 left; false; 0",
+    ]);
+  });
+
+  it("rewords a pending over-limit message and falls back to the general template", async () => {
+    await start(`
+      data-stimeo--character-counter-max-value="3"
+      data-stimeo--character-counter-announce-text-value="general {remaining} {overBy} {over}"
+      data-stimeo--character-counter-announce-over-text-value="extra {overBy}"`);
+    const overText = "data-stimeo--character-counter-announce-over-text-value";
+    type("abcd");
+    await vi.advanceTimersByTimeAsync(100);
+    root().setAttribute(overText, "over by {overBy}");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(announcementMessages).toEqual(["over by 1"]);
+    type("abcdef");
+    root().setAttribute(overText, "  ");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(announcementMessages).toEqual(["over by 1", "general -3 3 true"]);
+  });
+
+  it("uses zero excess with no limit even when an over-limit template is set", async () => {
+    await start(`
+      data-stimeo--character-counter-announce-text-value="{length} used, {overBy} extra"
+      data-stimeo--character-counter-announce-over-text-value="over"`);
+    type("abc");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(announcementMessages).toEqual(["3 used, 0 extra"]);
+  });
+
+  it("can announce only confirmed over-limit input when only the over-limit template is set", async () => {
+    await start(`
+      data-stimeo--character-counter-max-value="1"
+      data-stimeo--character-counter-announce-over-text-value="{overBy} over"`);
+    type("a");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    field().dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    composeDraft(field(), "abc");
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(announcementMessages).toEqual([]);
+    field().value = "ab";
+    field().dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(ANNOUNCE_MS);
+    expect(announcementMessages).toEqual(["1 over"]);
   });
 
   it("does not dispatch or restart announcement when replacement text has the same length", async () => {
@@ -2432,4 +2526,27 @@ describe("CharacterCounterController", () => {
     expect(output().hasAttribute("aria-live")).toBe(false);
     await expectNoA11yViolations(root());
   });
+});
+
+/** What CharacterCounterController writes, or reads, while the token of one of its targets is briefly away. */
+describe("CharacterCounterController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "character-counter",
+      CharacterCounterController,
+      (part) => `<textarea ${part("input")} aria-label="Bio"></textarea><p ${part("output")}></p>`,
+      'data-stimeo--character-counter-max-value="3"',
+      {
+        input: gap.read(
+          gap.types("character-counter", "input", "abcd"),
+          gap.types("character-counter", "input", "a"),
+        ),
+        output: gap.mirrored(
+          ".textContent",
+          gap.types("character-counter", "input", "abcd"),
+          gap.types("character-counter", "input", "a"),
+        ),
+      },
+    ),
+  ]);
 });

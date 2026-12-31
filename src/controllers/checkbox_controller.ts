@@ -1,5 +1,7 @@
 import { Controller } from "@hotwired/stimulus";
 import { FormResetWatcher } from "../utils/form_reset_watcher";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 
 /** Aggregate selection state of a parent/child checkbox group. */
@@ -49,7 +51,8 @@ type CheckboxState = "all" | "partial" | "none";
  *   root. Dynamic targets, checked-attribute changes, Turbo morphs, and native
  *   form resets are reconciled from the children. Callers that assign the live
  *   `checked` property directly must dispatch `change`, because property writes
- *   are not observable by a `MutationObserver`.
+ *   are not observable by a `MutationObserver`. The checks are form values, so a
+ *   morph shows the ones the server rendered.
  * - `stimeo--checkbox:change` is dispatched by the two public change actions only
  *   when the aggregate differs from the last published one. Pending page writes
  *   are included in that confirmation; returning to the published aggregate is
@@ -59,20 +62,24 @@ type CheckboxState = "all" | "partial" | "none";
  *   `stimeo--checkbox:reconcile` is dispatched instead when a reconciliation —
  *   not the user — moves the aggregate. Both carry `{ checked: boolean,
  *   indeterminate: boolean, state: "all" | "partial" | "none" }` and describe
- *   the aggregate even without a parent. Neither fires on connect.
+ *   the aggregate even without a parent. Neither fires on connect, except
+ *   `reconcile` for an aggregate that a morph changed as it moved the group.
  */
 export class CheckboxController extends Controller<HTMLElement> {
   static override targets = ["parent", "child"];
   static actions = ["onChildChange", "onParentChange"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly parentTarget: HTMLInputElement;
   declare readonly parentTargets: HTMLInputElement[];
-  declare readonly hasParentTarget: boolean;
   declare readonly childTargets: HTMLInputElement[];
 
+  /** The parent box that shows the aggregate, and the earlier ones still held. */
+  readonly #parents = new HeldTarget(this, "parent", () => this.parentTargets);
+  readonly #children = new HeldTargets(this, "child", () => this.childTargets);
   /** Collapses every lifecycle signal from one DOM update into one derived pass. */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileFromChildren());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileFromChildren(), {
+    acrossMoves: true,
+  });
   readonly #formReset = new FormResetWatcher(
     (form) => this.#hasCheckboxOwnedBy(form),
     () => this.#reconcile.schedule(),
@@ -86,9 +93,14 @@ export class CheckboxController extends Controller<HTMLElement> {
     }
   });
 
-  /** Reflects the initial aggregate and starts retained-DOM reconciliation. */
+  /**
+   * Reflects the initial aggregate and starts retained-DOM reconciliation. As a morph moves the
+   * group, the aggregate is left to the pass it resumes.
+   */
   override connect(): void {
-    this.#syncFromChildren();
+    this.#parents.connect();
+    this.#children.connect();
+    if (!this.#reconcile.isResuming(this.element)) this.#syncFromChildren();
     this.#reconcile.observe(this.element);
     this.#checkedObserver.observe(this.element, {
       attributes: true,
@@ -111,7 +123,8 @@ export class CheckboxController extends Controller<HTMLElement> {
   }
 
   /** Reconciles the aggregate after a parent target leaves the group. */
-  parentTargetDisconnected(): void {
+  parentTargetDisconnected(parent: HTMLInputElement): void {
+    this.#parents.depart(parent);
     this.#reconcile.schedule();
   }
 
@@ -121,16 +134,18 @@ export class CheckboxController extends Controller<HTMLElement> {
   }
 
   /** Reconciles the aggregate after a child leaves the group. */
-  childTargetDisconnected(): void {
+  childTargetDisconnected(child: HTMLInputElement): void {
+    this.#children.depart(child);
     this.#reconcile.schedule();
   }
 
   /** Cascades the parent's state to every child. Bound via `data-action` (change). */
   onParentChange(): void {
-    if (!this.hasParentTarget) return;
+    const parent = this.#parents.resolve();
+    if (!parent) return;
     const previous = this.#committedState;
-    const checked = this.parentTarget.checked;
-    for (const child of this.childTargets) {
+    const { checked } = parent;
+    for (const child of this.#children.all) {
       child.checked = checked;
     }
     this.#reflect(checked ? "all" : "none", true);
@@ -169,7 +184,7 @@ export class CheckboxController extends Controller<HTMLElement> {
     // A childless root reads its aggregate off the parent itself, so writing the
     // derived value back would clear a `checked` the consumer drives alongside
     // `indeterminate`. Only the children are authoritative over the parent.
-    this.#reflect(this.#aggregate(), this.childTargets.length > 0);
+    this.#reflect(this.#aggregate(), this.#children.all.length > 0);
   }
 
   /**
@@ -179,9 +194,11 @@ export class CheckboxController extends Controller<HTMLElement> {
    * target's own `checked` / `indeterminate`.
    */
   #reflect(state: CheckboxState, writeParent: boolean): void {
-    if (writeParent && this.hasParentTarget) {
-      this.parentTarget.checked = state === "all";
-      this.parentTarget.indeterminate = state === "partial";
+    if (writeParent) {
+      this.#parents.show((parent) => {
+        parent.checked = state === "all";
+        parent.indeterminate = state === "partial";
+      });
     }
     this.element.setAttribute("data-state", state);
     this.#committedState = state;
@@ -196,14 +213,15 @@ export class CheckboxController extends Controller<HTMLElement> {
 
   /** Whether a form owns at least one current parent or child target. */
   #hasCheckboxOwnedBy(form: HTMLFormElement): boolean {
-    return [...this.parentTargets, ...this.childTargets].some((checkbox) => checkbox.form === form);
+    return [this.#parents.resolve(), ...this.#children.all].some(
+      (checkbox) => checkbox?.form === form,
+    );
   }
 
   /** Whether an observed attribute mutation belongs to this controller's target set. */
   #isManagedCheckbox(node: Node): boolean {
     return (
-      this.parentTargets.some((checkbox) => checkbox === node) ||
-      this.childTargets.some((checkbox) => checkbox === node)
+      this.parentTargets.some((checkbox) => checkbox === node) || this.#children.includes(node)
     );
   }
 
@@ -213,10 +231,11 @@ export class CheckboxController extends Controller<HTMLElement> {
    * its externally-set `indeterminate` being clobbered.
    */
   #aggregate(): CheckboxState {
-    const children = this.childTargets;
+    const children = this.#children.all;
     if (children.length === 0) {
-      if (this.hasParentTarget && this.parentTarget.indeterminate) return "partial";
-      return this.hasParentTarget && this.parentTarget.checked ? "all" : "none";
+      const parent = this.#parents.resolve();
+      if (parent?.indeterminate) return "partial";
+      return parent?.checked ? "all" : "none";
     }
     const checked = children.filter((child) => child.checked).length;
     if (checked === 0) return "none";

@@ -1,6 +1,8 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce } from "../utils/announce";
-import { setDefaultAttribute } from "../utils/default_attribute";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -18,7 +20,7 @@ const TRANSIENT_STATES = new Set(["copied", "error"]);
  * announcement.
  *
  * Markup contract (identifier: `stimeo--clipboard`):
- *   <div data-controller="stimeo--clipboard"
+ *   <div id="share-link" data-controller="stimeo--clipboard"
  *        data-stimeo--clipboard-feedback-duration-value="2000"
  *        data-stimeo--clipboard-announce-copied-text-value="Copied to clipboard"
  *        data-stimeo--clipboard-announce-error-text-value="Copy failed">
@@ -40,7 +42,7 @@ const TRANSIENT_STATES = new Set(["copied", "error"]);
  * control that triggers `copy`), `feedback` (the **visible** completion slot).
  *
  * Values: `text` (copy this instead of reading `source`), `feedbackDuration` (ms the
- * completion state is held, with `0` keeping it until the next copy or reconnect
+ * completion state is held, with `0` keeping it until the next copy
  * and negative values using the 2000 ms default), `copiedLabel` /
  * `errorLabel` (what the visible slot shows), `announceCopiedText` /
  * `announceErrorText` (messages sent to the shared announcer when nonempty).
@@ -54,9 +56,10 @@ const TRANSIENT_STATES = new Set(["copied", "error"]);
  * region that is present before the copy. Adding `role="status"` to the visible
  * slot can produce duplicate announcements.
  *
- * `copied` and `error` are transient: the timer that clears them belongs to one
- * connection, so a fresh `connect()` that finds either — a page Turbo restores from its
- * cache, an in-page move — returns to `idle`, silently. `turbo:before-cache` changes
+ * `copied` and `error` are transient. A Turbo morph preserves the result until its timeout when
+ * the element retains an authored `id` or `data-value` and every present key matches. Moving
+ * within the page preserves both the result and a copy in progress. A fresh `connect()` on a
+ * cached page silently returns a restored result to `idle`. `turbo:before-cache` changes
  * nothing: Turbo also dispatches it on pages that stay (a promoted frame navigation, a
  * `popstate` without Turbo state, a refresh of a cached URL), where the result is still
  * on screen and its return to idle still due. Returning to `idle` empties only a slot that
@@ -90,11 +93,10 @@ export class ClipboardController extends Controller<HTMLElement> {
   static actions = ["copy"] as const;
   static events = ["copy"] as const;
 
-  declare readonly sourceTarget: HTMLElement;
+  declare readonly sourceTargets: HTMLElement[];
   declare readonly buttonTarget: HTMLElement;
   declare readonly feedbackTarget: HTMLElement;
   declare readonly feedbackTargets: HTMLElement[];
-  declare readonly hasSourceTarget: boolean;
   declare readonly hasButtonTarget: boolean;
   declare readonly hasFeedbackTarget: boolean;
 
@@ -113,35 +115,62 @@ export class ClipboardController extends Controller<HTMLElement> {
 
   /**
    * Identifies the connection that owns each pending write. Stimulus can reconnect
-   * the same instance before the Clipboard API settles. A null value also keeps
-   * label callbacks from changing restored feedback before `connect()` adopts it.
+   * the same instance before the Clipboard API settles; a move within the page is the
+   * same connection. A null value also keeps label callbacks from changing restored
+   * feedback before `connect()` adopts it.
    */
   #connection: symbol | null = null;
   #result: boolean | null = null;
   /** The first slot's authored baseline, retained until a copy acquires another slot. */
   #feedback: { element: HTMLElement; original: string } | null = null;
+  /** The element whose text is copied. */
+  readonly #sources = new HeldTarget(this, "source", () => this.sourceTargets);
   readonly #feedbackText = new OwnedText(`data-${this.identifier}-feedback-text`);
   /**
    * Every feedback this controller wrote a result's wording into. It
    * outlives a connection, so an in-page move still knows what it wrote.
    */
   readonly #written = new Set<HTMLElement>();
-  readonly #morphRender = new MorphRenderWatcher(() => this.#renderResult());
+  readonly #state = new AttributeLease<HTMLElement>("data-state", this);
+  readonly #morphRender = new MorphRenderWatcher(() => this.#follow());
+  /** Tells an in-page move, which a result and a copy under way outlast, from a real detach. */
+  readonly #gate = new DetachGate();
 
   override connect(): void {
-    this.#connection = Symbol();
+    const moved = this.#gate.pending;
+    this.#gate.cancel();
+    this.#connection ??= Symbol();
+    this.#sources.connect();
+    if (moved && this.#result !== null) this.#follow();
+    else this.#start();
+    this.#morphRender.observe(this.element);
+  }
+
+  #start(): void {
     this.#adopt();
     this.#result = null;
     this.#feedback = this.hasFeedbackTarget
       ? { element: this.feedbackTarget, original: this.feedbackTarget.textContent ?? "" }
       : null;
-    this.#morphRender.observe(this.element);
   }
 
   override disconnect(): void {
-    this.#connection = null;
     this.#morphRender.disconnect();
-    this.#timers.clearAll();
+    this.#gate.disconnected(this, () => {
+      this.#connection = null;
+      this.#timers.clearAll();
+      if (this.element.isConnected && DetachGate.isDetached(this)) this.#state.return(this.element);
+    });
+  }
+
+  /** Takes hold of the element the text is copied from when it arrives. */
+  sourceTargetConnected(): void {
+    this.#sources.resolve();
+  }
+
+  /** Lets go of an element that no longer resolves as the source. */
+  sourceTargetDisconnected(source: HTMLElement): void {
+    this.#sources.depart(source);
   }
 
   /**
@@ -199,12 +228,11 @@ export class ClipboardController extends Controller<HTMLElement> {
    */
   #resolveText(): string {
     if (this.textValue.length > 0) return this.textValue;
-    if (!this.hasSourceTarget) return "";
-    const source = this.sourceTarget;
+    const source = this.#sources.resolve();
     if (source instanceof HTMLInputElement || source instanceof HTMLTextAreaElement) {
       return source.value;
     }
-    return source.textContent ?? "";
+    return source?.textContent ?? "";
   }
 
   /**
@@ -223,7 +251,12 @@ export class ClipboardController extends Controller<HTMLElement> {
       for (const element of this.feedbackTargets) this.#feedbackText.clear(element);
       return;
     }
-    setDefaultAttribute(this.element, "data-state", "idle");
+    this.#rest();
+  }
+
+  /** Shows the idle state where the page declares none of its own. */
+  #rest(): void {
+    if (!this.element.hasAttribute("data-state")) this.#state.write(this.element, "idle");
   }
 
   /** Whether `data-state` currently holds one of the values this controller writes. */
@@ -242,16 +275,22 @@ export class ClipboardController extends Controller<HTMLElement> {
     this.#scheduleReset();
   }
 
+  /** Shows a held result again, unless the element stands for another item now. */
+  #follow(): void {
+    if (this.#result !== null && this.#state.isOther(this.element)) this.#reset();
+    this.#renderResult();
+  }
+
   /**
    * Repairs a held result without repeating its announcement or extending its deadline.
    * @stimeoRenderRoot
    */
   #renderResult(force = false): void {
     if (this.#result === null) {
-      setDefaultAttribute(this.element, "data-state", "idle");
+      this.#rest();
       return;
     }
-    this.element.setAttribute("data-state", this.#result ? "copied" : "error");
+    this.#state.write(this.element, this.#result ? "copied" : "error");
     if (!this.hasFeedbackTarget) return;
     const element = this.feedbackTarget;
     if (!force && (element !== this.#feedback?.element || !this.#ownsFeedback(element))) return;
@@ -302,7 +341,7 @@ export class ClipboardController extends Controller<HTMLElement> {
    * `previous`, the label this controller wrote for that result.
    */
   #followLabel(state: "copied" | "error", label: string, previous: string | undefined): void {
-    if (!this.#connection) return;
+    if (!this.#connection || this.#gate.pending) return;
     if (this.element.getAttribute("data-state") !== state || !this.hasFeedbackTarget) return;
     const element = this.feedbackTarget;
     if (
@@ -322,7 +361,7 @@ export class ClipboardController extends Controller<HTMLElement> {
    */
   #reset(): void {
     this.#result = null;
-    this.element.setAttribute("data-state", "idle");
+    this.#state.write(this.element, "idle");
     for (const element of this.#written) {
       if (this.feedbackTargets.includes(element))
         this.#feedbackText.clear(

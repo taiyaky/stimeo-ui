@@ -1,6 +1,9 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { AttributeLease, readAttributeLease } from "../utils/attribute_lease";
 import { toFiniteNumber } from "../utils/coerce";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -29,6 +32,11 @@ interface StrengthReading {
 
 /** The public derived state `change` and `reconcile` both carry. */
 type PasswordStrengthDetail = Pick<StrengthReading, "score" | "level" | "max" | "meetsMin">;
+
+/** Fills the public placeholders shared by meter descriptions and announcements. */
+function formatReading(template: string, { level, score, max, band }: StrengthReading): string {
+  return fillTemplate(template, { level, score, max, band });
+}
 
 /** Character classes that contribute to password variety (one point each beyond the first). */
 const CLASS_PATTERNS: readonly RegExp[] = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/];
@@ -88,6 +96,9 @@ const MIN_LEVELS = 2;
  * `levels` text), so consumers can style by it regardless of locale; the visible
  * label receives the matching `levels` entry. Every visible and non-text output
  * updates on the keystroke that caused it, so the readout never trails the meter.
+ * The meter's `aria-valuetext` defaults to that localized level. A `valueText`
+ * template can describe a scored password with `{level}`, `{score}`, `{max}`
+ * and `{band}`. An authored meter description always takes precedence.
  *
  * Assistive notification is opt-in and i18n-neutral: `announceText` accepts
  * `{level}`, `{score}`, `{max}` and `{band}`, and one settled message is handed to
@@ -119,6 +130,7 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
     // type: that reader throws out of the value observer before any callback
     // runs, so one malformed attribute would stop the meter connecting.
     levels: { type: String, default: "" },
+    valueText: { type: String, default: "{level}" },
     announceText: { type: String, default: "" },
   };
 
@@ -128,15 +140,13 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
   static actions = ["evaluate", "setScore"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly inputTarget: HTMLInputElement;
-  declare readonly meterTarget: HTMLElement;
-  declare readonly labelTarget: HTMLElement;
-  declare readonly hasInputTarget: boolean;
-  declare readonly hasMeterTarget: boolean;
-  declare readonly hasLabelTarget: boolean;
+  declare readonly inputTargets: HTMLInputElement[];
+  declare readonly meterTargets: HTMLElement[];
+  declare readonly labelTargets: HTMLElement[];
 
   declare minScoreValue: number;
   declare levelsValue: string;
+  declare valueTextValue: string;
   declare announceTextValue: string;
 
   /** Delay (ms) before one settled level is sent to the shared announcer. */
@@ -144,19 +154,40 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
 
   readonly #timers = new SafeTimeout();
   readonly #repaint = new MorphRenderWatcher(() => this.#reconcile());
+  readonly #valueText = new AttributeLease<HTMLElement>("aria-valuetext", this, {
+    base: true,
+    preserveAuthor: true,
+  });
+  /** The field that is scored. */
+  readonly #inputs = new HeldTarget(this, "input", () => this.inputTargets);
+  /** The meter and the readout that show the score, and the earlier ones still held. */
+  readonly #meters = new HeldTarget(
+    this,
+    "meter",
+    () => this.meterTargets,
+    (meter) => this.#valueText.return(meter),
+  );
+  readonly #labels = new HeldTarget(this, "label", () => this.labelTargets);
   #levels: string[] = [...DEFAULT_LEVELS];
   #announceId: number | null = null;
   #announcedLevel: string | null = null;
   #externalScore: number | null = null;
-  #lastDetail: PasswordStrengthDetail | null = null;
+  #lastReading: StrengthReading | null = null;
+  /** Tells a move within the page, which a score set from outside outlives, from a detach. */
+  readonly #gate = new DetachGate();
 
   /** Reflects the current DOM state and opens the reconciliation window. */
   override connect(): void {
+    this.#gate.cancel();
+    this.#inputs.connect();
+    this.#meters.connect();
+    this.#labels.connect();
     this.#repaint.observe(this.element);
     // Reflect the current value synchronously (no event, no announcement): an
     // autofilled or cache-restored field shows the right strength without
-    // queuing a screen-reader message.
-    this.#lastDetail = this.#detail(this.#render());
+    // queuing a screen-reader message. A meter that only moved within the page keeps
+    // its reading, which the pass below compares with what a morph brought.
+    this.#lastReading ??= this.#render();
     // A controller connecting after this one in the same batch may rewrite the field
     // without an input event, as a password reveal empties a revealed field that a
     // restored copy carries: the field is read again once the batch has settled.
@@ -166,10 +197,15 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
   /** Releases the reconciliation window and the debounce. */
   override disconnect(): void {
     this.#repaint.disconnect();
-    this.#cancelAnnouncement();
-    this.#announcedLevel = null;
-    this.#externalScore = null;
-    this.#lastDetail = null;
+    const letGo = () => {
+      this.#valueText.returnAll();
+      this.#cancelAnnouncement();
+      this.#announcedLevel = null;
+      this.#externalScore = null;
+      this.#lastReading = null;
+    };
+    if (this.element.isConnected) this.#gate.disconnected(this, letGo);
+    else letGo();
   }
 
   /** Re-evaluates strength from the input. Bound via `data-action` (`input`). */
@@ -201,6 +237,12 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
     this.#repaint.schedule();
   }
 
+  /** Updates only the meter description, preserving the deadline of a pending announcement. */
+  valueTextValueChanged(): void {
+    const meter = this.#meters.resolve();
+    if (meter && this.#lastReading) this.#describeMeter(meter, this.#lastReading);
+  }
+
   /** Repaints when application code or a Turbo morph changes `announceText`. */
   announceTextValueChanged(): void {
     this.#repaint.schedule();
@@ -212,7 +254,8 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
   }
 
   /** Falls back to the pristine state after the scored field is removed. */
-  inputTargetDisconnected(): void {
+  inputTargetDisconnected(input: HTMLInputElement): void {
+    this.#inputs.depart(input);
     this.#repaint.schedule();
   }
 
@@ -222,7 +265,8 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
   }
 
   /** Repaints the remaining output after a meter is removed. */
-  meterTargetDisconnected(): void {
+  meterTargetDisconnected(meter: HTMLElement): void {
+    this.#meters.depart(meter);
     this.#repaint.schedule();
   }
 
@@ -232,21 +276,22 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
   }
 
   /** Repaints the remaining output after a readout is removed. */
-  labelTargetDisconnected(): void {
+  labelTargetDisconnected(label: HTMLElement): void {
+    this.#labels.depart(label);
     this.#repaint.schedule();
   }
 
   /** Reflects one confirmed scoring pass and offers its level to the reader. */
   #commit(): void {
     const reading = this.#render();
-    this.#lastDetail = this.#detail(reading);
-    this.dispatch("change", { detail: this.#lastDetail });
+    this.#lastReading = reading;
+    this.dispatch("change", { detail: this.#detail(reading) });
     this.#scheduleAnnouncement(reading);
   }
 
   /** Repaints one mutation batch and reports a changed controller-derived state. */
   #reconcile(): void {
-    const previous = this.#lastDetail;
+    const previous = this.#lastReading;
     // An edit inside the debounce window has already earned an announcement.
     // Reconciliation never originates one, but it must not carry a stale one
     // through either: the pending message is built from the level and the
@@ -254,14 +299,13 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
     // retargeted at the settled reading so the reader hears what ends up shown.
     const owed = this.#announceId !== null;
     const reading = this.#render();
-    const detail = this.#detail(reading);
-    this.#lastDetail = detail;
+    this.#lastReading = reading;
     // A blank readout has no level left to have been heard, here as much as on
     // the keystroke that empties the field, so the next level typed is news.
     if (reading.score === 0) this.#announcedLevel = null;
     if (owed) this.#scheduleAnnouncement(reading);
-    if (previous && this.#detailsDiffer(previous, detail)) {
-      this.dispatch("reconcile", { detail });
+    if (previous && this.#detailsDiffer(previous, reading)) {
+      this.dispatch("reconcile", { detail: this.#detail(reading) });
     }
   }
 
@@ -278,10 +322,11 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
     const meetsMin = score > 0 && score >= this.#minScore;
     const band = this.#band(score, max);
 
-    this.#reflectMeter(score, max);
+    const reading = { score, level, max, meetsMin, band };
+    this.#reflectMeter(reading);
     this.#reflectRoot(score, max, band, meetsMin);
     this.#writeLabel(level);
-    return { score, level, max, meetsMin, band };
+    return reading;
   }
 
   /**
@@ -300,15 +345,37 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
     if (this.#externalScore !== null) {
       return Math.min(max, Math.max(0, Math.round(this.#externalScore)));
     }
-    return this.#score(this.hasInputTarget ? this.inputTarget.value : "", max);
+    return this.#score(this.#inputs.resolve()?.value ?? "", max);
   }
 
   /** Syncs the meter target's ARIA value attributes (`0..levels.length`). */
-  #reflectMeter(score: number, max: number): void {
-    if (!this.hasMeterTarget) return;
-    this.meterTarget.setAttribute("aria-valuemin", "0");
-    this.meterTarget.setAttribute("aria-valuemax", String(max));
-    this.meterTarget.setAttribute("aria-valuenow", String(score));
+  #reflectMeter(reading: StrengthReading): void {
+    this.#meters.show((meter, isCurrent) => {
+      meter.setAttribute("aria-valuemin", "0");
+      meter.setAttribute("aria-valuemax", String(reading.max));
+      meter.setAttribute("aria-valuenow", String(reading.score));
+      if (isCurrent) this.#describeMeter(meter, reading);
+      else this.#valueText.return(meter);
+    });
+  }
+
+  /** Supplies a description only while the page leaves the meter's value text to us. */
+  #describeMeter(meter: HTMLElement, reading: StrengthReading): void {
+    const attribute = "aria-valuetext";
+    const template = this.valueTextValue || PasswordStrengthController.values.valueText.default;
+    const text = reading.score > 0 ? formatReading(template, reading) : "";
+    const { allowed, original } = readAttributeLease(
+      meter,
+      attribute,
+      this.identifier,
+      this.#valueText,
+      null,
+    );
+    if (text && (allowed || (original === null && !meter.hasAttribute(attribute)))) {
+      this.#valueText.write(meter, text);
+    } else {
+      this.#valueText.return(meter);
+    }
   }
 
   /**
@@ -328,8 +395,9 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
 
   /** Writes the visible readout only when its text actually changed. */
   #writeLabel(text: string): void {
-    if (!this.hasLabelTarget || this.labelTarget.textContent === text) return;
-    this.labelTarget.textContent = text;
+    this.#labels.show((label) => {
+      if (label.textContent !== text) label.textContent = text;
+    });
   }
 
   /**
@@ -396,12 +464,7 @@ export class PasswordStrengthController extends Controller<HTMLElement> {
     }
     if (reading.level === this.#announcedLevel) return;
 
-    const message = fillTemplate(this.announceTextValue, {
-      level: reading.level,
-      score: reading.score,
-      max: reading.max,
-      band: reading.band,
-    });
+    const message = formatReading(this.announceTextValue, reading);
     if (message.trim().length === 0) return;
 
     this.#announceId = this.#timers.set(() => {

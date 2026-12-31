@@ -3,16 +3,19 @@ import { actionSource } from "../utils/action_source";
 import { hasModifierChord, isReservedArrowChord, logicalArrowStep } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
-import { ownerOf } from "../utils/event_owner";
-import { commitField, writeField } from "../utils/field_mirror";
-import { inheritsFieldsetDisabled } from "../utils/focus_candidate";
+import { DetachGate } from "../utils/detach_gate";
+import { isHandedOver } from "../utils/element_morphs";
+import { commitField, mirrorValue, writeField } from "../utils/field_mirror";
+import { inheritsFieldsetDisabled, isFocusWithin } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { isInteractiveHost } from "../utils/interactive_host";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { RovingTabindex, rovingMove } from "../utils/roving_tabindex";
 import type { StateReason } from "../utils/state_reason";
-import { targetSelector } from "../utils/target_selector";
 
 /** A selection as the group publishes it: the checked radio and the value it submits. */
 interface Selection {
@@ -94,9 +97,10 @@ const OBSERVED_ATTRIBUTES = [
  * - `stimeo--radio-group:reconcile` reports a selection the page moved instead —
  *   a removed selection, first-wins over duplicate checked state, a morph that
  *   checks another radio, or a new `data-value` on the selected radio that moves
- *   the submitted value — carrying the selection detail without `reason`, once per batch
- *   and never on connect. The hidden field's native `change` stays reserved for
- *   those confirmations, so form automation never sees a repair as one.
+ *   the submitted value — carrying the selection detail without `reason`, once per batch.
+ *   Connecting reports nothing, except a selection that changed as the element moved within
+ *   the page. The hidden field's native `change` stays reserved for those confirmations, so
+ *   form automation never sees a repair as one.
  */
 export class RadioGroupController extends Controller<HTMLElement> {
   readonly #moves = new MoveCounter();
@@ -107,11 +111,13 @@ export class RadioGroupController extends Controller<HTMLElement> {
   static events = ["change", "reconcile"] as const;
 
   declare readonly radioTargets: HTMLElement[];
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly hasFieldTarget: boolean;
+  declare readonly fieldTargets: HTMLInputElement[];
 
-  readonly #checked = new AttributeLease<HTMLElement>("aria-checked", this.identifier);
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
+  /** @stimeoFollowsServer The choice is a form value, read back from the radios. */
+  readonly #checked = new AttributeLease<HTMLElement>("aria-checked", this, {
+    afterMorph: "server",
+  });
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
   readonly #roving = new RovingTabindex(
     () => this.#managedTargets,
     (radio, value) => this.#writeTabindex(radio, value),
@@ -127,28 +133,49 @@ export class RadioGroupController extends Controller<HTMLElement> {
   #connected = false;
   #lastOrder: HTMLElement[] = [];
   #focusedRadio: HTMLElement | null = null;
+  /** Where the focus goes from a radio that a morph takes. */
+  readonly #radioFocus = new ItemFocus(() => this.radioTargets);
   #pendingFocusIndex: number | null = null;
   #preferChecked = false;
 
+  /** The radios in document order; one that leaves the group gets its own attributes back. */
+  readonly #radios = new HeldTargets(
+    this,
+    "radio",
+    () => this.radioTargets,
+    (radio) => this.#releaseRadio(radio),
+  );
+  /** The form field that submits the value, and the earlier ones still held. */
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
+
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
+  /** Tells a move within the page, which the Tab stop stays through, from a detach. */
+  readonly #gate = new DetachGate();
 
   /**
    * Normalizes authored selection, establishes the APG Tab entry point, and
-   * reflects derived form state without reporting a user edit.
+   * reflects derived form state without reporting a user edit. A group that only moved
+   * within the page keeps its Tab stop, and settles on what a morph brought as after any
+   * other morph.
    */
   override connect(): void {
+    const isMove = this.#gate.pending;
+    this.#gate.cancel();
     this.#releaseDefaultsRewrittenWhileAway();
-    const currentRadios = new Set(this.radioTargets);
-    for (const radio of this.#managedRadios) {
-      if (!currentRadios.has(radio)) this.#releaseRadio(radio);
+    this.#fields.connect();
+    this.#radios.connect();
+    for (const radio of this.#radios.all) this.#reconcileHost(radio, false);
+    if (isMove) {
+      // An element that is taken out and put back can lose focus without a report of it.
+      if (this.#focusedRadio && !isFocusWithin(this.#focusedRadio)) this.#focusedRadio = null;
+    } else {
+      this.#normalizeSelection();
+      this.#ensureTabStop(true);
+      this.#reflectField(this.#selectedRadio);
+      this.#committed = this.#settled;
+      this.#lastOrder = this.#managedTargets;
     }
-    for (const radio of this.radioTargets) this.#reconcileHost(radio, false);
-    this.#normalizeSelection();
-    this.#ensureTabStop(true);
-    this.#reflectField(this.#selectedRadio);
-    this.#committed = this.#settled;
-    this.#lastOrder = this.#managedTargets;
 
     this.#listeners.add(this.element, "click", this.#onClickCapture, { capture: true });
     this.#listeners.add(this.element, "keydown", this.#onKeydownCapture, { capture: true });
@@ -157,23 +184,33 @@ export class RadioGroupController extends Controller<HTMLElement> {
     this.#listeners.add(this.element, "focusin", this.#onFocusin);
     this.#listeners.add(this.element, "focusout", this.#onFocusout);
     this.#connected = true;
-    this.#preferChecked = false;
     this.#reconcile.observe(this.element);
+    this.#radioFocus.observe(this.element);
+    if (isMove) this.#reconcile.schedule();
     this.#observeMutations();
   }
 
-  /** Releases every listener, observer, and queued pass while retaining live DOM state. */
+  /**
+   * Releases every listener, observer, and queued pass while retaining live DOM state. What the
+   * controller remembers of the group stays while it is only on the way to another place on
+   * the page.
+   */
   override disconnect(): void {
     this.#handleMutationRecords(this.#observer.take());
     this.#connectionGeneration += 1;
     this.#connected = false;
     this.#reconcile.disconnect();
+    this.#radioFocus.disconnect();
     this.#listeners.dispose();
     this.#observer.disconnect();
-    this.#focusedRadio = null;
-    this.#pendingFocusIndex = null;
-    this.#committed = NO_SELECTION;
-    this.#preferChecked = false;
+    const letGo = () => {
+      this.#focusedRadio = null;
+      this.#pendingFocusIndex = null;
+      this.#committed = NO_SELECTION;
+      this.#preferChecked = false;
+    };
+    if (this.element.isConnected) this.#gate.disconnected(this, letGo);
+    else letGo();
   }
 
   /** Removes a newly connected radio from the Tab sequence before batch reconciliation. */
@@ -186,7 +223,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
 
   /** Releases target-only attributes and repairs selection, form state, focus, and roving. */
   radioTargetDisconnected(radio: HTMLElement): void {
-    if (this.scope.containsElement(radio) && this.radioTargets.includes(radio)) return;
+    if (this.radioTargets.includes(radio)) return;
     this.#handleMutationRecords(this.#observer.take());
     if (this.#connected && this.#focusedRadio === radio) {
       // A radio that arrived and left inside one batch is absent from the saved
@@ -195,7 +232,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
       this.#pendingFocusIndex = this.#lastOrder.indexOf(radio);
       this.#focusedRadio = null;
     }
-    this.#releaseRadio(radio);
+    this.#radios.depart(radio);
     if (this.#connected) {
       this.#preferChecked = true;
       this.#reconcile.schedule();
@@ -208,15 +245,16 @@ export class RadioGroupController extends Controller<HTMLElement> {
   }
 
   /** Reconciles after a field target is removed from a retained group. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     this.#reconcile.schedule();
   }
 
   /** Selects the action's radio. Per-radio action wiring is optional. */
   select(source: Event | HTMLElement): void {
     const { event, host, origin, reason } = actionSource(source);
-    const radio = host?.closest<HTMLElement>(targetSelector(this.identifier, "radio"));
-    if (!radio || !this.radioTargets.includes(radio)) return;
+    const radio = this.#radios.ownerOf(host);
+    if (!radio) return;
     if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
       return;
     if (event?.defaultPrevented || (event && !this.#ownsEventTarget(origin))) return;
@@ -227,7 +265,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
   /** Applies the APG key map to the action's radio. Per-radio action wiring is optional. */
   onKeydown(event: KeyboardEvent): void {
     const radio = event.currentTarget as HTMLElement | null;
-    if (!radio || !this.radioTargets.includes(radio)) return;
+    if (!radio || !this.#radios.includes(radio)) return;
     this.#handleKeydown(event, radio);
   }
 
@@ -345,7 +383,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
     if (changed) this.#moveToken = this.#moves.record();
     const token = this.#moveToken;
     this.#setActive(radio);
-    const fieldChanged = this.#writeField(value);
+    const field = this.#mirrorField(value);
     this.#handleMutationRecords(this.#observer.take());
     if (focus) radio.focus();
     if (
@@ -354,7 +392,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
       !this.#moves.isLatest(token)
     )
       return;
-    if (changed && fieldChanged) commitField(this.fieldTarget);
+    if (changed && field) commitField(field);
     if (
       changed &&
       generation === this.#connectionGeneration &&
@@ -368,7 +406,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
   /** Reconciles target ownership, selection, roving, focus continuity, and form state. */
   #reconcileDom(): void {
     this.#handleMutationRecords(this.#observer.take());
-    for (const radio of this.radioTargets) this.#reconcileHost(radio, true);
+    for (const radio of this.#radios.all) this.#reconcileHost(radio, true);
     this.#normalizeSelection();
 
     const pendingFocusIndex = this.#pendingFocusIndex;
@@ -378,7 +416,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
       destination = this.#nearestNavigable(pendingFocusIndex);
       this.#setActive(destination);
     } else {
-      this.#ensureTabStop(this.#preferChecked);
+      this.#ensureTabStop(this.#preferChecked && !this.#focusedRadio);
     }
     this.#reflectField(this.#selectedRadio);
     this.#lastOrder = this.#managedTargets;
@@ -492,7 +530,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
   /** Finds this group's radio containing an event target, excluding nested groups. */
   #radioForEventTarget(target: EventTarget | null): HTMLElement | null {
     if (!this.#ownsEventTarget(target)) return null;
-    return ownerOf(this.radioTargets, target);
+    return this.#radios.ownerOf(target);
   }
 
   /** Whether the closest element around a target carrying this identifier is this group. */
@@ -537,11 +575,15 @@ export class RadioGroupController extends Controller<HTMLElement> {
     return false;
   }
 
-  /** Distinguishes external retained-element changes from this controller's own writes. */
+  /**
+   * Distinguishes external retained-element changes from this controller's own writes. The observer
+   * goes on reporting a radio that went over to another group, which writes there itself.
+   */
   #handleMutationRecords(records: MutationRecord[]): void {
     let external = false;
     for (const record of records) {
       const target = record.target as HTMLElement;
+      if (isHandedOver(this, target)) continue;
       const attribute = record.attributeName;
       if (attribute === "aria-checked") {
         this.#checked.adopt(target);
@@ -577,7 +619,7 @@ export class RadioGroupController extends Controller<HTMLElement> {
 
   /** Supported targets currently managed by the roving primitive. */
   get #managedTargets(): HTMLElement[] {
-    return this.radioTargets.filter((radio) => this.#managedRadios.has(radio));
+    return this.#radios.all.filter((radio) => this.#managedRadios.has(radio));
   }
 
   /** Managed radios eligible for the roving Tab stop. */
@@ -626,19 +668,24 @@ export class RadioGroupController extends Controller<HTMLElement> {
   /** Mirrors the selected value or the empty state to the optional hidden field. */
   #reflectField(radio: HTMLElement | undefined): void {
     const value = radio ? this.#radioValue(radio) : "";
-    this.#writeField(value);
+    this.#mirrorField(value);
   }
 
   /** A radio's submitted value (`data-value`, defaulting to empty). */
   #radioValue(radio: HTMLElement): string {
     return radio.getAttribute("data-value") ?? "";
   }
-  /** Claims the attribute record a hidden field's changed reflected value produces. */
-  #writeField(value: string): boolean {
-    if (!this.hasFieldTarget) return false;
-    const changed = writeField(this.fieldTarget, value);
-    if (changed && this.fieldTarget.type === "hidden")
-      this.#observer.claimCurrent(this.fieldTarget, "value");
-    return changed;
+
+  /**
+   * Mirrors `value`, and claims the attribute record a hidden field's reflected value produces.
+   *
+   * @returns The field in use when its value moved.
+   */
+  #mirrorField(value: string): HTMLInputElement | null {
+    return mirrorValue(this.#fields, value, (field) => {
+      const changed = writeField(field, value);
+      if (changed && field.type === "hidden") this.#observer.claimCurrent(field, "value");
+      return changed;
+    });
   }
 }

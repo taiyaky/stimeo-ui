@@ -1,8 +1,17 @@
 <%# Choose images with the button or drag them onto the drop zone.
     The controller accepts up to four distinct images of at most 5 MiB each,
     syncs them to the file input and manages thumbnail URLs and focus on removal.
-    It sends drag, addition, rejection and removal messages to the shared announcer. %>
-<div class="file-dropzone" data-controller="stimeo--file-dropzone"
+    It sends drag, addition, rejection and removal messages to the shared announcer.
+    demos--file-dropzone is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/file_dropzone.
+    Save it as app/javascript/controllers/demos/file_dropzone_controller.js. %>
+<% reasons = %w[type size duplicate count].index_with do |reason|
+     t("components.file_dropzone.demo.reject_#{reason}")
+   end %>
+<div class="file-dropzone" data-controller="stimeo--file-dropzone demos--file-dropzone"
+     data-action="stimeo--file-dropzone:reject->demos--file-dropzone#showError
+                  stimeo--file-dropzone:change->demos--file-dropzone#hideError"
+     data-demos--file-dropzone-reasons-value="<%= reasons.to_json %>"
      data-stimeo--file-dropzone-max-size-value="5242880"
      data-stimeo--file-dropzone-max-files-value="4"
      data-stimeo--file-dropzone-announce-drag-text-value="<%= t(
@@ -54,14 +63,8 @@
     aria-label="<%= t('components.file_dropzone.demo.list_label') %>"
     data-stimeo--file-dropzone-target="list"></ul>
 
-  <%# The stimeo--file-dropzone:reject event selects the localized reason shown here. %>
-  <p class="file-dropzone__error"
-     data-file-dropzone-error
-     hidden
-     data-reason-type="<%= t('components.file_dropzone.demo.reject_type') %>"
-     data-reason-size="<%= t('components.file_dropzone.demo.reject_size') %>"
-     data-reason-duplicate="<%= t('components.file_dropzone.demo.reject_duplicate') %>"
-     data-reason-count="<%= t('components.file_dropzone.demo.reject_count') %>"></p>
+  <%# Shows why the last file was turned away. %>
+  <p class="file-dropzone__error" data-demos--file-dropzone-target="error" hidden></p>
 
   <template data-stimeo--file-dropzone-target="itemTemplate">
     <li class="file-dropzone__item" data-stimeo--file-dropzone-target="item">

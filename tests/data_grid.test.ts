@@ -2,10 +2,13 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DataGridController } from "../src/controllers/data_grid_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { byId } from "./helpers/dom";
 import { captureFieldCommits } from "./helpers/field_commits";
 import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
+import { changedAttributes } from "./helpers/mutations";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /*
@@ -1590,7 +1593,7 @@ describe("DataGridController", () => {
   // --- A selection the page moves ---
 
   describe("a selection the page moves", () => {
-    /** One body row per entry of `selected`, carrying `id="r<n>"` and `data-value="<n>"`. */
+    /** One body row numbered `n`, with `aria-selected` set from `selected`. */
     const bodyRow = (n: number, selected: boolean) => `
       <tr id="r${n}" role="row" aria-selected="${selected}" data-value="${n}"
           data-stimeo--data-grid-target="row">
@@ -1962,11 +1965,12 @@ describe("DataGridController", () => {
       ) as DataGridController;
       const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
-        (
-          document.querySelector("[data-stimeo--data-grid-target='fields']") as HTMLElement
-        ).remove();
+        const container = document.querySelector(
+          "[data-stimeo--data-grid-target='fields']",
+        ) as HTMLElement;
+        container.remove();
         await tick();
-        expect(() => instance.fieldsTargetDisconnected()).not.toThrow();
+        expect(() => instance.fieldsTargetDisconnected(container)).not.toThrow();
         await tick();
         expect(errors).not.toHaveBeenCalled();
       } finally {
@@ -2165,25 +2169,19 @@ describe("DataGridController", () => {
         root(),
         "stimeo--data-grid",
       ) as DataGridController;
-      const probe = new MutationObserver(() => {});
-      probe.observe(root(), {
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["aria-selected"],
-      });
 
       controller.disconnect();
       byId("r1").setAttribute("aria-selected", "false");
       byId("r2").setAttribute("aria-selected", "true");
       controller.connect();
-      probe.takeRecords();
       const walks = countWalks();
-      for (let turn = 0; turn < 10; turn += 1) await flushMicrotasks();
+      const written = await changedAttributes(root(), async () => {
+        for (let turn = 0; turn < 10; turn += 1) await flushMicrotasks();
+      });
 
       // Nothing watched the rows while disconnected, so no pass runs for those writes.
-      expect(probe.takeRecords()).toEqual([]);
+      expect(written).toEqual([]);
       expect(walks()).toBe(0);
-      probe.disconnect();
     });
 
     it("settles on reconnect whatever the page moved while disconnected", async () => {
@@ -2346,4 +2344,51 @@ describe("DataGridController settled reports", () => {
     expect(seen).toEqual(["selectionchange:b"]);
     expect(submitted()).toBe("b");
   });
+});
+
+/** What DataGridController writes, or reads, while the token of one of its targets is briefly away. */
+describe("DataGridController with a target that is briefly not one", () => {
+  const selects = (id: string) => (controller: gap.Actions) =>
+    void controller.toggleSelect?.(byId(id));
+
+  /** Writes what the grid says into the page. */
+  const says = () => {
+    const grid = document.querySelector<HTMLElement>('[data-controller="stimeo--data-grid"]');
+    const ariaNotify = (text: string) => grid?.setAttribute("data-said", text);
+    Object.assign(grid as HTMLElement, { ariaNotify });
+  };
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "data-grid",
+      DataGridController,
+      (part) => `
+    <div role="grid" aria-label="Users" aria-multiselectable="true">
+      <div ${part("row", "r1")} role="row" aria-selected="false" data-value="1">
+        <div role="gridcell" tabindex="0" data-stimeo--data-grid-target="cell">Ada</div>
+      </div>
+    </div>
+    <div ${part("fields")}></div>`,
+      `data-stimeo--data-grid-selection-value="multiple" data-stimeo--data-grid-name-value="users[]"`,
+      { fields: gap.submitted(selects("r1"), selects("r1")) },
+    ),
+    ...gap.gapCases(
+      "data-grid",
+      DataGridController,
+      (part) => `
+    <div role="grid" aria-label="Users" aria-multiselectable="true">
+      <div ${part("row", "r1")} role="row" aria-selected="false" data-value="1">
+        <div role="gridcell" id="cell" tabindex="0" data-stimeo--data-grid-target="cell"
+             data-action="keydown->stimeo--data-grid#onKeydown">Ada</div>
+      </div>
+    </div>
+    <span ${part("selectedLabel")} hidden>Row selected</span>
+    <span ${part("deselectedLabel")} hidden>Row deselected</span>`,
+      `data-stimeo--data-grid-selection-value="multiple"`,
+      {
+        selectedLabel: { ...gap.read(gap.keys(" ", "cell"), gap.keys(" ", "cell")), setup: says },
+        deselectedLabel: { ...gap.read(gap.keys(" ", "cell"), gap.keys(" ", "cell")), setup: says },
+      },
+    ),
+  ]);
 });

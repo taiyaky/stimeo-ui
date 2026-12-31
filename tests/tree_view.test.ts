@@ -1,12 +1,16 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TreeViewController } from "../src/controllers/tree_view_controller";
+import { AttributeLease } from "../src/utils/attribute_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { byId } from "./helpers/dom";
 import { captureFieldCommits } from "./helpers/field_commits";
 import { press as pressKey, typeKey } from "./helpers/keyboard";
 import { recordListeners } from "./helpers/listeners";
+import { changedAttributes } from "./helpers/mutations";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /*
@@ -1038,10 +1042,44 @@ describe("TreeViewController", () => {
         "beforeend",
         item("added.txt", 'aria-selected="false" tabindex="0"'),
       );
-      controller().itemTargetConnected();
+      await tick();
       expect(byLabel("readme.md").tabIndex).toBe(0);
       expect(byLabel("added.txt").tabIndex).toBe(-1);
       expect(tabbable()).toHaveLength(1);
+    });
+
+    it("finds the tab stop once for all the rows that come or go together", async () => {
+      await mount(markup);
+      const names = Array.from({ length: 40 }, (_, index) => `row${index}`);
+      const write = vi.spyOn(AttributeLease.prototype, "write");
+
+      root().insertAdjacentHTML("beforeend", names.map((name) => item(name, "")).join(""));
+      await tick();
+      expect(tabbable()).toEqual([byLabel("src")]);
+      // A selection and a tab stop for each row, and what the group shows.
+      expect(write.mock.calls.length).toBeLessThanOrEqual(2 * 45 + 2);
+      write.mockClear();
+      for (const name of names) byLabel(name).remove();
+      await tick();
+
+      expect(tabbable()).toEqual([byLabel("src")]);
+      expect(write.mock.calls.length).toBeLessThanOrEqual(2 * 5 + 2);
+      write.mockRestore();
+    });
+
+    it("gives the tab stop to the nearest row where others come ahead of its removal", async () => {
+      await mount(markup);
+      byLabel("src").focus();
+      pressKey(byLabel("src"), "ArrowDown");
+      byLabel("src").focus();
+      (document.activeElement as HTMLElement).blur();
+      await tick();
+
+      root().insertAdjacentHTML("afterbegin", item("first.txt", ""));
+      byLabel("src").remove();
+      await tick();
+
+      expect(tabbable()).toEqual([byLabel("readme.md")]);
     });
 
     it("keeps the recovered tab stop across a Turbo reconnect", async () => {
@@ -1211,9 +1249,7 @@ describe("TreeViewController", () => {
         "beforeend",
         item("added.txt", 'aria-selected="false" tabindex="0"'),
       );
-      // Stimulus reports a new target from a MutationObserver callback, which runs
-      // only after the synchronous lines below, so drive the callback directly.
-      controller().itemTargetConnected();
+      await tick();
       expect(tabbable()).toHaveLength(1);
       expect(byLabel("src").tabIndex).toBe(0);
       expect(byLabel("added.txt").tabIndex).toBe(-1);
@@ -1292,9 +1328,7 @@ describe("TreeViewController", () => {
     });
 
     it("disables the descendants of an aria-disabled branch", async () => {
-      // ARIA: "The state of being disabled applies to the current element and all
-      // focusable descendant elements." A tree is the only pattern here whose
-      // items nest, so it is the only place the inheritance is observable.
+      /** A disabled branch also disables its focusable descendants. */
       await mount(
         tree(
           item(
@@ -1812,9 +1846,10 @@ describe("TreeViewController", () => {
       await mount(flat(["a", "b"], "b"));
       const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
-        field().remove();
+        const former = field();
+        former.remove();
         await tick();
-        expect(() => controller().fieldTargetDisconnected()).not.toThrow();
+        expect(() => controller().fieldTargetDisconnected(former)).not.toThrow();
         await tick();
         expect(errors).not.toHaveBeenCalled();
       } finally {
@@ -1996,26 +2031,20 @@ describe("TreeViewController", () => {
     it("lets go of the items when disconnected, so a reconnect starts quiet", async () => {
       await mount(flat(["a", "b"], "a"));
       const instance = controller();
-      const probe = new MutationObserver(() => {});
-      probe.observe(root(), {
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["aria-selected"],
-      });
 
       instance.disconnect();
       byLabel("a").setAttribute("aria-selected", "false");
       byLabel("b").setAttribute("aria-selected", "true");
       instance.connect();
-      probe.takeRecords();
       expect(field().value).toBe("b");
       witnessNoPass();
-      for (let turn = 0; turn < 10; turn += 1) await flushMicrotasks();
+      const written = await changedAttributes(root(), async () => {
+        for (let turn = 0; turn < 10; turn += 1) await flushMicrotasks();
+      });
 
       // Nothing watched the items while disconnected, so no pass runs for those writes.
-      expect(probe.takeRecords()).toEqual([]);
+      expect(written).toEqual([]);
       expect(field().value).toBe(UNTOUCHED);
-      probe.disconnect();
     });
 
     it("stops watching the items once disconnected", async () => {
@@ -2658,4 +2687,28 @@ describe("TreeViewController target API", () => {
     expect(accepted.defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(element("api-b"));
   });
+});
+
+/** What TreeViewController writes, or reads, while the token of one of its targets is briefly away. */
+describe("TreeViewController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "tree-view",
+      TreeViewController,
+      (part) => `
+    <ul role="tree" aria-label="Files">
+      <li ${part("item", "a")} role="treeitem" aria-selected="false" data-value="a">A</li>
+      <li ${part("item", "b")} role="treeitem" aria-selected="false" data-value="b">B</li>
+    </ul>
+    <input ${part("field")} type="hidden">`,
+      "",
+      {
+        field: gap.mirrored(
+          ".value",
+          (controller) => void controller.select?.(byId("a")),
+          (controller) => void controller.select?.(byId("b")),
+        ),
+      },
+    ),
+  ]);
 });

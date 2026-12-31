@@ -1,8 +1,20 @@
 <%# The thresholds set data-state to low, medium or high. The controller
-    formats aria-valuetext from {percent} and {state} and sends segment changes
-    to the shared announcer. Preset buttons dispatch meter:set on the meter. %>
-<div class="meter-demo">
+    formats aria-valuetext from the localized template and sends segment changes
+    to the shared announcer. The id keeps the value when a Turbo morph renders the page
+    again.
+    demos--meter is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/meter.
+    Save it as app/javascript/controllers/demos/meter_controller.js.
+    The preset buttons start disabled and stay so until that controller has reached the
+    meter's.
+    autocomplete="off" keeps Firefox from enabling them early on a reload. %>
+<% labels = %w[low medium high].index_with do |state|
+     t("components.meter.demo.state_labels.#{state}")
+   end %>
+<div class="meter-demo" data-controller="demos--meter"
+     data-demos--meter-stimeo--meter-outlet="#meter-demo-reading">
   <div
+    id="meter-demo-reading"
     class="meter"
     data-controller="stimeo--meter"
     role="meter"
@@ -13,9 +25,9 @@
     data-stimeo--meter-value-value="72"
     data-stimeo--meter-low-value="50"
     data-stimeo--meter-high-value="80"
+    data-stimeo--meter-state-labels-value="<%= labels.to_json %>"
     data-stimeo--meter-value-text-value="<%= t('components.meter.demo.value_text') %>"
-    data-stimeo--meter-announce-text-value="<%= t('components.meter.demo.announce_state') %>"
-    data-action="meter:set->stimeo--meter#setValue">
+    data-stimeo--meter-announce-text-value="<%= t('components.meter.demo.announce_state') %>">
     <div class="meter__bar" data-stimeo--meter-target="bar"></div>
   </div>
 
@@ -25,7 +37,12 @@
       <button
         class="demo-trigger"
         type="button"
-        data-meter-amount="<%= amount %>">
+        disabled
+        autocomplete="off"
+        data-demos--meter-target="button"
+        data-demos--meter-amount-param="<%= amount %>"
+        data-action="click->demos--meter#setAmount
+                     turbo:morph-element->demos--meter#enableButtons">
         <%= amount %>
       </button>
     <% end %>

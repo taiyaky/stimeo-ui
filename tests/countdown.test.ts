@@ -5,7 +5,9 @@ import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /** Fixed "now" so deadlines are deterministic across the suite. */
 const NOW = new Date("2026-06-06T00:00:00Z");
@@ -18,6 +20,9 @@ const NOW = new Date("2026-06-06T00:00:00Z");
 describe("CountdownController", () => {
   let application: Application;
 
+  /** The timer as the server renders it, which a morph renders again. */
+  let served: HTMLElement;
+
   const start = async (attrs: string) => {
     document.body.innerHTML = `
       <div data-controller="stimeo--countdown" role="timer" aria-live="off" ${attrs}
@@ -29,6 +34,7 @@ describe("CountdownController", () => {
         <span data-stimeo--countdown-target="seconds">00</span>
         <span data-stimeo--countdown-target="status"></span>
       </div>`;
+    served = root().cloneNode(true) as HTMLElement;
     application = Application.start();
     application.register("stimeo--countdown", CountdownController);
     await vi.advanceTimersByTimeAsync(0);
@@ -530,6 +536,230 @@ describe("CountdownController", () => {
     // nothing of its own in there to take back — the text is the consumer's.
     instance().reset();
     expect(slot("status").textContent).toBe("Bring your ticket");
+  });
+
+  describe.each([
+    ["stays where it is", false],
+    ["also moves", true],
+  ])("when a morph renders the timer again and it %s", (_, moves) => {
+    const morph = async (render: (rendered: HTMLElement) => void = () => {}): Promise<void> => {
+      const element = root();
+      render(served);
+      morphElement(element, served.cloneNode(true) as HTMLElement);
+      if (moves) document.body.appendChild(document.createElement("main")).append(element);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+
+    it.each([
+      ["before its deadline", 20_000],
+      ["past its deadline", 120_000],
+    ])("stays paused at its reading, and resumes from there, %s", async (_, elapsed) => {
+      await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+      await vi.advanceTimersByTimeAsync(5000);
+      instance().pause();
+      await vi.advanceTimersByTimeAsync(elapsed);
+
+      await morph();
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(root().getAttribute("data-state")).toBe("paused");
+      expect(slot("seconds").textContent).toBe("55");
+
+      instance().resume();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(slot("seconds").textContent).toBe("54");
+    });
+
+    it("goes on from the reading a pause left behind its deadline", async () => {
+      await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+      await vi.advanceTimersByTimeAsync(5000);
+      instance().pause();
+      await vi.advanceTimersByTimeAsync(20_000);
+      instance().resume();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      await morph();
+      expect(slot("seconds").textContent).toBe("54");
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(root().getAttribute("data-state")).toBe("running");
+      expect(slot("seconds").textContent).toBe("53");
+    });
+
+    it.each([
+      ["running", 20_000, "running", ["35", "34"]],
+      ["complete, at zero", 120_000, "complete", ["00", "00"]],
+      ["complete, before zero", 20_000, "paused", ["35", "35"]],
+    ])(
+      "follows the server to another state it renders, %s, from a pause",
+      async (rendered, elapsed, state, readings) => {
+        await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+        await vi.advanceTimersByTimeAsync(5000);
+        instance().pause();
+        await vi.advanceTimersByTimeAsync(elapsed);
+
+        await morph((page) => page.setAttribute("data-state", rendered.split(",")[0] ?? ""));
+        const shown = [slot("seconds").textContent];
+        await vi.advanceTimersByTimeAsync(1000);
+        shown.push(slot("seconds").textContent);
+
+        expect(root().getAttribute("data-state")).toBe(state);
+        expect(shown).toEqual(readings);
+      },
+    );
+
+    it("follows the server to a pause, at the reading it had come to", async () => {
+      await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+      await vi.advanceTimersByTimeAsync(5000);
+
+      await morph((page) => page.setAttribute("data-state", "paused"));
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(root().getAttribute("data-state")).toBe("paused");
+      expect(slot("seconds").textContent).toBe("55");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("stays paused while the server renders the running timer it rendered before", async () => {
+      await start(
+        'id="timer" data-state="running" data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"',
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      instance().pause();
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      for (const _ of [1, 2]) {
+        await morph();
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(root().getAttribute("data-state")).toBe("paused");
+        expect(slot("seconds").textContent).toBe("55");
+      }
+
+      instance().resume();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(slot("seconds").textContent).toBe("54");
+    });
+
+    it("goes on running while the server renders the paused timer it rendered before", async () => {
+      await start(
+        'id="timer" data-state="paused" data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"',
+      );
+      instance().resume();
+      await vi.advanceTimersByTimeAsync(5000);
+
+      await morph();
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(root().getAttribute("data-state")).toBe("running");
+      expect(slot("seconds").textContent).toBe("50");
+    });
+
+    it("keeps its state where the server stops rendering one", async () => {
+      await start(
+        'data-state="running" data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"',
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      instance().pause();
+
+      await morph((page) => page.removeAttribute("data-state"));
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(root().getAttribute("data-state")).toBe("paused");
+      expect(slot("seconds").textContent).toBe("55");
+    });
+
+    it("takes the state and the deadline a server changed together", async () => {
+      await start('id="timer" data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+      await vi.advanceTimersByTimeAsync(5000);
+      instance().pause();
+
+      await morph((page) => {
+        page.setAttribute("data-state", "running");
+        page.setAttribute("data-stimeo--countdown-deadline-value", "2026-06-06T00:02:00Z");
+      });
+      expect([slot("minutes").textContent, slot("seconds").textContent]).toEqual(["01", "55"]);
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(slot("seconds").textContent).toBe("54");
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Both are taken in: a pause holds through the next morph.
+      instance().pause();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await morph();
+      expect(slot("seconds").textContent).toBe("54");
+    });
+
+    it("stays paused at the reading of a deadline that was swapped before", async () => {
+      await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+      await morph((page) =>
+        page.setAttribute("data-stimeo--countdown-deadline-value", "2026-06-06T00:02:00Z"),
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      instance().pause();
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      await morph();
+
+      expect([slot("minutes").textContent, slot("seconds").textContent]).toEqual(["01", "55"]);
+    });
+
+    it.each([
+      ["deadline", "deadline", "2026-06-06T00:02:00Z", ["01", "35"]],
+      ["direction", "direction", "up", ["00", "00"]],
+    ])("follows another %s, paused", async (_, name, value, reading) => {
+      await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+      await vi.advanceTimersByTimeAsync(5000);
+      instance().pause();
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      await morph((rendered) =>
+        rendered.setAttribute(`data-stimeo--countdown-${name}-value`, value),
+      );
+
+      expect(root().getAttribute("data-state")).toBe("paused");
+      expect([slot("minutes").textContent, slot("seconds").textContent]).toEqual(reading);
+    });
+
+    it("goes on running", async () => {
+      await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
+      await vi.advanceTimersByTimeAsync(5000);
+
+      await morph();
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(root().getAttribute("data-state")).toBe("running");
+      expect(slot("seconds").textContent).toBe("50");
+    });
+
+    it("stays complete, and says so once", async () => {
+      await start('data-stimeo--countdown-deadline-value="2026-06-06T00:00:01Z"');
+      let completions = 0;
+      root().addEventListener("stimeo--countdown:complete", () => {
+        completions += 1;
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      await morph();
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(root().getAttribute("data-state")).toBe("complete");
+      expect(completions).toBe(1);
+    });
+  });
+
+  it("gives the author's state back once its identifier leaves", async () => {
+    await start(
+      'data-state="running" data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"',
+    );
+    instance().pause();
+    const element = root();
+
+    element.setAttribute("data-controller", "");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(element.getAttribute("data-state")).toBe("running");
+    expect(element.outerHTML).not.toContain("lease");
   });
 
   it("follows a deadline swapped in place by a morph", async () => {
@@ -1366,6 +1596,17 @@ describe("CountdownController", () => {
     expect(slot("seconds").textContent).toBe("00");
   });
 
+  it("leaves its run state on a timer that leaves the page", async () => {
+    await start('data-stimeo--countdown-deadline-value="2026-06-06T00:00:10Z"');
+    instance().pause();
+    const element = root();
+
+    element.remove();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(element.getAttribute("data-state")).toBe("paused");
+  });
+
   it("clears the interval on disconnect", async () => {
     await start('data-stimeo--countdown-deadline-value="2026-06-06T00:01:00Z"');
     const secondsEl = slot("seconds");
@@ -1646,6 +1887,18 @@ describe("CountdownController", () => {
       expect(successor.hasAttribute(OWNS_STATUS)).toBe(false);
     });
 
+    it("keeps the tick schedule when a slot arrives between two ticks", async () => {
+      await start(`${DEADLINE}="2026-06-06T00:01:00Z"`);
+      await vi.advanceTimersByTimeAsync(1500);
+
+      slot("seconds").replaceWith(staleSlot("seconds"));
+      await settle();
+      expect(slot("seconds").textContent).toBe("59");
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(slot("seconds").textContent).toBe("58");
+    });
+
     it("brings the slots up to date without an event or an announcement", async () => {
       await start(`${COMPLETING} data-stimeo--countdown-announce-text-value="Time is up"`);
       vi.advanceTimersByTime(2000);
@@ -1870,4 +2123,53 @@ describe("CountdownController accessibility", () => {
     // in the virtual reader's announcement for the live region.
     expect(spoken).toEqual(["timer, Sale ends in"]);
   });
+});
+
+/** What CountdownController writes, or reads, while the token of one of its targets is briefly away. */
+describe("CountdownController with a target that is briefly not one", () => {
+  /** Reads the clock at `now`, then draws the countdown again. */
+  const reads = (now: string) => (controller: gap.Actions) => {
+    vi.setSystemTime(new Date(now));
+    void controller.reset?.();
+  };
+  const counted = gap.mirrored(
+    ".textContent",
+    reads("2002-02-03T05:06:07Z"),
+    reads("2003-04-05T06:07:08Z"),
+  );
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "countdown",
+      CountdownController,
+      (part) =>
+        ["days", "hours", "minutes", "seconds", "status"]
+          .map((name) => `<span ${part(name)}></span>`)
+          .join(""),
+      `data-stimeo--countdown-deadline-value="2000-01-02T03:04:05Z"
+   data-stimeo--countdown-direction-value="up"
+   data-stimeo--countdown-autostart-value="false"`,
+      { days: counted, hours: counted, minutes: counted, seconds: counted },
+    ),
+
+    ...gap.gapCases(
+      "countdown",
+      CountdownController,
+      (part) => `<span ${part("seconds")}></span><span ${part("status")}></span>`,
+      `data-stimeo--countdown-deadline-value="2000-01-02T03:04:05Z"
+   data-stimeo--countdown-autostart-value="false"
+   data-stimeo--countdown-complete-label-value="Done"`,
+      {
+        status: {
+          setup: () => void vi.setSystemTime(new Date("1999-01-01T00:00:00Z")),
+          open: (controller) => {
+            vi.setSystemTime(new Date("2001-01-01T00:00:00Z"));
+            void controller.start?.();
+          },
+          close: reads("1999-01-01T00:00:00Z"),
+          attributes: [],
+        },
+      },
+    ),
+  ]);
 });

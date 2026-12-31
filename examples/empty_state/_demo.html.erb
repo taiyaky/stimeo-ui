@@ -1,9 +1,16 @@
 <%# The controller observes list items and updates data-count and data-empty.
     It switches between the list and the placeholder and sends a message to
-    the shared announcer when the list becomes empty or gains its first item. %>
+    the shared announcer when the list becomes empty or gains its first item.
+    demos--empty-state is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/empty_state.
+    Save it as app/javascript/controllers/demos/empty_state_controller.js.
+    It adds and removes the items, and the buttons stay disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling them early on a reload. %>
 <div
   class="empty-state-demo"
-  data-controller="stimeo--empty-state"
+  data-controller="stimeo--empty-state demos--empty-state"
+  data-demos--empty-state-item-label-value="<%= t("components.empty_state.demo.item") %>"
+  data-demos--empty-state-last-value="2"
   data-stimeo--empty-state-announce-text-value="<%=
     t("components.empty_state.demo.announce_empty") %>"
   data-stimeo--empty-state-announce-filled-text-value="<%=
@@ -12,15 +19,26 @@
     <button
       type="button"
       class="demo-trigger"
-      data-empty-state-add
-      data-item-label="<%= t("components.empty_state.demo.item") %>">
+      disabled
+      autocomplete="off"
+      data-demos--empty-state-target="button"
+      data-action="click->demos--empty-state#add
+                   turbo:morph-element->demos--empty-state#enable">
       <%= t("components.empty_state.demo.add") %>
     </button>
-    <button type="button" class="demo-trigger" data-empty-state-clear>
+    <button
+      type="button"
+      class="demo-trigger"
+      disabled
+      autocomplete="off"
+      data-demos--empty-state-target="button"
+      data-action="click->demos--empty-state#clear
+                   turbo:morph-element->demos--empty-state#enable">
       <%= t("components.empty_state.demo.clear") %>
     </button>
   </div>
-  <ul class="empty-state-demo__list" data-stimeo--empty-state-target="list">
+  <ul class="empty-state-demo__list" data-stimeo--empty-state-target="list"
+      data-demos--empty-state-target="list">
     <li><%= t("components.empty_state.demo.item") %> 1</li>
     <li><%= t("components.empty_state.demo.item") %> 2</li>
   </ul>

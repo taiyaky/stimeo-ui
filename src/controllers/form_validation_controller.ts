@@ -2,6 +2,8 @@ import { Controller } from "@hotwired/stimulus";
 import { setDefaultAttribute } from "../utils/default_attribute";
 import { canTakeFocus, firstTabStop, isTabStop } from "../utils/focus_candidate";
 import { ListenerSet } from "../utils/listener_set";
+import { followMorphs, unlessTakenOut } from "../utils/morph_in_progress";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import type { FormFieldController } from "./form_field_controller";
 
 /** Native form controls that participate in constraint validation. */
@@ -81,8 +83,8 @@ interface ValidationSnapshot {
  * constraints: `required`, `type`, `pattern`, `min`/`max`, …) or in the consumer's
  * own `setCustomValidity()` calls, which `checkValidity()` surfaces transparently.
  * It sets the form's `novalidate` so it can replace the browser's default error
- * bubbles with accessible in-page visual errors plus the shared `stimeo--announcer`, and
- * restores the attribute on disconnect.
+ * bubbles with accessible in-page visual errors plus the shared `stimeo--announcer`, sets it
+ * again after a Turbo morph, and restores the attribute on disconnect.
  *
  * Two declarative escape hatches let a field **exceed** native validation with no
  * consumer JS (author them on the control):
@@ -188,6 +190,13 @@ export class FormValidationController extends Controller<HTMLFormElement> {
    */
   readonly #listeners = new ListenerSet();
 
+  /** Settles once on what a morph rendered. */
+  readonly #morphs = new MorphRenderWatcher(() => {
+    this.#suppressBubbles();
+    // A morph brings the server's values, and an error this controller set was about another one.
+    for (const control of this.#ownedCustomErrors.keys()) this.#syncCustomValidity(control);
+  });
+
   readonly #onSubmit = (event: SubmitEvent): void => {
     if (event.target !== this.element) return;
     const invalid = this.#validateAll();
@@ -215,8 +224,11 @@ export class FormValidationController extends Controller<HTMLFormElement> {
     const related = event.relatedTarget;
     if (group.field && related instanceof Node && group.field.element.contains(related)) return;
     if (snapshot.groupByControl.get(this.#controlFrom(related))?.key === group.key) return;
-    this.#markTouched(group.key);
-    this.#applyGroup(group);
+    // A field that is taken off the page is not left, and its error would show on what replaces it.
+    unlessTakenOut(event, () => {
+      this.#markTouched(group.key);
+      this.#applyGroup(group);
+    });
   };
 
   readonly #onInput = (event: Event): void => {
@@ -234,15 +246,17 @@ export class FormValidationController extends Controller<HTMLFormElement> {
     if (!group) return;
     // change marks a *committed* interaction (a picked option, a toggled box, a
     // widget writing its mirror), so unlike input it both touches and validates.
-    this.#markTouched(group.key);
-    this.#applyGroup(group);
+    unlessTakenOut(event, () => {
+      this.#markTouched(group.key);
+      this.#applyGroup(group);
+    });
   };
 
   /** Suppresses native bubbles and binds the submit / blur / input listeners. */
   override connect(): void {
-    if (setDefaultAttribute(this.element, "novalidate", "")) {
-      this.element.setAttribute(this.#novalidateMarker, "");
-    }
+    followMorphs();
+    this.#suppressBubbles();
+    this.#morphs.observe(this.element);
     // Capture submit before form-bound actions. The other bubbling events live on
     // the same document so controls associated through `form="id"` participate too;
     // #controlFrom rejects every control owned by a different form.
@@ -253,9 +267,17 @@ export class FormValidationController extends Controller<HTMLFormElement> {
     this.#listeners.add(ownerDocument, "change", this.#onChange);
   }
 
+  /** Marks the form `novalidate`, and that it was done here, unless its author did. */
+  #suppressBubbles(): void {
+    if (setDefaultAttribute(this.element, "novalidate", "")) {
+      this.element.setAttribute(this.#novalidateMarker, "");
+    }
+  }
+
   /** Tears down listeners and restores `novalidate` if we added it. */
   override disconnect(): void {
     this.#listeners.dispose();
+    this.#morphs.disconnect();
     for (const [control, message] of this.#ownedCustomErrors) {
       if (control.validationMessage === message) control.setCustomValidity("");
     }
@@ -454,8 +476,8 @@ export class FormValidationController extends Controller<HTMLFormElement> {
   #focusTargetFor(control: ValidatableControl): HTMLElement | null {
     if (canTakeFocus(control)) return control;
     const field = this.#fieldFor(control, this.#fieldOutlets());
-    if (!field?.hasControlTarget) return null;
-    const root = field.controlTarget;
+    const root = field?.control;
+    if (!root) return null;
     if (isTabStop(root)) return root;
     return firstTabStop(root);
   }

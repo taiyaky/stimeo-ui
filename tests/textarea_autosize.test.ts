@@ -4,6 +4,7 @@ import { TextareaAutosizeController } from "../src/controllers/textarea_autosize
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { FontEvents, withDocumentFonts } from "./helpers/font_events";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
@@ -17,36 +18,6 @@ import { tick } from "./helpers/timing";
  */
 
 const LINE = 20; // mocked line-height in px
-
-/** Controllable ResizeObserver double for width-follow coverage. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-
-  disconnect(): void {
-    this.observed.clear();
-  }
-
-  /** Reports a resize; a disconnected observer (no observations) stays silent. */
-  trigger(): void {
-    if (this.observed.size > 0) this.#callback([], this);
-  }
-}
 
 describe("TextareaAutosizeController", () => {
   let application: Application;

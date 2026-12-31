@@ -4,7 +4,7 @@ import { stimeoControllers } from "../../src/index";
 import { a11yRules } from "../../src/inspector/a11y_rules";
 import { cardinalityRules } from "../../src/inspector/cardinality_rules";
 import { companionRules } from "../../src/inspector/companion_rules";
-import { compositionRules } from "../../src/inspector/composition_rules";
+import { compositionRules, eventConflictRules } from "../../src/inspector/composition_rules";
 import { forbiddenAriaRules } from "../../src/inspector/forbidden_aria_rules";
 import { hostRules } from "../../src/inspector/host_rules";
 import { keyboardRules } from "../../src/inspector/keyboard_rules";
@@ -625,6 +625,7 @@ describe("buildManifest", () => {
       ...Object.keys(hostRules),
       ...Object.keys(managedAriaRules),
       ...Object.keys(compositionRules),
+      ...Object.keys(eventConflictRules),
     ]) {
       expect(stimeoControllers).toHaveProperty(id);
     }
@@ -669,6 +670,30 @@ describe("buildManifest", () => {
         expect(valueDefault(companion, rule.require.value)).toBe(rule.require.default);
       }
     }
+  });
+
+  it("declares event-conflict rules both sides actually understand", () => {
+    const declared = Object.entries(manifest.controllers).filter(
+      ([, entry]) => (entry.eventConflicts ?? []).length > 0,
+    );
+    expect(declared.map(([id]) => id)).toEqual(["stimeo--idle"]);
+    for (const [id, entry] of declared) {
+      const host = allControllers[id as keyof typeof allControllers];
+      for (const rule of entry.eventConflicts ?? []) {
+        expect(entry.events).toContain(rule.event);
+        expect(String(valueDefault(host, rule.when.value))).toBe(rule.when.default);
+        expect(entry.values).toContain(rule.whenListed.value);
+        expect(entry.targets).toEqual(expect.arrayContaining([...rule.exceptInside]));
+        expect(rule.suggestion.length).toBeGreaterThan(0);
+        for (const [receiver, actions] of Object.entries(rule.runs)) {
+          expect(actions.length, receiver).toBeGreaterThan(0);
+          expect(manifest.controllers[receiver]?.actions, receiver).toEqual(
+            expect.arrayContaining([...actions]),
+          );
+        }
+      }
+    }
+    expect(manifest.controllers["stimeo--switch"]?.eventConflicts).toEqual([]);
   });
 
   it("merges hand-written companion rules, defaulting to [] when undeclared", () => {
@@ -791,6 +816,34 @@ describe("buildManifest", () => {
         expect(entry.actions).toContain(rule.action);
         expect(rule.eventTypes.length).toBeGreaterThan(0);
         if (rule.when) expect(entry.values).toContain(rule.when.value);
+        expect(rule.suggestion.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("expects an action to be wired only where nothing else reaches what it does", () => {
+    const expected = Object.entries(manifest.controllers).flatMap(([id, entry]) =>
+      (entry.expectedActions ?? []).map((rule) => `${id}#${rule.action}`),
+    );
+    expect(expected.sort()).toEqual([
+      "stimeo--alert-dialog#open",
+      "stimeo--dialog#open",
+      "stimeo--idle#resume",
+    ]);
+    // Neither dialog has a Value that opens it, and neither asks for a trigger.
+    for (const id of ["stimeo--alert-dialog", "stimeo--dialog"]) {
+      expect(manifest.controllers[id]?.values).not.toContain("open");
+      expect(manifest.controllers[id]?.requiredTargets).toEqual(["dialog"]);
+    }
+  });
+
+  it("declares expected actions on known methods and targets", () => {
+    for (const entry of Object.values(manifest.controllers)) {
+      expect(entry.expectedActions).toBeDefined();
+      for (const rule of entry.expectedActions ?? []) {
+        expect(entry.actions).toContain(rule.action);
+        if (rule.reveals !== undefined) expect(entry.targets).toContain(rule.reveals);
+        expect(entry.targets).toEqual(expect.arrayContaining([...(rule.whenButtonIn ?? [])]));
         expect(rule.suggestion.length).toBeGreaterThan(0);
       }
     }

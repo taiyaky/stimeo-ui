@@ -1,19 +1,55 @@
-<%# The prompt appears after three seconds of inactivity and the idle notice
-    after six seconds. Activity clears both notices and restores the active state. %>
+<%# In the first example, only the notice buttons resume the timer. Pointer movement
+    and keystrokes leave the notice in place. At the deadline the idle notice replaces
+    the warning. Both notices share a persistent role="status" container. %>
+<h3 class="idle-demo__heading"><%= t("components.idle.demo.answer_heading") %></h3>
+
+<div
+  class="idle-demo"
+  data-controller="stimeo--idle"
+  data-stimeo--idle-timeout-value="10000"
+  data-stimeo--idle-prompt-before-value="7000"
+  data-stimeo--idle-resume-on-activity-value="false">
+  <p class="idle-demo__hint"><%= t("components.idle.demo.answer_hint") %></p>
+  <div role="status">
+    <div
+      class="idle-demo__notice idle-demo__notice--prompt idle-demo__notice--answer"
+      data-stimeo--idle-target="prompt"
+      hidden>
+      <p class="idle-demo__message"><%= t("components.idle.demo.answer_prompt") %></p>
+      <button class="demo-trigger" type="button" data-action="click->stimeo--idle#resume">
+        <%= t("components.idle.demo.answer_stay") %>
+      </button>
+    </div>
+    <div
+      class="idle-demo__notice idle-demo__notice--idle idle-demo__notice--answer"
+      data-stimeo--idle-target="idle"
+      hidden>
+      <p class="idle-demo__message"><%= t("components.idle.demo.answer_idle") %></p>
+      <button class="demo-trigger" type="button" data-action="click->stimeo--idle#resume">
+        <%= t("components.idle.demo.answer_continue") %>
+      </button>
+    </div>
+  </div>
+</div>
+
+<%# Here the prompt appears after three seconds of inactivity and the idle notice after six
+    seconds. Activity outside a notice clears it and restores the active state. %>
+<h3 class="idle-demo__heading"><%= t("components.idle.demo.activity_heading") %></h3>
+
 <div
   class="idle-demo"
   data-controller="stimeo--idle"
   data-stimeo--idle-timeout-value="6000"
   data-stimeo--idle-prompt-before-value="3000">
   <p class="idle-demo__hint"><%= t("components.idle.demo.hint") %></p>
-  <p
-    class="idle-demo__notice idle-demo__notice--prompt"
-    role="status"
-    data-stimeo--idle-target="prompt"
-    hidden><%= t("components.idle.demo.prompt") %></p>
-  <p
-    class="idle-demo__notice idle-demo__notice--idle"
-    role="status"
-    data-stimeo--idle-target="idle"
-    hidden><%= t("components.idle.demo.idle") %></p>
+  <div role="status">
+    <p
+      class="idle-demo__notice idle-demo__notice--prompt"
+      data-stimeo--idle-target="prompt"
+      hidden><%= t("components.idle.demo.prompt") %></p>
+    <p
+      class="idle-demo__notice idle-demo__notice--idle"
+      data-stimeo--idle-target="idle"
+      hidden><%= t("components.idle.demo.idle") %></p>
+  </div>
 </div>

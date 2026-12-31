@@ -7,6 +7,7 @@ import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
 import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /**
@@ -328,6 +329,22 @@ describe("DismissibleController", () => {
     // never the element itself.
     pressKey(byId("close"), "Escape", { isComposing: true });
     expect(root().hidden).toBe(false);
+  });
+
+  it("consumes the repeats of a held Escape without dismissing", async () => {
+    await start(`
+      <div data-controller="stimeo--dismissible"
+           data-stimeo--dismissible-mode-value="hide"
+           data-stimeo--dismissible-close-on-escape-value="true">
+        <div data-stimeo--dismissible-target="root" role="status">
+          <button id="close" type="button" data-action="stimeo--dismissible#dismiss">×</button>
+        </div>
+      </div>`);
+    expect(pressKey(byId("close"), "Escape", { repeat: true }).defaultPrevented).toBe(true);
+    expect(root().hidden).toBe(false);
+
+    pressKey(byId("close"), "Escape");
+    expect(root().hidden).toBe(true);
   });
 
   it("does not dismiss on Escape when closeOnEscape has its false default", async () => {
@@ -1162,4 +1179,139 @@ describe("DismissibleController", () => {
     pressKey(byId("close"), "Escape");
     expect(root().hidden).toBe(false);
   });
+
+  describe("while a target attribute is briefly away", () => {
+    const targetAttribute = "data-stimeo--dismissible-target";
+    const without = (element: HTMLElement, act: () => void) =>
+      gap.withoutAttribute(element, targetAttribute, act);
+
+    it("hides the root, and leaves the controller element alone", async () => {
+      await start(remove_markup);
+      host().setAttribute("data-stimeo--dismissible-mode-value", "hide");
+      const dismissed = root();
+
+      without(dismissed, () => controller().dismiss());
+      await tick();
+
+      expect(dismissed.hidden).toBe(true);
+      expect(dismissed.getAttribute("data-state")).toBe("closing");
+      expect(host().hidden).toBe(false);
+      expect(host().hasAttribute("data-state")).toBe(false);
+    });
+
+    it("removes the root, and leaves the controller element on the page", async () => {
+      await start(remove_markup);
+      const element = host();
+      const dismissed = root();
+
+      without(dismissed, () => controller().dismiss());
+
+      expect(dismissed.isConnected).toBe(false);
+      expect(element.isConnected).toBe(true);
+    });
+
+    it("moves focus to the fallback", async () => {
+      await start(`
+        <button id="before">Before</button>
+        <div data-controller="stimeo--dismissible">
+          <div data-stimeo--dismissible-target="root">
+            <button id="close" type="button" data-action="stimeo--dismissible#dismiss">×</button>
+          </div>
+          <button id="next">Next</button>
+          <button id="fallback" data-stimeo--dismissible-target="fallback">Undo</button>
+        </div>`);
+      byId("close").focus();
+
+      without(byId("fallback"), () => controller().dismiss());
+
+      expect(document.activeElement).toBe(byId("fallback"));
+    });
+
+    it("passes over a fallback that stopped being the target", async () => {
+      await start(`
+        <button id="before">Before</button>
+        <div data-controller="stimeo--dismissible">
+          <div data-stimeo--dismissible-target="root">
+            <button id="close" type="button" data-action="stimeo--dismissible#dismiss">×</button>
+          </div>
+          <button id="next">Next</button>
+          <button id="fallback" data-stimeo--dismissible-target="fallback">Undo</button>
+        </div>`);
+      byId("close").focus();
+      byId("fallback").removeAttribute(targetAttribute);
+      await tick();
+
+      controller().dismiss();
+
+      expect(document.activeElement).toBe(byId("next"));
+    });
+
+    it("dismisses the controller element once the root left while it was away", async () => {
+      await start(remove_markup);
+      const element = host();
+      const former = root();
+      element.remove();
+      await tick();
+      former.removeAttribute(targetAttribute);
+      document.body.append(element);
+      await tick();
+      expect(former.hasAttribute("data-state")).toBe(false);
+      expect(element.getAttribute("data-state")).toBe("open");
+
+      controller(element).dismiss();
+
+      expect(element.isConnected).toBe(false);
+    });
+
+    it("opens the root that stays when another one came and went as it was dismissed", async () => {
+      await start(remove_markup);
+      const stays = root();
+      const passing = stays.cloneNode(true) as HTMLElement;
+      passing.id = "passing";
+      stays.before(passing);
+      controller().dismiss();
+      expect(passing.isConnected).toBe(false);
+      await tick();
+
+      expect(stays.getAttribute("data-state")).toBe("open");
+      controller().dismiss();
+      expect(stays.isConnected).toBe(false);
+    });
+  });
+});
+
+/** What DismissibleController reads while the token of one of its targets is briefly away. */
+describe("DismissibleController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "dismissible",
+      DismissibleController,
+      (part) => `
+        <div ${part("root")}><button id="close" type="button">Close</button></div>
+        <button id="other" type="button">Other</button>
+        <button ${part("fallback")} type="button">Next</button>`,
+      'data-stimeo--dismissible-mode-value="hide"',
+      {
+        root: {
+          open: () => {
+            gap.firstTarget<HTMLElement>("dismissible", "root").hidden = false;
+          },
+          close: (controller) => void controller.dismiss?.(),
+          attributes: ["hidden", "data-state"],
+          former: "own",
+          carries: true,
+        },
+        fallback: gap.read(
+          (controller) => {
+            byId("close").focus();
+            void controller.dismiss?.();
+          },
+          () => {
+            byId("root").hidden = false;
+            byId("close").focus();
+          },
+        ),
+      },
+    ),
+  ]);
 });

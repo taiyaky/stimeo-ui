@@ -41,18 +41,22 @@ it("releases claimed detached nodes while a disconnected watcher remains retaine
   expect(probe.watcher.take()).toEqual([]);
 });
 
-/** Retains observer handles independently of the utility's lifetime ownership. */
-function retainObservers(): MutationObserver[] {
+/** Retains observer handles independently of the utility's lifetime, and counts what they hear. */
+function retainObservers() {
   const BaseObserver = MutationObserver;
   const observers: MutationObserver[] = [];
+  const deliveries = vi.fn();
   class RetainedObserver extends BaseObserver {
     constructor(callback: MutationCallback) {
-      super(callback);
+      super((records, observer) => {
+        deliveries(records.length);
+        callback(records, observer);
+      });
       observers.push(this);
     }
   }
   vi.stubGlobal("MutationObserver", RetainedObserver);
-  return observers;
+  return { observers, deliveries };
 }
 
 /** Leaves an actual write's target reachable only through claims before release. */
@@ -110,12 +114,13 @@ afterEach(() => vi.unstubAllGlobals());
 it.each(["attribute", "child-list"] as const)(
   "releases %s claim nodes while a retired observer remains retained",
   async (kind) => {
-    const observers = retainObservers();
+    const { observers, deliveries } = retainObservers();
     const probe = disconnectWithRetainedObserver(kind);
     await collectAndCheckControls();
     expect(probe.target.deref()).toBeUndefined();
     expect(probe.watcher.take()).toEqual([]);
-    expect(observers[0]?.takeRecords()).toEqual([]);
+    expect(deliveries).not.toHaveBeenCalled();
+    expect(observers).toHaveLength(1);
   },
 );
 

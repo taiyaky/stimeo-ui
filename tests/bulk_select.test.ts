@@ -6,6 +6,7 @@ import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link BulkSelectController}: item/select-all linkage,
@@ -193,6 +194,34 @@ describe("BulkSelectController", () => {
     expect(all().checked).toBe(true);
     expect(all().indeterminate).toBe(false);
   });
+
+  it.each([
+    ["stays where it is", false],
+    ["also moves", true],
+  ])(
+    "keeps the mode when a morph renders the list without it and the list %s",
+    async (_, moves) => {
+      const markup = MARKUP(`id="rows" data-stimeo--bulk-select-total-count-value="128"`);
+      await start(markup);
+      setChecked(all(), true);
+      query<HTMLButtonElement>("[data-action*='selectAllPages']").click();
+      const log = recordEvents("reconcile");
+      const element = root();
+      // The server knows of no selection.
+      const template = document.createElement("template");
+      template.innerHTML = markup;
+
+      morphElement(element, template.content.firstElementChild as HTMLElement);
+      expect(items().some((item) => item.checked)).toBe(false);
+      if (moves) document.body.appendChild(document.createElement("main")).append(element);
+      await tick();
+
+      expect(element.getAttribute("data-all-pages")).toBe("true");
+      expect(count().textContent).toBe("128");
+      expect([...items(), all()].every((box) => box.checked)).toBe(true);
+      expect(log).toEqual([]);
+    },
+  );
 
   it("keeps data-selected-count on the page's checked rows while in all-pages mode", async () => {
     await start(MARKUP(`data-stimeo--bulk-select-total-count-value="128"`));
@@ -475,6 +504,14 @@ describe("BulkSelectController", () => {
     expect(bar().hidden).toBe(false);
     expect(count().textContent).toBe("99");
     expect(root().getAttribute("data-all-pages")).toBe("true");
+  });
+
+  it("checks every row of a page that renders the all-pages mode without checking its rows", async () => {
+    await start(MARKUP(`data-all-pages="true" data-stimeo--bulk-select-total-count-value="99"`));
+
+    expect(items().map((item) => item.checked)).toEqual([true, true, true]);
+    expect([all().checked, all().indeterminate]).toEqual([true, false]);
+    expect(count().textContent).toBe("99");
   });
 
   it("reports nothing on connect, so a Turbo restore does not replay a selection", async () => {

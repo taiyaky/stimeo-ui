@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PortalController } from "../src/controllers/portal_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { recordListeners } from "./helpers/listeners";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
@@ -966,6 +967,21 @@ describe("PortalController", () => {
       expect(log).toEqual(["mount:dest1", "unmount:{}"]);
     });
 
+    it("keeps no listener when an unmount listener unloads the controller as it connects", async () => {
+      setup(`${twoDestinations()}<section></section>`);
+      const log = record(src());
+      await start();
+      const unload = () => application.unload("stimeo--portal");
+      src().addEventListener("stimeo--portal:unmount", unload);
+      const ledger = recordListeners();
+
+      content().remove();
+      query("section").append(src()); // the source moves, so it connects without its content
+      await flushMicrotasks();
+      expect(log).toEqual(["mount:dest1", "unmount:{}"]);
+      expect(ledger.live()).toEqual([]);
+    });
+
     it("moves nothing for a pass when the element holds more content targets than the one it teleported", async () => {
       setup(
         `<div id="dest1"></div>
@@ -1086,7 +1102,7 @@ describe("PortalController", () => {
       expect(node.parentElement?.id).toBe("dest1");
       expect(node.getAttribute("data-portaled")).toBe("true");
       expect(placeholders(src())).toEqual([placeholder]);
-      expect(log).toEqual(["mount:dest1", "mount:dest1"]);
+      expect(log).toEqual(["mount:dest1"]);
 
       // Its home is still the spot the first move recorded.
       src().setAttribute("data-controller", "");
@@ -1109,7 +1125,7 @@ describe("PortalController", () => {
       expect(node.parentElement?.id).toBe("dest1");
       const [home] = placeholders(src());
       expect(home?.previousSibling).toBe(query("#before"));
-      expect(log).toEqual(["mount:dest1", "mount:dest1"]);
+      expect(log).toEqual(["mount:dest1"]);
 
       src().setAttribute("data-controller", "");
       await tick();
@@ -1147,7 +1163,7 @@ describe("PortalController", () => {
       expect(content().parentElement?.id).toBe("dest1");
       expect(content().getAttribute("data-portaled")).toBe("true");
       expect(placeholders(src())).toEqual([placeholder]);
-      expect(log).toEqual(["mount:dest1", "mount:dest1"]);
+      expect(log).toEqual(["mount:dest1"]);
     });
 
     it("moves a node put back in a source that its destination, body, contains", async () => {
@@ -1164,7 +1180,7 @@ describe("PortalController", () => {
       deliverContent(content());
       await flushMicrotasks();
       expect(content().parentElement).toBe(document.body);
-      expect(log).toEqual(["mount:body", "mount:body"]);
+      expect(log).toEqual(["mount:body"]);
     });
 
     it("leaves a node in a destination inside the source where it is", async () => {
@@ -1268,7 +1284,7 @@ describe("PortalController", () => {
       await flushMicrotasks();
       expect(node.parentElement?.id).toBe("dest1");
       expect(query("#nested").parentElement).toBe(node);
-      expect(log).toEqual(["mount:dest1", "mount:dest1"]);
+      expect(log).toEqual(["mount:dest1"]);
     });
 
     it("keeps a no-content teleport when a content target appears inside it", async () => {
@@ -1320,6 +1336,25 @@ describe("PortalController", () => {
       expect(keptLog).toEqual(["mount:dest1", "unmount:{}"]);
     });
 
+    it("leaves no mark of a portal that hands its node to another identifier's", async () => {
+      setup(twoDestinations());
+      await start();
+      application.register("app--portal", class extends PortalController {});
+      src().setAttribute("data-app--portal-to-value", "#dest1");
+      src().setAttribute("data-controller", "stimeo--portal app--portal");
+      await tick();
+      src().setAttribute("data-controller", "app--portal");
+      await tick();
+      expect(content().parentElement?.id).toBe("dest1");
+      expect(content().getAttribute("data-portaled")).toBe("true");
+
+      src().removeAttribute("data-controller");
+      await tick();
+
+      expect(content().parentElement).toBe(src());
+      expect(content().hasAttribute("data-portaled")).toBe(false);
+    });
+
     it("does not put content the page removed back into a source that leaves the document", async () => {
       setup(twoDestinations());
       const log = record(src());
@@ -1355,7 +1390,7 @@ describe("PortalController", () => {
       expect(log).toEqual(["mount:dest1", "unmount:{}"]);
     });
 
-    it("falls back to insertion when moveBefore refuses the move", async () => {
+    it("falls back to insertion when moveBefore refuses the move, and keeps the focus", async () => {
       setup(twoDestinations());
       await start();
       const refuse = vi.fn(() => {
@@ -1363,9 +1398,13 @@ describe("PortalController", () => {
       });
       Object.defineProperty(query("#dest2"), "moveBefore", { configurable: true, value: refuse });
 
+      content().tabIndex = -1;
+      content().focus();
+
       await declareTo("#dest2");
       expect(refuse).toHaveBeenCalledTimes(1);
       expect(content().parentElement?.id).toBe("dest2");
+      expect(document.activeElement).toBe(content());
     });
   });
 });

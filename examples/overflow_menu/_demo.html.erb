@@ -3,16 +3,23 @@
     to stimeo--menu), moving them back as space returns. The items need no data-action of
     their own: stimeo--menu handles clicks and keys from its own element, so an item becomes
     operable the moment it lands in the menu. Only the More trigger is bound. The library
-    moves items and sets data-overflowing / data-overflow-count; demo.css owns the look. %>
-<div class="overflow-demo">
+    moves items and sets data-overflowing / data-overflow-count; demo.css owns the look.
+    demos--width-slider is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/overflow_menu.
+    Save it as app/javascript/controllers/demos/width_slider_controller.js. %>
+<div class="overflow-demo" data-controller="demos--width-slider">
   <label class="demo-width-control">
     <span><%= t("components.overflow_menu.demo.width") %></span>
-    <input type="range" min="220" max="640" value="640" data-overflow-demo-width>
+    <input type="range" min="220" max="640" value="640"
+           data-demos--width-slider-target="slider"
+           data-action="input->demos--width-slider#resize">
   </label>
 
   <div
     class="overflow-demo__bar"
+    style="max-width: 640px;"
     data-controller="stimeo--overflow-menu"
+    data-demos--width-slider-target="box"
     <%# Each visible button in this group is a separate Tab stop. %>
     role="group"
     aria-label="<%= t("components.overflow_menu.name") %>">
@@ -42,8 +49,10 @@
         data-action="click->stimeo--menu#toggle keydown->stimeo--menu#onTriggerKeydown">
         <%= t("components.overflow_menu.demo.more") %>
       </button>
-      <%# The controller moves the buttons directly into this menu. %>
-      <div class="overflow-demo__menu" role="menu" aria-labelledby="overflow-menu-trigger"
+      <%# The controller moves the buttons directly into this menu.
+          With an id, the open menu stays open when Turbo morphs the page. %>
+      <div id="overflow-menu-list" class="overflow-demo__menu" role="menu"
+           aria-labelledby="overflow-menu-trigger"
            data-stimeo--menu-target="menu" hidden></div>
     </div>
   </div>

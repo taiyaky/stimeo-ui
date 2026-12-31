@@ -1,41 +1,49 @@
 <%# Markup for the masonry (tiled grid) demo.
     The library computes the column count from the container width and min-column-width,
     and updates --stimeo--masonry-columns and each item's data-column. The look (CSS
-    multi-column) is the consumer's CSS; reading/focus order stays in DOM order. %>
-<div
-  class="masonry-demo"
-  data-controller="stimeo--masonry"
-  data-stimeo--masonry-min-column-width-value="180"
-  data-stimeo--masonry-gap-value="12">
-  <div class="masonry-demo__item" data-stimeo--masonry-target="item">
-    <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.short.title") %></h3>
-    <p><%= t("components.masonry.demo.cards.short.body") %></p>
+    multi-column) is the consumer's CSS; reading/focus order stays in DOM order.
+    demos--masonry is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/masonry.
+    Save it as app/javascript/controllers/demos/masonry_controller.js. %>
+<div data-controller="demos--masonry"
+     data-action="stimeo--masonry:layout->demos--masonry#showColumns"
+     data-demos--masonry-columns-value="<%= t("components.masonry.demo.status_template") %>">
+  <div
+    class="masonry-demo"
+    data-controller="stimeo--masonry"
+    data-demos--masonry-target="grid"
+    data-stimeo--masonry-min-column-width-value="180"
+    data-stimeo--masonry-gap-value="12">
+    <div class="masonry-demo__item" data-stimeo--masonry-target="item">
+      <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.short.title") %></h3>
+      <p><%= t("components.masonry.demo.cards.short.body") %></p>
+    </div>
+    <div class="masonry-demo__item" data-stimeo--masonry-target="item">
+      <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.tall.title") %></h3>
+      <p><%= t("components.masonry.demo.cards.tall.body") %></p>
+      <p><%= t("components.masonry.demo.cards.tall.body") %></p>
+    </div>
+    <div class="masonry-demo__item" data-stimeo--masonry-target="item">
+      <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.medium.title") %></h3>
+      <p><%= t("components.masonry.demo.cards.medium.body") %></p>
+    </div>
+    <div class="masonry-demo__item" data-stimeo--masonry-target="item">
+      <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.short.title") %></h3>
+      <p><%= t("components.masonry.demo.cards.short.body") %></p>
+    </div>
+    <div class="masonry-demo__item" data-stimeo--masonry-target="item">
+      <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.tall.title") %></h3>
+      <p><%= t("components.masonry.demo.cards.tall.body") %></p>
+      <p><%= t("components.masonry.demo.cards.medium.body") %></p>
+    </div>
+    <div class="masonry-demo__item" data-stimeo--masonry-target="item">
+      <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.medium.title") %></h3>
+      <p><%= t("components.masonry.demo.cards.medium.body") %></p>
+    </div>
   </div>
-  <div class="masonry-demo__item" data-stimeo--masonry-target="item">
-    <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.tall.title") %></h3>
-    <p><%= t("components.masonry.demo.cards.tall.body") %></p>
-    <p><%= t("components.masonry.demo.cards.tall.body") %></p>
-  </div>
-  <div class="masonry-demo__item" data-stimeo--masonry-target="item">
-    <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.medium.title") %></h3>
-    <p><%= t("components.masonry.demo.cards.medium.body") %></p>
-  </div>
-  <div class="masonry-demo__item" data-stimeo--masonry-target="item">
-    <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.short.title") %></h3>
-    <p><%= t("components.masonry.demo.cards.short.body") %></p>
-  </div>
-  <div class="masonry-demo__item" data-stimeo--masonry-target="item">
-    <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.tall.title") %></h3>
-    <p><%= t("components.masonry.demo.cards.tall.body") %></p>
-    <p><%= t("components.masonry.demo.cards.medium.body") %></p>
-  </div>
-  <div class="masonry-demo__item" data-stimeo--masonry-target="item">
-    <h3 class="masonry-demo__title"><%= t("components.masonry.demo.cards.medium.title") %></h3>
-    <p><%= t("components.masonry.demo.cards.medium.body") %></p>
-  </div>
+  <p
+    class="masonry-demo__status"
+    data-demos--masonry-target="status"
+    data-action="turbo:morph-element->demos--masonry#updateColumns"
+    aria-live="polite"></p>
 </div>
-<p
-  class="masonry-demo__status"
-  data-masonry-status
-  data-template="<%= t("components.masonry.demo.status_template") %>"
-  aria-live="polite"></p>

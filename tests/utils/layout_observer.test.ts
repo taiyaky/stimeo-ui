@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LayoutObserver } from "../../src/utils/layout_observer";
+import { FakeResizeObserver } from "../helpers/resize_observer";
+import { separateCopy } from "../helpers/separate_copy";
 
 /*
  * Unit tests for `LayoutObserver`. A fake `ResizeObserver` keeps the
@@ -7,51 +9,44 @@ import { LayoutObserver } from "../../src/utils/layout_observer";
  * notifications), while the viewport path is driven by dispatching `resize`.
  */
 
-/** Minimal controllable ResizeObserver double that records observed elements. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  disconnected = false;
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-
-  disconnect(): void {
-    this.observed.clear();
-    this.disconnected = true;
-  }
-
-  /** Test helper: simulate a notification for an element still being observed. */
-  trigger(element?: Element): void {
-    if (element && !this.observed.has(element)) return;
-    this.#callback([], this);
-  }
-}
-
 describe("LayoutObserver", () => {
+  /** Every observer a test made, so none leaves an element in the page's registry. */
+  const made: LayoutObserver[] = [];
+
   beforeEach(() => {
     FakeResizeObserver.instances = [];
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   });
 
   afterEach(() => {
+    for (const observer of made.splice(0)) observer.disconnect();
+    vi.unstubAllGlobals();
     document.body.innerHTML = "";
   });
 
-  const makeObserver = (callback: () => void) =>
-    new LayoutObserver(callback, {
-      resizeObserverFactory: (cb) => new FakeResizeObserver(cb),
-    });
+  /** Resolves once the frame callbacks queued before it have run. */
+  const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+  /** Holds the microtasks queued from now on, and says what each one throws at the page. */
+  const capturePageErrors = () => {
+    const queued: (() => void)[] = [];
+    vi.stubGlobal("queueMicrotask", (run: () => void) => queued.push(run));
+    return () =>
+      queued.map((run) => {
+        try {
+          run();
+        } catch (error) {
+          return error instanceof Error ? error.message : error;
+        }
+        return null;
+      });
+  };
+
+  const makeObserver = (callback: () => void) => {
+    const observer = new LayoutObserver(callback);
+    made.push(observer);
+    return observer;
+  };
 
   describe("viewport", () => {
     it("invokes the callback on window resize", () => {
@@ -186,6 +181,409 @@ describe("LayoutObserver", () => {
       } finally {
         globalThis.ResizeObserver = original;
       }
+    });
+  });
+
+  describe("what the callback writes", () => {
+    const small = { width: 100, height: 20 };
+    const tall = { width: 100, height: 44 };
+
+    /** One observed element whose observer the test drives, with the callback spied on. */
+    const watch = (callback: () => void = () => {}) => {
+      const spy = vi.fn(callback);
+      const observer = makeObserver(spy);
+      const element = document.createElement("div");
+      observer.observe(element);
+      const ro = FakeResizeObserver.instances.at(-1);
+      if (!ro) throw new Error("Expected a ResizeObserver");
+      return { spy, observer, element, ro };
+    };
+
+    it("holds no observation while the callback runs, and restores it on the next frame", async () => {
+      const during: boolean[] = [];
+      const { ro, element, spy } = watch(() => during.push(ro.observed.has(element)));
+
+      ro.deliver([element, small]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(during).toEqual([false]);
+      await Promise.resolve();
+      expect(ro.observed.has(element)).toBe(false);
+
+      await nextFrame();
+      expect(ro.observed.has(element)).toBe(true);
+    });
+
+    it("drops every element it observes, not only the reported one", async () => {
+      const { ro, element, observer } = watch();
+      const sibling = document.createElement("div");
+      observer.observe(sibling);
+
+      ro.deliver([element, small]);
+      expect(ro.observed.size).toBe(0);
+
+      await nextFrame();
+      expect([...ro.observed]).toEqual([element, sibling]);
+    });
+
+    it("stays silent when the restored observation repeats the reported size", async () => {
+      const { ro, element, spy } = watch();
+      ro.deliver([element, small]);
+      await nextFrame();
+
+      ro.deliver([element, small]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      // The silent delivery drops nothing, so no further frame is asked for.
+      expect(ro.observed.has(element)).toBe(true);
+      await nextFrame();
+      expect(ro.observeCalls).toEqual([element, element]);
+    });
+
+    it("reports the size the callback left behind once, on the restored observation", async () => {
+      const { ro, element, spy } = watch();
+      ro.deliver([element, small]);
+      await nextFrame();
+      ro.deliver([element, tall]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      await nextFrame();
+      ro.deliver([element, tall]);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ["width", { width: 101, height: 20 }],
+      ["height", { width: 100, height: 21 }],
+    ])("reports a change of the %s alone", async (_axis, size) => {
+      const { ro, element, spy } = watch();
+      ro.deliver([element, small]);
+      await nextFrame();
+      ro.deliver([element, size]);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it("reports a box that collapses and comes back at its former size", async () => {
+      const { ro, element, spy } = watch();
+      for (const size of [small, { width: 0, height: 0 }, small]) {
+        ro.deliver([element, size]);
+        await nextFrame();
+      }
+      expect(spy).toHaveBeenCalledTimes(3);
+    });
+
+    it("reports the first size of a collapsed box", () => {
+      const { ro, element, spy } = watch();
+      ro.deliver([element, { width: 0, height: 0 }]);
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports once when only one of several restored elements changed", async () => {
+      const { ro, element, observer, spy } = watch();
+      const sibling = document.createElement("div");
+      observer.observe(sibling);
+      ro.deliver([element, small], [sibling, small]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      await nextFrame();
+      ro.deliver([element, small], [sibling, tall]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      await nextFrame();
+      ro.deliver([element, small], [sibling, tall]);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it("waits for the next frame with an element added while the observation is dropped", async () => {
+      const added = document.createElement("div");
+      const { ro, element, observer, spy } = watch(() => observer.observe(added));
+      ro.deliver([element, small]);
+      expect(ro.observeCalls).toEqual([element]);
+
+      await nextFrame();
+      expect([...ro.observed]).toEqual([element, added]);
+      ro.deliver([element, small], [added, small]);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the reported size of an element that is observed again without being released", async () => {
+      const { ro, element, observer, spy } = watch();
+      ro.deliver([element, small]);
+      observer.observe(element);
+      await nextFrame();
+      ro.deliver([element, small]);
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it("forgets the reported size of a released element", async () => {
+      const { ro, element, observer, spy } = watch();
+      observer.observe(document.createElement("div"));
+      ro.deliver([element, small]);
+      observer.unobserve(element);
+      await nextFrame();
+      expect(ro.observed.has(element)).toBe(false);
+
+      observer.observe(element);
+      expect(ro.observed.has(element)).toBe(true);
+      ro.deliver([element, small]);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it("ignores a delivery that still names a released element", async () => {
+      const { ro, element, observer, spy } = watch();
+      observer.unobserve(element);
+      ro.deliver([element, small]);
+      await nextFrame();
+      expect(spy).not.toHaveBeenCalled();
+      expect(ro.observed.has(element)).toBe(false);
+    });
+
+    it("restores nothing after a disconnect, from outside or from the callback", async () => {
+      const { ro, element, observer } = watch();
+      ro.deliver([element, small]);
+      observer.disconnect();
+      await nextFrame();
+      expect(ro.observed.size).toBe(0);
+
+      const inner = watch(() => inner.observer.disconnect());
+      inner.ro.deliver([inner.element, small]);
+      await nextFrame();
+      expect(inner.ro.observed.size).toBe(0);
+      expect(FakeResizeObserver.instances).toHaveLength(2);
+    });
+
+    it("observes at once, and once, after a disconnect that interrupted a dropped observation", async () => {
+      const { ro, element, observer } = watch();
+      ro.deliver([element, small]);
+      observer.disconnect();
+      observer.observe(element);
+      const next = FakeResizeObserver.instances.at(-1);
+      expect(next?.observed.has(element)).toBe(true);
+      await nextFrame();
+      expect(next?.observeCalls).toEqual([element]);
+    });
+
+    it("restores the observation when the callback throws", async () => {
+      const errors = capturePageErrors();
+      const { ro, element } = watch(() => {
+        throw new Error("consumer failed");
+      });
+      ro.deliver([element, small]);
+      expect(errors()).toEqual(["consumer failed"]);
+      await nextFrame();
+      expect(ro.observed.has(element)).toBe(true);
+    });
+
+    it("keeps reporting the viewport and loads while the observation is dropped", () => {
+      const { ro, element, observer, spy } = watch();
+      const image = document.createElement("img");
+      element.append(image);
+      document.body.append(element);
+      observer.observeViewport();
+      observer.observeDescendantLoads(element);
+      ro.deliver([element, small]);
+
+      window.dispatchEvent(new Event("resize"));
+      image.dispatchEvent(new Event("load"));
+      expect(spy).toHaveBeenCalledTimes(3);
+      observer.disconnect();
+    });
+  });
+
+  describe("several observers on one page", () => {
+    const small = { width: 100, height: 20 };
+    const tall = { width: 100, height: 44 };
+    const wide = { width: 200, height: 20 };
+
+    /** An outer element holding an inner one, each watched by an observer of its own. */
+    const nested = (onInner: () => void = () => {}) => {
+      const outer = document.createElement("div");
+      const inner = outer.appendChild(document.createElement("div"));
+      const reports = { outer: vi.fn(), inner: vi.fn(onInner) };
+      const observers = { outer: makeObserver(reports.outer), inner: makeObserver(reports.inner) };
+      observers.outer.observe(outer);
+      observers.inner.observe(inner);
+      const [ro] = FakeResizeObserver.instances;
+      if (!ro) throw new Error("Expected a ResizeObserver");
+      return { ro, outer, inner, reports, observers };
+    };
+
+    it("shares one ResizeObserver, also with another copy of the module", async () => {
+      const other = await separateCopy(() => import("../../src/utils/layout_observer"));
+      expect(other.LayoutObserver).not.toBe(LayoutObserver);
+      const { ro, inner } = nested();
+      const element = document.createElement("div");
+      const spy = vi.fn();
+      const observer = new other.LayoutObserver(spy);
+      observer.observe(element);
+      expect(FakeResizeObserver.instances).toEqual([ro]);
+
+      ro.deliver([element, small]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect([...ro.observed]).toEqual([inner]);
+      observer.disconnect();
+      await nextFrame();
+      expect(ro.observed.size).toBe(2);
+    });
+
+    it("drops the outer element while the observer of an inner one answers", async () => {
+      const during: boolean[] = [];
+      const { ro, outer, inner, reports } = nested(() => during.push(ro.observed.has(outer)));
+      ro.deliver([outer, small], [inner, small]);
+      await nextFrame();
+      during.length = 0;
+
+      ro.deliver([inner, wide]);
+      expect(during).toEqual([false]);
+      expect(reports.outer).toHaveBeenCalledTimes(1);
+
+      await nextFrame();
+      ro.deliver([outer, tall], [inner, wide]);
+      expect(reports.outer).toHaveBeenCalledTimes(2);
+      expect(reports.inner).toHaveBeenCalledTimes(2);
+    });
+
+    it("reports a deeper element in the frame that reported the outer one", () => {
+      const { ro, outer, inner, reports } = nested();
+      ro.deliver([outer, small]);
+      expect([...ro.observed]).toEqual([inner]);
+      ro.deliver([inner, small]);
+      expect(reports.inner).toHaveBeenCalledTimes(1);
+      expect(ro.observed.size).toBe(0);
+    });
+
+    it("keeps every element deeper than the shallowest delivered one observed, and no other", () => {
+      const page = document.createElement("div");
+      page.innerHTML = `
+        <section id="level"></section>
+        <section id="reported"><p id="inside"></p></section>
+        <section><p id="beside"><b id="reported-deeper"></b></p></section>`;
+      const at = (id: string) => page.querySelector(`#${id}`) as Element;
+      const observer = makeObserver(() => {});
+      const names = ["level", "reported", "inside", "beside", "reported-deeper"];
+      for (const element of [page, ...names.map(at)]) observer.observe(element);
+      const [ro] = FakeResizeObserver.instances;
+
+      ro?.deliver([at("reported-deeper"), small], [at("reported"), small]);
+      const kept = Array.from(ro?.observed ?? [], (element) => element.id);
+      expect(kept).toEqual(["inside", "beside", "reported-deeper"]);
+    });
+
+    it("measures how deep an element is in the flattened tree", () => {
+      document.body.innerHTML = `
+        <section><p id="reported"></p></section>
+        <article id="host"><p id="slotted"></p></article>`;
+      const at = (id: string) => document.querySelector(`#${id}`) as Element;
+      const root = at("host").attachShadow({ mode: "open" });
+      root.innerHTML = '<div id="level"><i id="below"></i><slot></slot></div>';
+      // happy-dom assigns nothing to a slot.
+      Object.defineProperty(at("slotted"), "assignedSlot", { value: root.querySelector("slot") });
+      const observer = makeObserver(() => {});
+      const inShadow = root.querySelectorAll("div, i");
+      for (const element of [at("reported"), at("slotted"), ...inShadow]) observer.observe(element);
+      const [ro] = FakeResizeObserver.instances;
+
+      ro?.deliver([at("reported"), small]);
+      const kept = Array.from(ro?.observed ?? [], (element) => element.id);
+      expect(kept).toEqual(["slotted", "below"]);
+    });
+
+    it("reports the delivery that also names a link taken off the page", () => {
+      const link = document.createElement("a");
+      link.href = "https://example.com/";
+      const element = document.body.appendChild(document.createElement("div"));
+      const spy = vi.fn();
+      const observer = makeObserver(spy);
+      observer.observe(link);
+      observer.observe(element);
+
+      FakeResizeObserver.instances[0]?.deliver([link, small], [element, small]);
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it("gives a second observer of an element its first report without repeating the other's", async () => {
+      const { ro, inner, reports } = nested();
+      ro.deliver([inner, small]);
+      await nextFrame();
+      const calls = ro.observeCalls.length;
+
+      const late = vi.fn();
+      makeObserver(late).observe(inner);
+      // An element that stays observed delivers nothing, so the observation starts afresh.
+      expect(ro.observeCalls.slice(calls)).toEqual([inner]);
+      expect(ro.unobserveCalls.at(-1)).toBe(inner);
+      ro.deliver([inner, small]);
+      expect(late).toHaveBeenCalledTimes(1);
+      expect(reports.inner).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts a kept observation afresh for an observer that joined before the restore", async () => {
+      const { ro, outer, inner } = nested();
+      ro.deliver([outer, small]);
+      const late = vi.fn();
+      makeObserver(late).observe(inner);
+      expect(ro.unobserveCalls).toEqual([outer, inner, outer]);
+      await nextFrame();
+      expect(ro.unobserveCalls.slice(-2)).toEqual([outer, inner]);
+      expect([...ro.observed]).toEqual([outer, inner]);
+    });
+
+    it("keeps an element observed until its last observer lets go", () => {
+      const { ro, inner, observers } = nested();
+      const other = makeObserver(vi.fn());
+      other.observe(inner);
+      observers.inner.disconnect();
+      expect(ro.observed.has(inner)).toBe(true);
+      other.unobserve(inner);
+      expect(ro.observed.has(inner)).toBe(false);
+      expect(ro.disconnected).toBe(false);
+    });
+
+    it("leaves another observer's element alone when asked to release it", () => {
+      const { ro, inner, observers } = nested();
+      observers.outer.unobserve(inner);
+      expect(ro.observed.has(inner)).toBe(true);
+    });
+
+    it("releases the ResizeObserver and the pending frame with the last element", async () => {
+      const { ro, outer, observers } = nested();
+      ro.deliver([outer, small]);
+      observers.outer.disconnect();
+      expect(ro.disconnected).toBe(false);
+      observers.inner.disconnect();
+      expect(ro.disconnected).toBe(true);
+      const calls = ro.observeCalls.length;
+      await nextFrame();
+      expect(ro.observeCalls).toHaveLength(calls);
+      expect(FakeResizeObserver.instances).toEqual([ro]);
+    });
+
+    it("reports to the others when one callback throws, and every error to the page", async () => {
+      const errors = capturePageErrors();
+      const { ro, outer, inner, reports } = nested(() => {
+        throw new Error("inner failed");
+      });
+      reports.outer.mockImplementation(() => {
+        throw new Error("outer failed");
+      });
+      ro.deliver([outer, small], [inner, small]);
+      expect(reports.inner).toHaveBeenCalledTimes(1);
+      expect(errors()).toEqual(["outer failed", "inner failed"]);
+      await nextFrame();
+      expect(ro.observed.size).toBe(2);
+    });
+
+    it("does not report to an observer that another callback disconnected", () => {
+      const { ro, outer, inner, reports, observers } = nested();
+      reports.outer.mockImplementation(() => observers.inner.disconnect());
+      ro.deliver([outer, small], [inner, small]);
+      expect(reports.outer).toHaveBeenCalledTimes(1);
+      expect(reports.inner).not.toHaveBeenCalled();
+    });
+
+    it("reports once to an observer of several resized elements", () => {
+      const { ro, outer, inner } = nested();
+      const both = vi.fn();
+      const observer = makeObserver(both);
+      observer.observe(outer);
+      observer.observe(inner);
+      ro.deliver([outer, small], [inner, small]);
+      expect(both).toHaveBeenCalledTimes(1);
     });
   });
 

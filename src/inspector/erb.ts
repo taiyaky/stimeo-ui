@@ -3,6 +3,7 @@ import {
   type ParsedAttr,
   PositionIndex,
   type SyntheticElement,
+  type UnreadOutput,
 } from "./html_parser";
 import { type DataAttribute, readDataOption } from "./ruby_hash";
 import {
@@ -12,18 +13,21 @@ import {
   maskHeredocs,
   readString,
   SPACE,
+  type StringLiteral,
   skipLiteral,
+  skipTrivia,
 } from "./ruby_scan";
 
 /*
  * The ERB layer: what the HTML parser is allowed to see of a Rails template.
  *
- * Two complementary passes run over the same source.
+ * Three complementary passes run over the same source.
  * `neutralizeErb` blanks every ERB tag so the parser only ever tokenizes
- * static markup, and `erbElements` decodes the one construct that blanking
+ * static markup, `erbElements` decodes the one construct that blanking
  * would otherwise erase — a helper call whose `data:` hash renders as the
  * `data-controller` / `data-*-target` / `data-action` attributes the checker
- * exists to check.
+ * exists to check — and `unreadOutputs` says what each output tag may add that
+ * neither accounts for.
  */
 
 /** Matches one ERB tag of any flavor (`<% %>`, `<%= %>`, `<%# %>`, `<%- -%>`). */
@@ -67,6 +71,8 @@ interface ErbTag {
   readonly end: number;
   /** Whether the tag renders its expression (`<%=` / `<%==`). */
   readonly output: boolean;
+  /** Whether it renders the expression unescaped (`<%==`). */
+  readonly raw: boolean;
   /** The Ruby source between the delimiters. */
   readonly code: string;
   /** Absolute offset of `code[0]`. */
@@ -118,6 +124,106 @@ export function erbElements(source: string): SyntheticElement[] {
 }
 
 /**
+ * Calls that render text: the helpers that translate, format or count a value. A name
+ * counts only as a call, so a variable called `t` or `l` is not one of them.
+ */
+const TEXT_CALL =
+  /^\s*(?:(?:I18n\.)?(?:t|translate|l|localize)|pluralize|number_(?:to|with)_\w+|(?:time_ago|distance_of_time)_in_words)(?:\(|\s+[^\s=])/;
+
+/** A translation Rails leaves unescaped, by its key: `t(".intro_html")`, `t(".intro.html")`. */
+const MARKUP_TRANSLATION = /^\s*(?:t|translate)[\s(]+["':][^"']*(?:_|\b)html(?![\w.])/;
+
+/** A `render` or `yield` in the code a string interpolates. */
+const RENDER_CALL = /\b(?:render|yield)\b/;
+
+/**
+ * What every **output** tag may add to the page that the tree does not show.
+ *
+ * One reading serves both places a tag can stand, because Rails escapes what an
+ * expression returns unless the expression marks it as markup:
+ *
+ * - **In content**, a string and a {@link TEXT_CALL} are text. An unescaped output, a
+ *   call that marks its result as markup and a `render` or `yield` at any depth are
+ *   not. A tag {@link erbElements} decodes is a node of the tree, so it counts only for
+ *   the markup it takes from elsewhere ({@link rendersElsewhere}).
+ * - **In a start tag**, escaping does not stop an attribute (`data-action=click-&gt;…`),
+ *   so only a string of words, each an attribute without a value, is ruled out. A string
+ *   that sets a value is not read as the attribute it spells: whether it is rendered can
+ *   hang on a condition, and what the browser reads hangs on the escaping.
+ *
+ * A rule that rests on an *absence* can therefore tell markup that lacks something from
+ * markup it cannot see.
+ *
+ * @param source - Raw HTML/ERB source.
+ * @returns One entry per output tag, ordered by source offset.
+ */
+export function unreadOutputs(source: string): UnreadOutput[] {
+  return readErbTags(source)
+    .filter((tag) => tag.output)
+    .map((tag) => {
+      const string = onlyString(tag.code);
+      const text =
+        !tag.raw &&
+        !MARKUP_TRANSLATION.test(tag.code) &&
+        !tag.code.includes(".html_safe") &&
+        (string !== undefined || TEXT_CALL.test(tag.code));
+      return {
+        start: tag.start,
+        elements:
+          rendersElsewhere(tag.code) || !(text || readDataOption(tag.code, tag.codeStart).found),
+        attributes: !(string?.literal && /^[a-z\s-]*$/i.test(string.value)),
+      };
+    });
+}
+
+/** The string an expression consists of, a trailing `if` or `unless` aside. */
+function onlyString(code: string): StringLiteral | undefined {
+  const start = skipTrivia(code, 0);
+  if (code[start] !== '"' && code[start] !== "'") return undefined;
+  const string = readString(code, start);
+  return /^\s*(?:(?:if|unless)\b|$)/.test(code.slice(string.end)) ? string : undefined;
+}
+
+/**
+ * Whether an expression renders markup from outside the file: it calls `render` or
+ * `yield`, at any depth, or draws a Turbo frame that fetches its content (`src:`). A
+ * `data:` option says nothing about that markup; to a partial it is one more argument.
+ */
+function rendersElsewhere(source: string): boolean {
+  const code = maskHeredocs(source);
+  let frame = false;
+  let i = 0;
+  while (i < code.length) {
+    const char = code[i] as string;
+    if (char === "#") {
+      i = endOfLine(code, i);
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      const string = readString(code, i);
+      // Past the text the scanner decodes, a string holds the code it interpolates.
+      if (RENDER_CALL.test(code.slice(string.contentEnd, string.end))) return true;
+      i = string.end;
+      continue;
+    }
+    const literal = skipLiteral(code, i);
+    if (literal >= 0) {
+      i = literal;
+      continue;
+    }
+    // Any other character reads as an empty word, one step long.
+    const end = identifierEnd(code, i);
+    const word = code.slice(i, end);
+    // A hash key (`render:`) and a symbol (`:render`) name something and call nothing.
+    const name = code[i - 1] === ":" || (code[end] === ":" && code[end + 1] !== ":");
+    if (name ? frame && word === "src" : word === "render" || word === "yield") return true;
+    if (word === "turbo_frame_tag" || word === "turbo_frame") frame = true;
+    i = Math.max(end, i + 1);
+  }
+  return false;
+}
+
+/**
  * Renders one decoded hash entry as the attribute the helper emits. The value
  * range is carried over when the Ruby literal is verbatim, so a machine fix
  * rewrites the string in place; `dynamicValue` states outright what the
@@ -148,11 +254,13 @@ function readErbTags(source: string): ErbTag[] {
     const start = match.index ?? 0;
     let open = 2;
     let output = false;
+    let unescaped = false;
     if (raw[open] === "#") continue;
     if (raw[open] === "=") {
       output = true;
       open++;
-      if (raw[open] === "=") open++;
+      unescaped = raw[open] === "=";
+      if (unescaped) open++;
     } else if (raw[open] === "-") {
       open++;
     }
@@ -162,6 +270,7 @@ function readErbTags(source: string): ErbTag[] {
       start,
       end: start + raw.length,
       output,
+      raw: unescaped,
       code: raw.slice(open, close),
       codeStart: start + open,
     });

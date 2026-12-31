@@ -1,11 +1,12 @@
 import { Application } from "@hotwired/stimulus";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EditableController } from "../src/controllers/editable_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { keyEvent, press as pressKey } from "./helpers/keyboard";
 import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { withoutAttribute } from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /*
@@ -142,6 +143,18 @@ describe("EditableController", () => {
     expect(document.activeElement).toBe(display());
   });
 
+  it("consumes the repeats of a held Escape without cancelling the edit", async () => {
+    await mount();
+    display().click();
+    input().value = "Kept";
+    expect(pressKey(input(), "Escape", { repeat: true }).defaultPrevented).toBe(true);
+    expect(root().dataset.mode).toBe("editing");
+    expect(input().value).toBe("Kept");
+
+    pressKey(input(), "Escape");
+    expect(root().dataset.mode).toBe("display");
+  });
+
   it("yields an Enter a descendant widget already consumed", async () => {
     // The Enter commit path yields to a descendant that already claimed the key,
     // so a completion popup confirming its candidate does not also end the edit.
@@ -238,6 +251,33 @@ describe("EditableController", () => {
     key(input(), { key: "Enter" });
     expect(root().dataset.mode).toBe("display");
     expect(display().textContent).toBe("日本");
+  });
+
+  it.each(["Enter", "Escape"])(
+    "hands focus to the display before the input goes: %s",
+    async (name) => {
+      await mount();
+      display().click();
+      const seen: unknown[] = [];
+      display().addEventListener("focus", () => seen.push(input().hidden));
+
+      pressKey(input(), name);
+
+      expect(input().hidden).toBe(true);
+      expect(document.activeElement).toBe(display());
+      expect(seen).toEqual([false]);
+    },
+  );
+
+  it("goes on with an edit that a listener of the display's focus begins", async () => {
+    await mount();
+    display().click();
+    display().addEventListener("focus", () => display().click(), { once: true });
+
+    pressKey(input(), "Escape");
+
+    expect(root().dataset.mode).toBe("editing");
+    expect([display().hidden, input().hidden]).toEqual([true, false]);
   });
 
   it("saves on blur when submitOnBlur is true", async () => {
@@ -920,6 +960,705 @@ describe("EditableController", () => {
 
     expect(() => controller.inputTargetDisconnected(leaving)).not.toThrow();
     expect(display().hidden).toBe(false);
+  });
+
+  describe("an edit whose input is no longer the first", () => {
+    /** Another input, waiting behind or put ahead of the one in use. */
+    const another = (place: "after" | "before") => {
+      const added = input().cloneNode() as HTMLInputElement;
+      added.value = "From the page";
+      input()[place](added);
+      return added;
+    };
+    const editor = () =>
+      application.getControllerForElementAndIdentifier(
+        root(),
+        "stimeo--editable",
+      ) as EditableController;
+    const saved: unknown[] = [];
+    const listens = () => {
+      saved.length = 0;
+      root().addEventListener("stimeo--editable:change", (event) =>
+        saved.push((event as CustomEvent).detail),
+      );
+    };
+
+    it("goes on in the input that is first again after the one behind it took the edit", async () => {
+      await mount();
+      const first = input();
+      const behind = another("after");
+      await tick();
+      listens();
+
+      withoutAttribute(first, "data-stimeo--editable-target", () => editor().edit());
+      await tick();
+
+      expect(first.hidden).toBe(false);
+      expect(behind.hidden).toBe(true);
+      expect(first.value).toBe("Original");
+      expect(document.activeElement).toBe(first);
+      expect([first.selectionStart, first.selectionEnd]).toEqual([0, "Original".length]);
+      editor().save();
+      expect(display().textContent).toBe("Original");
+      expect(saved).toEqual([]);
+    });
+
+    it("carries the draft, its selection and the focus to an input put ahead of it, without a scroll", async () => {
+      await mount();
+      display().click();
+      const draft = input();
+      draft.value = "Draft title";
+      draft.setSelectionRange(2, 5, "backward");
+      listens();
+
+      const ahead = another("before");
+      ahead.hidden = true;
+      const hiddenAtFocus: HTMLElement["hidden"][] = [];
+      ahead.addEventListener("focus", () => hiddenAtFocus.push(ahead.hidden));
+      const focus = vi.spyOn(ahead, "focus");
+      await tick();
+
+      expect(hiddenAtFocus).toEqual([false]);
+      expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
+      expect(ahead.value).toBe("Draft title");
+      expect([ahead.selectionStart, ahead.selectionEnd, ahead.selectionDirection]).toEqual([
+        2,
+        5,
+        "backward",
+      ]);
+      expect(document.activeElement).toBe(ahead);
+      expect(root().dataset.mode).toBe("editing");
+      editor().save();
+      expect(saved).toEqual([{ value: "Draft title", previous: "Original" }]);
+      expect(display().textContent).toBe("Draft title");
+    });
+
+    it("carries the draft to the input that stays once the one being edited leaves", async () => {
+      await mount(false);
+      const behind = another("after");
+      await tick();
+      display().click();
+      const draft = input();
+      draft.value = "Draft title";
+
+      draft.remove();
+      await tick();
+
+      expect(input()).toBe(behind);
+      expect(behind.value).toBe("Draft title");
+      expect(document.activeElement).toBe(behind);
+    });
+
+    it("carries the draft to an input that arrives after the one being edited left", async () => {
+      await mount(false);
+      const late = input().cloneNode() as HTMLInputElement;
+      late.value = "From the page";
+      display().click();
+      input().value = "Draft title";
+      input().remove();
+      await tick();
+      expect(root().dataset.mode).toBe("editing");
+
+      root().append(late);
+      await tick();
+
+      expect(late.value).toBe("Draft title");
+      expect(late.hidden).toBe(false);
+    });
+
+    it.each([
+      ["with nothing saved on blur", false],
+      ["with the blur of an inner press still open", true],
+    ])("leaves the focus where the user took it, %s", async (_name, submitOnBlur) => {
+      await mount(submitOnBlur);
+      display().click();
+      const draft = input();
+      draft.value = "Draft title";
+      if (submitOnBlur) mousePress(root(), "pointerdown");
+      draft.blur();
+      await tick();
+
+      const next = draft.cloneNode() as HTMLInputElement;
+      draft.replaceWith(next);
+      await tick();
+
+      expect(root().dataset.mode).toBe("editing");
+      expect(next.value).toBe("Draft title");
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("takes the focus along again once the user is back in the input", async () => {
+      await mount(false);
+      display().click();
+      const draft = input();
+      draft.blur();
+      await tick();
+      draft.focus();
+
+      const next = draft.cloneNode() as HTMLInputElement;
+      draft.replaceWith(next);
+      await tick();
+
+      expect(document.activeElement).toBe(next);
+    });
+
+    it("takes the focus along from an input the page gave the focus to", async () => {
+      await mount(false);
+      display().click();
+      const draft = input();
+      draft.blur();
+      await tick();
+      const [next, last] = [draft.cloneNode(), draft.cloneNode()] as HTMLInputElement[];
+      draft.replaceWith(next as HTMLInputElement);
+      next?.focus();
+      await tick();
+
+      next?.replaceWith(last as HTMLInputElement);
+      await tick();
+
+      expect(document.activeElement).toBe(last);
+    });
+
+    it("leaves the focus alone after an input that never had it", async () => {
+      await mount(false);
+      const elsewhere = document.createElement("button");
+      document.body.append(elsewhere);
+      display().click();
+      const draft = input();
+      const [next, last] = [draft.cloneNode(), draft.cloneNode()] as HTMLInputElement[];
+      draft.remove();
+      await tick();
+      elsewhere.focus();
+      root().append(next as HTMLInputElement);
+      await tick();
+      elsewhere.blur();
+
+      next?.replaceWith(last as HTMLInputElement);
+      await tick();
+
+      expect(input()).toBe(last);
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("takes the focus along from an input that reports its departure as it is removed", async () => {
+      await mount(false);
+      display().click();
+      await tick();
+      const draft = input();
+      const next = draft.cloneNode() as HTMLInputElement;
+
+      draft.dispatchEvent(new FocusEvent("blur"));
+      draft.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      draft.replaceWith(next);
+      await tick();
+
+      expect(document.activeElement).toBe(next);
+    });
+
+    describe("when the page redraws the input as it loses the focus", () => {
+      const elsewhere = () => document.getElementById("elsewhere") as HTMLElement;
+
+      /** Mounts an edit with a draft, behind the page's own listener on `target`. */
+      const redrawn = async (
+        target: Window | Document,
+        submitOnBlur: boolean,
+        redraw = (draft: HTMLInputElement) => draft.replaceWith(draft.cloneNode()),
+      ) => {
+        const listening = new AbortController();
+        target.addEventListener(
+          "blur",
+          ({ target: draft }) => {
+            if (draft instanceof HTMLInputElement) redraw(draft);
+          },
+          { capture: true, signal: listening.signal },
+        );
+        await mount(submitOnBlur);
+        root().insertAdjacentHTML("afterend", '<button id="elsewhere"></button>');
+        display().click();
+        input().value = "Draft title";
+        listens();
+        return listening;
+      };
+
+      const expectLeft = (submitOnBlur: boolean) => {
+        expect(root().dataset.mode).toBe(submitOnBlur ? "display" : "editing");
+        expect(saved).toEqual(submitOnBlur ? [{ value: "Draft title", previous: "Original" }] : []);
+        expect(input().value).toBe("Draft title");
+      };
+
+      it.each([
+        ["window", true],
+        ["window", false],
+        ["document", true],
+        ["document", false],
+      ] as const)(
+        "answers a departure heard on the %s first (submitOnBlur %s)",
+        async (on, submitOnBlur) => {
+          const listening = await redrawn(on === "window" ? window : document, submitOnBlur);
+
+          elsewhere().focus();
+          await tick();
+          listening.abort();
+
+          expect(document.activeElement).toBe(elsewhere());
+          expectLeft(submitOnBlur);
+        },
+      );
+
+      it.each([
+        ["window", true],
+        ["window", false],
+        ["document", true],
+        ["document", false],
+      ] as const)(
+        "takes no focus back from nowhere, heard on the %s first (submitOnBlur %s)",
+        async (on, submitOnBlur) => {
+          const listening = await redrawn(on === "window" ? window : document, submitOnBlur);
+
+          input().blur();
+          await tick();
+          listening.abort();
+
+          expect(document.activeElement).toBe(document.body);
+          expectLeft(submitOnBlur);
+        },
+      );
+
+      it.each(["window", "document"] as const)(
+        "goes on editing at a control inside it, heard on the %s first",
+        async (on) => {
+          const listening = await redrawn(on === "window" ? window : document, true);
+          root().insertAdjacentHTML("beforeend", '<button id="inside"></button>');
+          const inside = document.getElementById("inside") as HTMLElement;
+
+          inside.focus();
+          await tick();
+          listening.abort();
+
+          expect(document.activeElement).toBe(inside);
+          expectLeft(false);
+        },
+      );
+
+      it.each([[true], [false]])(
+        "leaves the focus away from an input that comes later (submitOnBlur %s)",
+        async (submitOnBlur) => {
+          const listening = await redrawn(document, submitOnBlur, (draft) => draft.remove());
+          const next = input().cloneNode() as HTMLInputElement;
+
+          input().blur();
+          await tick();
+          expect(saved).toHaveLength(submitOnBlur ? 1 : 0);
+          root().append(next);
+          await tick();
+          listening.abort();
+
+          expect(document.activeElement).toBe(document.body);
+          expect(root().dataset.mode).toBe(submitOnBlur ? "display" : "editing");
+          expect(display().textContent).toBe(submitOnBlur ? "Draft title" : "Original");
+          expect(saved).toHaveLength(submitOnBlur ? 1 : 0);
+        },
+      );
+
+      /**
+       * Hands the controller a `blur` that reaches the window after its input was redrawn. The
+       * event's own target there is not the input, as it is not for one inside a shadow root.
+       */
+      const lateBlur = (from: Element, relatedTarget: Element | null) => {
+        const event = new FocusEvent("blur", { relatedTarget });
+        event.composedPath = () => [from, window];
+        window.dispatchEvent(event);
+      };
+
+      it.each([
+        [true, "a control"],
+        [true, "nowhere"],
+        [false, "a control"],
+        [false, "nowhere"],
+      ] as const)(
+        "sends the focus it carried over on (submitOnBlur %s, to %s)",
+        async (submitOnBlur, to) => {
+          const listening = await redrawn(document, submitOnBlur, () => {});
+          const draft = input();
+          const next = draft.cloneNode() as HTMLInputElement;
+          draft.replaceWith(next);
+          await tick();
+          expect(document.activeElement).toBe(next);
+
+          lateBlur(draft, to === "nowhere" ? null : elsewhere());
+          await tick();
+          listening.abort();
+
+          expect(document.activeElement).toBe(to === "nowhere" ? document.body : elsewhere());
+          expectLeft(submitOnBlur);
+        },
+      );
+
+      it("keeps the focus of the next edit from an input an earlier one lost", async () => {
+        const listening = await redrawn(document, false, () => {});
+        const draft = input();
+        draft.replaceWith(draft.cloneNode());
+        await tick();
+        editor().save();
+        editor().edit();
+
+        lateBlur(draft, elsewhere());
+        listening.abort();
+
+        expect(document.activeElement).toBe(input());
+        expect(root().dataset.mode).toBe("editing");
+      });
+
+      it.each(["the same input", "another input"])(
+        "leaves alone the edit a listener of change starts in %s",
+        async (where) => {
+          const listening = await redrawn(document, true, () => {});
+          const draft = input();
+          draft.replaceWith(draft.cloneNode());
+          await tick();
+          const carried = input();
+          root().addEventListener(
+            "stimeo--editable:change",
+            () => {
+              if (where === "another input") carried.replaceWith(carried.cloneNode());
+              editor().edit();
+            },
+            { once: true },
+          );
+
+          lateBlur(draft, elsewhere());
+          await tick();
+          listening.abort();
+
+          expect(root().dataset.mode).toBe("editing");
+          expect(saved).toEqual([{ value: "Draft title", previous: "Original" }]);
+        },
+      );
+
+      it("waits for the press that took the focus when it ends in the same task", async () => {
+        const listening = await redrawn(document, true);
+
+        mousePress(root(), "pointerdown");
+        input().blur();
+        mousePress(root(), "pointerup");
+        await tick();
+        listening.abort();
+        expectLeft(false);
+
+        elsewhere().focus();
+        expectLeft(true);
+      });
+
+      it("carries the focus the page put back into the input it redrew", async () => {
+        const listening = await redrawn(document, false, (draft) => {
+          const next = draft.cloneNode() as HTMLInputElement;
+          draft.replaceWith(next);
+          next.focus();
+        });
+        input().blur();
+        await tick();
+        listening.abort();
+        const returned = input();
+        expect(document.activeElement).toBe(returned);
+
+        const next = returned.cloneNode() as HTMLInputElement;
+        returned.replaceWith(next);
+        await tick();
+
+        expect(document.activeElement).toBe(next);
+        expect(next.value).toBe("Draft title");
+      });
+
+      it("saves nothing of the next edit, which the page cancels before its departure is judged", async () => {
+        let takesAway = false;
+        const listening = await redrawn(document, true, (draft) => {
+          if (takesAway) draft.remove();
+        });
+        const draft = input();
+        draft.blur();
+        expectLeft(true);
+
+        // Runs before the second departure is judged, and after the look the first edit had pending.
+        setTimeout(() => editor().cancel(), 0);
+        editor().edit();
+        draft.value = "Next title";
+        takesAway = true;
+        draft.blur();
+        await tick();
+        listening.abort();
+
+        expect(root().dataset.mode).toBe("display");
+        expect(display().textContent).toBe("Draft title");
+        expect(saved).toHaveLength(1);
+      });
+
+      it("leaves no timer behind when it disconnects as the input loses the focus", async () => {
+        await mount(false);
+        display().click();
+        vi.useFakeTimers();
+        try {
+          input().blur();
+          expect(vi.getTimerCount()).toBe(1);
+
+          editor().disconnect();
+
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      describe("inside a shadow root", () => {
+        const shadow = () => document.getElementById("host")?.shadowRoot as ShadowRoot;
+        const inShadow = (selector: string) => shadow().querySelector(selector) as HTMLElement;
+        const field = () => inShadow("input") as HTMLInputElement;
+        const near = () => inShadow("#near");
+
+        /** Reports a move between two elements of the shadow root nowhere outside it. */
+        const keepInside = (event: FocusEvent) => {
+          const { target, relatedTarget, type, bubbles } = event;
+          const inside = (node: EventTarget | null) =>
+            node instanceof Node && node.getRootNode() === shadow();
+          if (!event.composed || !inside(target) || !inside(relatedTarget)) return;
+          event.stopImmediatePropagation();
+          target?.dispatchEvent(new FocusEvent(type, { relatedTarget, bubbles }));
+        };
+
+        const mountInShadow = async (submitOnBlur: boolean) => {
+          const content = document.createElement("div");
+          content.innerHTML = `${markup(submitOnBlur)}<button id="near"></button>`;
+          document.body.innerHTML = '<div id="host"></div><button id="elsewhere"></button>';
+          document.getElementById("host")?.attachShadow({ mode: "open" }).append(content);
+          application = Application.start(content);
+          application.register("stimeo--editable", EditableController);
+          await tick();
+          inShadow("button").click();
+          field().value = "Draft title";
+        };
+
+        beforeEach(() => {
+          for (const type of ["blur", "focusout", "focus", "focusin"] as const) {
+            window.addEventListener(type, keepInside, { capture: true });
+          }
+        });
+
+        afterEach(() => {
+          for (const type of ["blur", "focusout", "focus", "focusin"] as const) {
+            window.removeEventListener(type, keepInside, { capture: true });
+          }
+        });
+
+        it.each([[true], [false]])(
+          "answers a move to its neighbour from an input redrawn on blur (submitOnBlur %s)",
+          async (submitOnBlur) => {
+            await mountInShadow(submitOnBlur);
+            const draft = field();
+            draft.addEventListener("blur", () => draft.replaceWith(draft.cloneNode()));
+
+            near().focus();
+            await tick();
+
+            expect(shadow().activeElement).toBe(near());
+            expect(inShadow("[data-mode]").dataset.mode).toBe(submitOnBlur ? "display" : "editing");
+            expect(inShadow("button").textContent).toBe(submitOnBlur ? "Draft title" : "Original");
+            expect(field().value).toBe("Draft title");
+          },
+        );
+
+        it.each(["near", "elsewhere"])(
+          "carries the focus the user brought back from #%s over two swaps",
+          async (id) => {
+            await mountInShadow(false);
+            (id === "near" ? near() : elsewhere()).focus();
+            await tick();
+            field().focus();
+
+            for (const _swap of ["first", "second"]) {
+              field().replaceWith(field().cloneNode());
+              await tick();
+
+              expect(shadow().activeElement).toBe(field());
+              expect(field().value).toBe("Draft title");
+            }
+          },
+        );
+      });
+
+      it("goes on editing when another element away from the page loses the focus", async () => {
+        const listening = await redrawn(document, true, () => {});
+
+        lateBlur(document.createElement("input"), elsewhere());
+        listening.abort();
+
+        expect(document.activeElement).toBe(input());
+        expect(root().dataset.mode).toBe("editing");
+      });
+    });
+
+    it("carries nothing over a disconnection to an input swapped in meanwhile", async () => {
+      await mount(false);
+      display().click();
+      const draft = input();
+      draft.value = "Draft title";
+      const element = root();
+      element.remove();
+      await tick();
+      const next = draft.cloneNode() as HTMLInputElement;
+      next.value = "From the page";
+      const focused = vi.fn();
+      next.addEventListener("focusin", focused);
+      draft.replaceWith(next);
+
+      document.body.append(element);
+      await tick();
+
+      expect(focused).not.toHaveBeenCalled();
+      expect(next.value).toBe("From the page");
+      expect(root().dataset.mode).toBe("display");
+    });
+
+    it("saves the draft while its attribute is away and the input behind it is first", async () => {
+      await mount();
+      const first = input();
+      another("after");
+      await tick();
+      display().click();
+      first.value = "Draft title";
+      listens();
+
+      withoutAttribute(first, "data-stimeo--editable-target", () => editor().save());
+      await tick();
+
+      expect(display().textContent).toBe("Draft title");
+      expect(saved).toEqual([{ value: "Draft title", previous: "Original" }]);
+    });
+
+    it("answers Enter as a multi-line input does while the input behind it is first", async () => {
+      await mount();
+      const first = document.createElement("textarea");
+      first.setAttribute("data-stimeo--editable-target", "input");
+      input().before(first);
+      await tick();
+      display().click();
+      first.value = "Draft title";
+
+      withoutAttribute(first, "data-stimeo--editable-target", () => {
+        const enter = keyEvent("Enter");
+        Object.defineProperty(enter, "target", { value: first });
+        editor().onKeydown(enter);
+        expect(enter.defaultPrevented).toBe(false);
+      });
+
+      expect(root().dataset.mode).toBe("editing");
+    });
+
+    it.each([
+      ["text", "number"],
+      ["number", "text"],
+      ["number", "number"],
+    ])("carries the draft from a %s input to a %s one", async (from, to) => {
+      await mount();
+      display().click();
+      input().type = from;
+      input().value = "42";
+      const ahead = input().cloneNode() as HTMLInputElement;
+      ahead.type = to;
+      const select = vi.spyOn(ahead, "setSelectionRange");
+
+      input().before(ahead);
+      await tick();
+
+      expect(ahead.value).toBe("42");
+      expect(document.activeElement).toBe(ahead);
+      expect(root().dataset.mode).toBe("editing");
+      expect(select).not.toHaveBeenCalled();
+    });
+
+    it("leaves the focus where the user moved it once the input being edited has left", async () => {
+      await mount(false);
+      const elsewhere = document.createElement("button");
+      root().append(elsewhere);
+      const behind = another("after");
+      await tick();
+      display().click();
+      input().value = "Draft title";
+      elsewhere.focus();
+
+      input().remove();
+      await tick();
+
+      expect(behind.value).toBe("Draft title");
+      expect(document.activeElement).toBe(elsewhere);
+    });
+
+    it("shows the saved value on the display that is first again", async () => {
+      await mount();
+      const first = display();
+      first.after(first.cloneNode(true));
+      await tick();
+      first.click();
+      input().value = "Saved title";
+
+      withoutAttribute(first, "data-stimeo--editable-target", () => editor().save());
+      await tick();
+
+      expect(display()).toBe(first);
+      expect(first.textContent).toBe("Saved title");
+      expect(first.hidden).toBe(false);
+    });
+
+    it("leaves the focus where the user moved it", async () => {
+      await mount(false);
+      const elsewhere = document.createElement("button");
+      root().append(elsewhere);
+      display().click();
+      input().value = "Draft title";
+      elsewhere.focus();
+
+      const ahead = another("before");
+      await tick();
+
+      expect(ahead.value).toBe("Draft title");
+      expect(document.activeElement).toBe(elsewhere);
+    });
+
+    it("leaves the input being edited alone while it stays the first", async () => {
+      await mount();
+      display().click();
+      const select = vi.spyOn(input(), "setSelectionRange");
+
+      display().after(display().cloneNode(true));
+      await tick();
+
+      expect(select).not.toHaveBeenCalled();
+    });
+
+    it("writes nothing into an input put ahead outside an edit", async () => {
+      await mount();
+      display().click();
+      input().value = "Draft title";
+      editor().cancel();
+
+      const ahead = another("before");
+      await tick();
+
+      expect(ahead.value).toBe("From the page");
+      expect(ahead.hidden).toBe(true);
+    });
+
+    it("seeds the next edit from the display in an input that took the place of another", async () => {
+      await mount();
+      display().click();
+      input().value = "Draft title";
+      editor().cancel();
+      const ahead = another("before");
+
+      editor().edit();
+      await tick();
+
+      expect(ahead.value).toBe("Original");
+      expect(ahead.hidden).toBe(false);
+    });
   });
 
   describe("targets that stop resolving", () => {

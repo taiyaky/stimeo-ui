@@ -2,8 +2,10 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileDropzoneController } from "../src/controllers/file_dropzone_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /*
@@ -927,11 +929,12 @@ describe("FileDropzoneController", () => {
     it("tolerates the removal of the only input", async () => {
       await mount();
       drop(file("a.jpg", "image/jpeg"));
-      input().remove();
+      const departed = input();
+      departed.remove();
       // Call the callback directly inside `expect`, so a throw from it fails this case
       // rather than surfacing outside the test from the MutationObserver delivery.
       expect(() =>
-        (controller() as FileDropzoneController).inputTargetDisconnected(),
+        (controller() as FileDropzoneController).inputTargetDisconnected(departed),
       ).not.toThrow();
       await tick();
 
@@ -948,7 +951,7 @@ describe("FileDropzoneController", () => {
       const instance = controller() as FileDropzoneController;
       instance.disconnect();
       original.remove();
-      instance.inputTargetDisconnected();
+      instance.inputTargetDisconnected(original);
       instance.inputTargetConnected();
 
       expect(namesOn(successor)).toEqual([]);
@@ -1025,6 +1028,21 @@ describe("FileDropzoneController", () => {
       original.remove();
       await tick();
       expect(namesOn(successor)).toEqual(["a.jpg", "b.jpg"]);
+    });
+
+    it("adds the files chosen while the attribute is away and another input is first", async () => {
+      await mount();
+      const chosen = input();
+      chosen.after(inputCopy());
+      await tick();
+
+      gap.withoutAttribute(chosen, "data-stimeo--file-dropzone-target", () =>
+        chooseIn(chosen, file("a.jpg", "image/jpeg")),
+      );
+      await tick();
+
+      expect(names()).toEqual(["a.jpg"]);
+      expect(namesOn(chosen)).toEqual(["a.jpg"]);
     });
 
     it("reads the input in use for a change no input dispatched, or with no event", async () => {
@@ -1656,4 +1674,181 @@ describe("FileDropzoneController", () => {
     expect(changes).toEqual([]);
     expect(names()).toEqual(["first.png"]);
   });
+
+  describe("while a target attribute is briefly away", () => {
+    const targetAttribute = "data-stimeo--file-dropzone-target";
+    const without = (element: Element, act: () => void) =>
+      gap.withoutAttribute(element, targetAttribute, act);
+
+    it("puts a preview into the list", async () => {
+      await mount();
+      without(list(), () => drop(file("a.jpg", "image/jpeg")));
+      await tick();
+
+      expect(list().contains(items()[0] as HTMLElement)).toBe(true);
+      expect(inputNames()).toEqual(["a.jpg"]);
+    });
+
+    it("makes a preview from the template", async () => {
+      await mount();
+      const template = query(`[${targetAttribute}="itemTemplate"]`);
+      without(template, () => drop(file("a.jpg", "image/jpeg")));
+
+      expect(names()).toEqual(["a.jpg"]);
+    });
+
+    it("refuses a file once the template has left", async () => {
+      await mount();
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      query(`[${targetAttribute}="itemTemplate"]`).remove();
+      await tick();
+
+      drop(file("a.jpg", "image/jpeg"));
+
+      expect(names()).toEqual([]);
+      expect(warned).toHaveBeenCalledOnce();
+      warned.mockRestore();
+    });
+
+    it("moves focus to the trigger after the last file is removed", async () => {
+      await mount();
+      drop(file("a.jpg", "image/jpeg"));
+      without(trigger(), () => removeButtons()[0]?.click());
+
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("leaves focus alone after the last file once the trigger has left", async () => {
+      await mount();
+      drop(file("a.jpg", "image/jpeg"));
+      const former = trigger();
+      former.removeAttribute(targetAttribute);
+      await tick();
+      removeButtons()[0]?.click();
+
+      expect(document.activeElement).not.toBe(former);
+    });
+
+    it("takes a drop, and reads accept and multiple from the input", async () => {
+      await mount("", 'accept="image/*" aria-label="Upload files"');
+      const reasons = rejectsFrom();
+      let event: Event | null = null;
+      without(input(), () => {
+        event = drop(
+          file("notes.txt", "text/plain"),
+          file("a.jpg", "image/jpeg"),
+          file("b.jpg", "image/jpeg"),
+        );
+      });
+
+      expect(event).toHaveProperty("defaultPrevented", true);
+      expect(names()).toEqual(["a.jpg"]);
+      expect(reasons.map(({ reason }) => reason)).toEqual(["type", "count"]);
+    });
+
+    it("opens the native dialog", async () => {
+      await mount();
+      const clicked = vi.spyOn(input(), "click").mockImplementation(() => {});
+      without(input(), () => trigger().click());
+
+      expect(clicked).toHaveBeenCalledOnce();
+    });
+
+    it("adds the files chosen in the native dialog", async () => {
+      await mount();
+      without(input(), () => {
+        const field = query<HTMLInputElement>('input[type="file"]');
+        field.files = fileList(file("a.jpg", "image/jpeg"));
+        field.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+
+      expect(names()).toEqual(["a.jpg"]);
+    });
+
+    it("moves the previews back once the list that stood first for a while is behind", async () => {
+      await mount();
+      const first = list();
+      const second = first.cloneNode(true) as HTMLElement;
+      first.after(second);
+      await tick();
+      without(first, () => drop(file("a.jpg", "image/jpeg")));
+      expect(second.contains(items()[0] as HTMLElement)).toBe(true);
+      await tick();
+
+      expect(first.contains(items()[0] as HTMLElement)).toBe(true);
+      expect(first.inert).toBe(false);
+      expect(second.inert).toBe(true);
+    });
+  });
+
+  it("keeps the previews in the list a listener puts first as their focus comes back", async () => {
+    await mount();
+    drop(file("a.jpg", "image/jpeg"));
+    const first = list();
+    removeButtons()[0]?.focus();
+    const swap = vi.fn(() => query("#ahead").before(first));
+    removeButtons()[0]?.addEventListener("focus", swap, { once: true });
+    const focus = vi.spyOn(removeButtons()[0] as HTMLElement, "focus");
+
+    first.insertAdjacentHTML(
+      "beforebegin",
+      '<ul id="ahead" data-stimeo--file-dropzone-target="list"></ul>',
+    );
+    await tick();
+
+    expect(swap).toHaveBeenCalledOnce();
+    expect(focus.mock.calls[0]).toEqual([{ preventScroll: true }]);
+    expect(first.contains(items()[0] as HTMLElement)).toBe(true);
+    expect(first.inert).toBe(false);
+    expect(query("#ahead").inert).toBe(true);
+  });
+
+  it("refuses a drop without an input", async () => {
+    await mount();
+    input().remove();
+    await tick();
+
+    const event = drop(file("a.jpg", "image/jpeg"));
+    trigger().click();
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(names()).toEqual([]);
+  });
+});
+
+/** What FileDropzoneController reads while the token of one of its targets is briefly away. */
+describe("FileDropzoneController with a target that is briefly not one", () => {
+  const drops = (controller: gap.Actions) =>
+    void controller.onDrop?.({
+      defaultPrevented: false,
+      preventDefault: () => {},
+      dataTransfer: { files: [new File(["a"], "a.txt")] },
+    });
+  const removes = () => {
+    const remove = document.querySelector<HTMLElement>('#list [aria-label="Remove a.txt"]');
+    remove?.focus();
+    remove?.click();
+  };
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "file-dropzone",
+      FileDropzoneController,
+      (part) => `
+        <div ${part("zone")}>
+          <input ${part("input")} type="file" multiple aria-label="Files">
+          <button ${part("trigger")} type="button">Choose</button>
+        </div>
+        <ul ${part("list")}></ul>
+        <template ${part("itemTemplate")}>
+          <li data-stimeo--file-dropzone-target="item">
+            <span data-stimeo--file-dropzone-target="name"></span>
+            <button type="button" aria-label="Remove {name}"
+                    data-stimeo--file-dropzone-target="remove">×</button>
+          </li>
+        </template>`,
+      "",
+      { itemTemplate: gap.read(drops, removes), trigger: gap.read(drops, removes) },
+    ),
+  ]);
 });

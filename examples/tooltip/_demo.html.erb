@@ -1,39 +1,54 @@
 <%# Markup for the tooltip demo.
     Hover/focus on the trigger shows the supplementary description. The content is
     role="tooltip", referenced from the trigger via aria-describedby. The show/hide delay
-    and the hoverable bridge between trigger and tooltip are the library's. Placement is
-    the consumer's CSS. %>
-<span class="tooltip" data-controller="stimeo--tooltip"
-      data-stimeo--tooltip-show-delay-value="150"
-      data-stimeo--tooltip-hide-delay-value="200">
-  <button
-    class="demo-trigger"
-    type="button"
-    data-stimeo--tooltip-target="trigger"
-    aria-describedby="tooltip-content"
-    data-action="
-      mouseenter->stimeo--tooltip#show
-      mouseleave->stimeo--tooltip#hide
-      focusin->stimeo--tooltip#show
-      focusout->stimeo--tooltip#hide">
-    <%= t("components.tooltip.demo.trigger") %>
-  </button>
-  <span
-    class="tooltip__content"
-    id="tooltip-content"
-    role="tooltip"
-    data-stimeo--tooltip-target="content"
-    data-action="
-      mouseenter->stimeo--tooltip#show
-      mouseleave->stimeo--tooltip#hide"
-    hidden>
-    <%= t("components.tooltip.demo.body") %>
+    and the hoverable bridge between trigger and tooltip are the library's.
+    demo.css places the tooltip, and demos--tooltip keeps the open one inside the viewport.
+    demos--tooltip and demos--event-readout are controllers of the demos, not part
+    of stimeo-ui. The source of both files is in the JS tab at
+    https://stimeo-labs.com/components/tooltip.
+    Save them as app/javascript/controllers/demos/tooltip_controller.js and
+    app/javascript/controllers/demos/event_readout_controller.js. %>
+<div data-controller="demos--event-readout"
+     data-action="stimeo--tooltip:open->demos--event-readout#show
+                  stimeo--tooltip:close->demos--event-readout#show">
+  <span class="tooltip" data-controller="stimeo--tooltip demos--tooltip"
+        data-action="stimeo--tooltip:open->demos--tooltip#place
+                     stimeo--tooltip:close->demos--tooltip#place"
+        data-stimeo--tooltip-show-delay-value="150"
+        data-stimeo--tooltip-hide-delay-value="200">
+    <button
+      class="demo-trigger"
+      type="button"
+      data-stimeo--tooltip-target="trigger"
+      data-demos--tooltip-target="trigger"
+      aria-describedby="tooltip-content"
+      data-action="
+        mouseenter->stimeo--tooltip#show
+        mouseleave->stimeo--tooltip#hide
+        focusin->stimeo--tooltip#show
+        focusout->stimeo--tooltip#hide">
+      <%= t("components.tooltip.demo.trigger") %>
+    </button>
+    <span
+      class="tooltip__content"
+      id="tooltip-content"
+      role="tooltip"
+      data-stimeo--tooltip-target="content"
+      data-demos--tooltip-target="content"
+      data-action="
+        mouseenter->stimeo--tooltip#show
+        mouseleave->stimeo--tooltip#hide
+        turbo:morph-element->demos--tooltip#place"
+      hidden>
+      <%= t("components.tooltip.demo.body") %>
+    </span>
   </span>
-</span>
 
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout>—</span>
-</p>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--event-readout-target="output"
+          data-action="turbo:morph-element->demos--event-readout#keepText">—</span>
+  </p>
+</div>

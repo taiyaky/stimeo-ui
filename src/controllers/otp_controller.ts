@@ -6,9 +6,13 @@ import { CompositionTracker, isCompositionInputType } from "../utils/composition
 import { compileRegExp } from "../utils/declared_value";
 import { FormResetWatcher } from "../utils/form_reset_watcher";
 import { toHalfWidth } from "../utils/half_width";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { KeyedTimers } from "../utils/keyed_timers";
+import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
+import { TextDraft } from "../utils/text_draft";
 
 /** The error attributes this component writes on each field while input is rejected. */
 type ErrorAttribute = "aria-invalid" | "aria-errormessage" | "aria-describedby";
@@ -190,13 +194,14 @@ function statesDiffer(left: OtpState, right: OtpState): boolean {
  * three ARIA attributes keep their lease on the field itself, so a connection
  * that adopts a restored DOM can give them back too, and the `hidden` is leased.
  *
- * @remarks
- * Behavior only. `connect()` reads the fields back as the source of truth, which
- * is what restores consistency after a `type="password"` field returns from the
- * Turbo cache emptied; a native form reset is read back the same way once the
- * browser has restored the fields. A `pattern` that cannot compile falls back to
- * `[0-9]`; the compiled matcher is built once per declaration rather than per
- * keystroke.
+ * @remarks Behavior only. `connect()` reads the fields back as the source of truth, which is what
+ * restores consistency after a `type="password"` field returns from the Turbo cache emptied. A
+ * native form reset is read back the same way once the browser has restored the fields. A Turbo
+ * morph leaves the digits alone while they are being entered: from the first until focus leaves the
+ * group or Turbo submits the form, and where each field retains an authored `id` or `data-value`
+ * with every present key matching. After a morph that ends that draft, the digits are the server's,
+ * and no input is reported as rejected. A `pattern` that cannot compile falls back to `[0-9]`. The
+ * compiled matcher is built once per declaration rather than per keystroke.
  */
 export class OtpController extends Controller<HTMLElement> {
   /** Identifies the latest published state transition. */
@@ -210,11 +215,8 @@ export class OtpController extends Controller<HTMLElement> {
   static events = ["change", "complete", "invalid", "reconcile"] as const;
 
   declare readonly fieldTargets: HTMLInputElement[];
-  declare readonly valueTarget: HTMLInputElement;
-  declare readonly errorTarget: HTMLElement;
+  declare readonly valueTargets: HTMLInputElement[];
   declare readonly errorTargets: HTMLElement[];
-  declare readonly hasValueTarget: boolean;
-  declare readonly hasErrorTarget: boolean;
 
   declare patternValue: string;
 
@@ -267,10 +269,43 @@ export class OtpController extends Controller<HTMLElement> {
    * single reconciliation. A morph can empty a retained `value` target whose new
    * markup carries no value while the digits keep theirs; the pass rewrites it.
    */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileFields());
+  readonly #reconcile = new MorphRenderWatcher(
+    () => {
+      this.#followError();
+      this.#reconcileFields();
+    },
+    { acrossMoves: true },
+  );
 
-  readonly #errorHidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
-  readonly #state = new AttributeLease<HTMLElement>("data-state", this.identifier);
+  /** One field per digit, in document order. */
+  readonly #fields = new HeldTargets(
+    this,
+    "field",
+    () => this.fieldTargets,
+    (field) => this.#returnLeases(field),
+  );
+  /** The digits being entered, until the focus leaves the group or the form is submitted. */
+  readonly #draft = new TextDraft(() => this.fieldTargets);
+
+  /** The listeners of one connection, released together on `disconnect()`. */
+  readonly #listeners = new ListenerSet();
+
+  /** Ends the draft where the page wrote over the conversion in it, which no event reports. */
+  readonly #onBeforeMorph = (): void => {
+    if (this.#composing && !this.#composition.isComposing()) this.#draft.settle();
+  };
+
+  readonly #errorHidden = new AttributeLease<HTMLElement>("hidden", this);
+  /** The error target a report shows on. */
+  readonly #errors = new HeldTarget(
+    this,
+    "error",
+    () => this.errorTargets,
+    (error) => this.#errorHidden.return(error),
+  );
+  /** The value field, and the earlier ones still held. */
+  readonly #values = new HeldTarget(this, "value", () => this.valueTargets);
+  readonly #state = new AttributeLease<HTMLElement>("data-state", this);
 
   /** Reads the fields back once a native reset restored them, as a reconciliation. */
   readonly #formReset = new FormResetWatcher(
@@ -318,7 +353,7 @@ export class OtpController extends Controller<HTMLElement> {
     },
     onAbandon: (element, inPlace) => {
       this.#composing = null;
-      if (inPlace && element instanceof HTMLInputElement && this.fieldTargets.includes(element)) {
+      if (inPlace && element instanceof HTMLInputElement && this.#fields.includes(element)) {
         const baseline = this.#inputBaselines.get(element) ?? {
           field: element,
           before: this.#committed.get(element) ?? "",
@@ -338,11 +373,18 @@ export class OtpController extends Controller<HTMLElement> {
 
   override connect(): void {
     this.#connected = true;
-    for (const field of this.fieldTargets) this.#bind(field);
+    this.#errors.connect();
+    this.#values.connect();
+    this.#fields.connect();
+    this.#draft.observe(this.element);
+    this.#listeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
+    for (const field of this.#fields.all) this.#bind(field);
     this.#formReset.observe();
+    const isResuming = this.#reconcile.isResuming(this.element);
     this.#reconcile.observe(this.element);
     this.#adopt();
-    this.#sync();
+    // As a morph moves the group, the pass it resumes compares with the code published last.
+    if (!isResuming) this.#sync();
     // A pattern that changed while the group was away — moved with the change, or
     // with a drop a composition still holds — drops what it rejects now, or once
     // the composition the group kept through the move ends.
@@ -355,13 +397,15 @@ export class OtpController extends Controller<HTMLElement> {
 
   override disconnect(): void {
     this.#connected = false;
-    for (const field of this.fieldTargets) this.#unbind(field);
+    for (const field of this.#fields.all) this.#unbind(field);
     this.#composition.disconnect();
     this.#clearInputBaseline();
     // Only a field that keeps focus through the move still owes its end to this group
     for (const field of this.#endBaselines.keys())
       if (!this.#away.has(field)) this.#endBaselines.delete(field);
     this.#formReset.disconnect();
+    this.#draft.disconnect();
+    this.#listeners.dispose();
     this.#reconcile.disconnect();
     // A drop a composition held goes with the connection, like a pending pass; the
     // next connection judges the digits again by the pattern it finds.
@@ -389,7 +433,7 @@ export class OtpController extends Controller<HTMLElement> {
    */
   fieldTargetDisconnected(element: HTMLInputElement): void {
     this.#unbind(element);
-    if (!this.fieldTargets.includes(element)) this.#returnLeases(element);
+    this.#fields.depart(element);
     this.#reconcile.schedule();
   }
 
@@ -399,7 +443,8 @@ export class OtpController extends Controller<HTMLElement> {
   }
 
   /** Writes the combined value into the value field that stays when an earlier one leaves. */
-  valueTargetDisconnected(): void {
+  valueTargetDisconnected(value: HTMLInputElement): void {
+    this.#values.depart(value);
     this.#reconcile.schedule();
   }
 
@@ -418,7 +463,7 @@ export class OtpController extends Controller<HTMLElement> {
    * hides it while nothing is reported.
    */
   errorTargetDisconnected(element: HTMLElement): void {
-    if (!this.errorTargets.includes(element)) this.#errorHidden.return(element);
+    this.#errors.depart(element);
     this.#followError();
   }
 
@@ -451,7 +496,7 @@ export class OtpController extends Controller<HTMLElement> {
   #dropRejected(composing: EventTarget | null = null): boolean {
     if (composing === null) this.#judgedBy = this.#patternSource;
     let dropped = false;
-    for (const field of this.fieldTargets) {
+    for (const field of this.#fields.all) {
       if (field === composing) {
         const committed = this.#committed.get(field) ?? "";
         if (committed === "" || !this.#isWritable(field) || this.#pattern.test(committed)) continue;
@@ -498,8 +543,8 @@ export class OtpController extends Controller<HTMLElement> {
 
     if (!this.#prepareEdit(input)) return;
 
-    const index = this.fieldTargets.indexOf(input);
-    const fields = this.fieldTargets;
+    const index = this.#fields.all.indexOf(input);
+    const fields = this.#fields.all;
     // Logical, not physical: `logicalArrowKey` swaps the key under RTL, so each branch
     // keeps its own direction's helper (`#focusableBefore` / `#focusableAfter`).
     switch (logicalArrowKey(event.key, this.element)) {
@@ -508,6 +553,7 @@ export class OtpController extends Controller<HTMLElement> {
         if (input.value && this.#isWritable(input)) {
           // Filled field: clear it where it stands
           event.preventDefault();
+          this.#draft.begin(input);
           this.#writeField(input, "");
           this.#clearError();
           this.#syncAndDispatch();
@@ -516,6 +562,7 @@ export class OtpController extends Controller<HTMLElement> {
           const previous = this.#writableBefore(index);
           if (previous) {
             event.preventDefault();
+            this.#draft.begin(previous);
             this.#writeField(previous, "");
             previous.focus();
             this.#clearError();
@@ -577,6 +624,7 @@ export class OtpController extends Controller<HTMLElement> {
     if (!input) return;
 
     event.preventDefault();
+    this.#draft.begin(input);
     if (this.#prepareEdit(input))
       this.#distribute(input, toHalfWidth(event.clipboardData?.getData("text") ?? ""), false);
   }
@@ -590,7 +638,7 @@ export class OtpController extends Controller<HTMLElement> {
     const input = this.#fieldFrom(event);
     if (input?.value !== "") return;
 
-    const first = this.fieldTargets.find((field) => this.#isWritable(field) && field.value === "");
+    const first = this.#fields.all.find((field) => this.#isWritable(field) && field.value === "");
     if (!first || first === input) return;
 
     event.preventDefault();
@@ -599,11 +647,12 @@ export class OtpController extends Controller<HTMLElement> {
 
   /** Empties every writable field and restarts entry at the first of them. */
   clear(): void {
-    for (const field of this.fieldTargets) {
+    for (const field of this.#fields.all) {
       if (this.#isWritable(field)) this.#writeField(field, "");
     }
+    this.#draft.settle();
     this.#clearError();
-    this.fieldTargets.find((field) => this.#isWritable(field))?.focus();
+    this.#fields.all.find((field) => this.#isWritable(field))?.focus();
     this.#syncAndDispatch();
   }
 
@@ -648,8 +697,8 @@ export class OtpController extends Controller<HTMLElement> {
 
   /** Whether a form owns at least one field or the hidden combined value. */
   #ownedBy(form: HTMLFormElement): boolean {
-    if (this.fieldTargets.some((field) => field.form === form)) return true;
-    return this.hasValueTarget && this.valueTarget.form === form;
+    if (this.#fields.all.some((field) => field.form === form)) return true;
+    return this.#values.resolve()?.form === form;
   }
 
   /**
@@ -691,7 +740,7 @@ export class OtpController extends Controller<HTMLElement> {
    * been rejected yet, whatever error surface the restored DOM carries.
    */
   #adopt(): void {
-    for (const field of this.fieldTargets) this.#adoptField(field);
+    for (const field of this.#fields.all) this.#adoptField(field);
     this.#clearError();
   }
 
@@ -755,7 +804,7 @@ export class OtpController extends Controller<HTMLElement> {
       this.#dropHeld = false;
       this.#dropRejected();
     }
-    for (const field of this.fieldTargets) {
+    for (const field of this.#fields.all) {
       if (field === composing) this.#markFilled(field, this.#publishedText(field));
       else this.#adoptField(field);
     }
@@ -775,7 +824,7 @@ export class OtpController extends Controller<HTMLElement> {
   #accept(input: HTMLInputElement, text: string = input.value, baseline?: InputBaseline): void {
     if (!this.#prepareEdit(input, true)) return;
     const before = baseline
-      ? this.fieldTargets
+      ? this.#fields.all
           .map((field) =>
             field === input
               ? baseline.dropHeld && !this.#pattern.test(baseline.before)
@@ -809,7 +858,7 @@ export class OtpController extends Controller<HTMLElement> {
     const accepted = Array.from(text).filter((char) => this.#pattern.test(char));
     let reached = false;
     const composing = spare ? this.#composition.composingElement() : null;
-    const slots = this.fieldTargets.filter((field) => {
+    const slots = this.#fields.all.filter((field) => {
       reached ||= field === from;
       return reached && field !== composing && this.#isWritable(field);
     });
@@ -854,7 +903,7 @@ export class OtpController extends Controller<HTMLElement> {
     return (
       this.#reconcileFields() &&
       this.#connected &&
-      this.fieldTargets.includes(input) &&
+      this.#fields.includes(input) &&
       this.#composition.composingElement() === composing
     );
   }
@@ -960,7 +1009,7 @@ export class OtpController extends Controller<HTMLElement> {
   }
 
   #writableAfter(field: HTMLInputElement): HTMLInputElement | null {
-    const fields = this.fieldTargets;
+    const fields = this.#fields.all;
     return fields.slice(fields.indexOf(field) + 1).find((next) => this.#isWritable(next)) ?? null;
   }
 
@@ -969,7 +1018,7 @@ export class OtpController extends Controller<HTMLElement> {
   }
 
   #focusableAfter(index: number): HTMLInputElement | null {
-    return this.fieldTargets.slice(index + 1).find((field) => this.#isFocusable(field)) ?? null;
+    return this.#fields.all.slice(index + 1).find((field) => this.#isFocusable(field)) ?? null;
   }
 
   #focusableBefore(index: number): HTMLInputElement | null {
@@ -978,22 +1027,22 @@ export class OtpController extends Controller<HTMLElement> {
 
   /** Fields before `index`, nearest first; empty at the first field. */
   #before(index: number): HTMLInputElement[] {
-    return this.fieldTargets.slice(0, Math.max(index, 0)).reverse();
+    return this.#fields.all.slice(0, Math.max(index, 0)).reverse();
   }
 
   /** The event's field target, or `null` when the wiring points somewhere else. */
   #fieldFrom(event: Event): HTMLInputElement | null {
     const input = event.currentTarget;
-    return this.fieldTargets.find((field) => field === input) ?? null;
+    return this.#fields.all.find((field) => field === input) ?? null;
   }
 
   #combinedValue(): string {
-    return this.fieldTargets.map((field) => this.#publishedText(field)).join("");
+    return this.#fields.all.map((field) => this.#publishedText(field)).join("");
   }
 
   /** Every field carries a character, and there is at least one field. */
   #isComplete(): boolean {
-    const fields = this.fieldTargets;
+    const fields = this.#fields.all;
     return fields.length > 0 && fields.every((field) => this.#publishedText(field).length > 0);
   }
 
@@ -1014,9 +1063,9 @@ export class OtpController extends Controller<HTMLElement> {
   #sync(): OtpState {
     const combined = this.#combinedValue();
 
-    if (this.hasValueTarget) {
-      this.valueTarget.value = combined;
-    }
+    this.#values.show((value) => {
+      value.value = combined;
+    });
     const state = this.#stateName(combined);
     this.#state.write(this.element, state);
 
@@ -1056,13 +1105,14 @@ export class OtpController extends Controller<HTMLElement> {
 
   /** Surfaces rejected input on every field and on the optional error target. */
   #showError(): void {
-    const errorId = this.hasErrorTarget ? ensureId(this.errorTarget, "stimeo--otp-error") : null;
+    this.#reflectErrors(true);
+    const error = this.#errors.current;
+    const errorId = error ? ensureId(error, "stimeo--otp-error") : null;
 
-    for (const field of this.fieldTargets) {
+    for (const field of this.#fields.all) {
       this.#lease(field, "aria-invalid", "true");
       if (errorId) this.#pointAtError(field, errorId);
     }
-    if (this.hasErrorTarget) this.#errorHidden.write(this.errorTarget, null);
 
     // Behavior only: emit a neutral payload and let the consumer compose/localize
     // the user-facing message. The pattern is reported so consumers can word it.
@@ -1082,22 +1132,19 @@ export class OtpController extends Controller<HTMLElement> {
    * While connected, brings the error targets in line with the report the fields carry. A
    * report still standing — the fields it marked invalid carry their record — moves onto the
    * error target that is now first: it shows, and those fields point at it. With nothing
-   * reported, the first error target is hidden and any other gives its own `hidden` back.
-   * Nothing is dispatched.
+   * reported, that target is hidden. Any other gives its own `hidden` back. Nothing is
+   * dispatched.
    */
   #followError(): void {
     if (!this.#connected) return;
-    const reported = this.fieldTargets.filter(
+    const reported = this.#fields.all.filter(
       (field) => readLease(field, LEASE_MARKERS["aria-invalid"]) !== null,
     );
-    if (reported.length === 0) {
-      this.#hideErrors();
-      return;
-    }
-    if (!this.hasErrorTarget) return;
-    const errorId = ensureId(this.errorTarget, "stimeo--otp-error");
+    this.#reflectErrors(reported.length > 0);
+    const error = this.#errors.current;
+    if (!error || reported.length === 0) return;
+    const errorId = ensureId(error, "stimeo--otp-error");
     for (const field of reported) this.#pointAtError(field, errorId);
-    this.#errorHidden.write(this.errorTarget, null);
   }
 
   /**
@@ -1106,18 +1153,20 @@ export class OtpController extends Controller<HTMLElement> {
    * back; teardown gives every error target its own `hidden` back.
    */
   #clearError(): void {
-    for (const field of this.fieldTargets) this.#returnLeases(field);
+    for (const field of this.#fields.all) this.#returnLeases(field);
     if (!this.#connected) {
       this.#errorHidden.returnAll();
       return;
     }
-    this.#hideErrors();
+    this.#reflectErrors(false);
   }
 
-  /** Hides the first error target and gives any other its own `hidden` back. */
-  #hideErrors(): void {
-    const [first, ...others] = this.errorTargets;
-    for (const other of others) this.#errorHidden.return(other);
-    if (first) this.#errorHidden.write(first, "");
+  /** Shows or hides the error target in use, and gives any other its own `hidden` back. */
+  #reflectErrors(shown: boolean): void {
+    const current = this.#errors.resolve();
+    for (const error of this.errorTargets) {
+      if (error !== current) this.#errorHidden.return(error);
+    }
+    if (current) this.#errorHidden.write(current, shown ? null : "");
   }
 }

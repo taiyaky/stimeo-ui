@@ -1,8 +1,12 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { uniqueId } from "../utils/aria_ids";
 import { validSelector } from "../utils/declared_value";
+import { HeldTarget } from "../utils/held_target";
 import { KeyedTimers } from "../utils/keyed_timers";
 import { ListenerSet } from "../utils/listener_set";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
 import { cloneTemplateRoot } from "../utils/template_row";
 
 /** Detail shapes for the ActiveStorage `direct-upload:*` events. */
@@ -88,7 +92,10 @@ const GENERATED_ATTRIBUTE = "generated";
  * restoration). Nothing is removed on `turbo:before-cache`, which Turbo also
  * dispatches on pages that stay — a promoted frame navigation, a state-less
  * `popstate`, a refresh of a cached URL, a `data-turbo-permanent` element carried to
- * the next page — where the uploads are still running. The live DOM stays the
+ * the next page — where the uploads are still running. A Turbo morph leaves the rows
+ * where they are too, as it leaves the files of an `<input type="file">`, until the
+ * form their files were chosen in has been sent: what that form attached is the
+ * server's to show from then on. The live DOM stays the
  * source of truth — a row removed or replaced outside this controller is
  * forgotten and rebuilt on the next event for its id, and a clone stranded
  * outside the current `list` (a re-pointed target) is removed outright, so
@@ -110,10 +117,8 @@ export class DirectUploadController extends Controller<HTMLElement> {
   };
   static events = ["progress", "done", "error", "reconcile"] as const;
 
-  declare readonly listTarget: HTMLElement;
-  declare readonly rowTarget: HTMLTemplateElement;
-  declare readonly hasListTarget: boolean;
-  declare readonly hasRowTarget: boolean;
+  declare readonly listTargets: HTMLElement[];
+  declare readonly rowTargets: HTMLTemplateElement[];
 
   declare removeOnDoneValue: boolean;
   declare announceDoneTextValue: string;
@@ -123,38 +128,51 @@ export class DirectUploadController extends Controller<HTMLElement> {
   /** The pending removal of each completed row, keyed by upload id. */
   readonly #removals = new KeyedTimers<string>();
   readonly #rows = new Map<string, HTMLElement>();
+  /** The list the rows go into, and the template they are made from. */
+  readonly #lists = new HeldTarget(this, "list", () => this.listTargets);
+  readonly #templates = new HeldTarget(this, "row", () => this.rowTargets);
   /** Whether the controller is between `connect()` and `disconnect()`. */
   #connected = false;
+  /** The form each row's file was chosen in. */
+  readonly #forms = new WeakMap<HTMLElement, HTMLFormElement | null | undefined>();
+  /** The rows whose form was sent, which the next morph takes. */
+  readonly #sent = new WeakSet<HTMLElement>();
+  /** Puts back what a morph took off the element, and counts the rows it took. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#syncAggregate());
 
   /** The validated `scope` selector; a broken declaration falls back to `""`. */
   #scopeSelector = "";
 
-  readonly #onInitialize = (event: Event): void => {
-    if (!this.#inScope(event)) return;
-    const detail = this.#detail(event);
-    this.#rowFor(detail.id, this.#name(detail));
-  };
+  readonly #onInitialize = this.#handler((id, name) => this.#rowFor(id, name));
 
-  readonly #onProgress = (event: Event): void => {
-    if (!this.#inScope(event)) return;
-    const detail = this.#detail(event);
-    this.#updateProgress(this.#key(detail.id), detail.progress ?? 0, this.#name(detail));
-  };
+  readonly #onProgress = this.#handler((id, name, { progress }) =>
+    this.#updateProgress(id, progress ?? 0, name),
+  );
 
-  readonly #onError = (event: Event): void => {
-    if (!this.#inScope(event)) return;
-    const detail = this.#detail(event);
-    const rendered = this.#fail(this.#key(detail.id), detail.error ?? "", this.#name(detail));
+  readonly #onError = this.#handler((id, name, { error }, event) => {
     // ActiveStorage alert()s the raw error unless the event is cancelled. A
     // failure this widget displays is handled, so the blocking duplicate is
     // suppressed; an unrendered failure keeps the alert as its only signal.
-    if (rendered) event.preventDefault();
+    if (this.#fail(id, error ?? "", name)) event.preventDefault();
+  });
+
+  readonly #onEnd = this.#handler((id, name) => this.#complete(id, name));
+
+  /** Hands the rows of a form that was sent over to the server. */
+  readonly #onSubmitEnd = (event: Event): void => {
+    if (!(event as CustomEvent<{ success?: boolean }>).detail?.success) return;
+    for (const row of this.#rows.values()) {
+      if (this.#forms.get(row) === event.target) this.#sent.add(row);
+    }
   };
 
-  readonly #onEnd = (event: Event): void => {
-    if (!this.#inScope(event)) return;
-    const detail = this.#detail(event);
-    this.#complete(this.#key(detail.id), this.#name(detail));
+  /** Turbo asks before it takes out an element the server did not render. */
+  readonly #onBeforeMorph = (event: Event): void => {
+    const row = event.target as HTMLElement;
+    const { newElement } = (event as CustomEvent<{ newElement?: Element }>).detail;
+    if (newElement || ![...this.#rows.values()].includes(row)) return;
+    if (this.#sent.has(row)) retreatFocus(row, []);
+    else event.preventDefault();
   };
 
   /** The listeners of one connection, released together on `disconnect()`. */
@@ -162,10 +180,18 @@ export class DirectUploadController extends Controller<HTMLElement> {
 
   override connect(): void {
     this.#connected = true;
+    this.#lists.connect();
+    this.#templates.connect();
     this.#listeners.add(document, "direct-upload:initialize", this.#onInitialize);
     this.#listeners.add(document, "direct-upload:progress", this.#onProgress);
     this.#listeners.add(document, "direct-upload:error", this.#onError);
     this.#listeners.add(document, "direct-upload:end", this.#onEnd);
+    this.#listeners.add(document, "turbo:submit-end", this.#onSubmitEnd);
+    this.#listeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
+    this.#morphs.observe(this.element);
+    // The rows travel with an element that a morph moved, and the morph took the aggregate off
+    // it; without a row, a restored aggregate counts nothing.
+    this.#syncAggregate();
     this.#discardInherited();
     // An in-page move runs disconnect() → connect() on the same instance, and
     // teardown cancelled any pending removals; completed rows re-earn theirs.
@@ -175,6 +201,7 @@ export class DirectUploadController extends Controller<HTMLElement> {
   override disconnect(): void {
     this.#connected = false;
     this.#listeners.dispose();
+    this.#morphs.disconnect();
     this.#removals.clearAll();
     // `#rows` is kept: `disconnect()` also fires on an in-page move, where the
     // rows travel with the element and the next event should keep updating
@@ -189,20 +216,19 @@ export class DirectUploadController extends Controller<HTMLElement> {
   /**
    * Removes the marked rows a connection holding no row of its own finds in its list —
    * on a page restored from Turbo's cache, the copies of rows whose uploads died with
-   * the page they ran on — withdraws the aggregate, and reports their ids once.
+   * the page they ran on — and reports their ids once.
    */
   #discardInherited(): void {
-    if (this.#rows.size > 0 || !this.hasListTarget) return;
+    const list = this.#list;
+    if (this.#rows.size > 0 || !list) return;
     const ids: string[] = [];
-    for (const row of Array.from(this.listTarget.children)) {
+    for (const row of Array.from(list.children)) {
       const id = row.getAttribute(this.#generatedAttribute);
       if (id === null) continue;
       row.remove();
       ids.push(id);
     }
-    if (ids.length === 0) return;
-    this.#syncAggregate();
-    this.dispatch("reconcile", { detail: { ids } });
+    if (ids.length > 0) this.dispatch("reconcile", { detail: { ids } });
   }
 
   /** Validates `scope` once so the per-event path never parses or throws. */
@@ -219,9 +245,30 @@ export class DirectUploadController extends Controller<HTMLElement> {
     if (this.#connected) this.#syncRemovals();
   }
 
+  /** Takes hold of the list the rows go in when it arrives. */
+  listTargetConnected(): void {
+    this.#lists.resolve();
+  }
+
   /** Recounts the aggregate once a list leaves, retiring rows outside the list that stays. */
-  listTargetDisconnected(): void {
+  listTargetDisconnected(list: HTMLElement): void {
+    this.#lists.depart(list);
     if (this.#connected) this.#syncAggregate();
+  }
+
+  /** Takes hold of the template a row is made from when it arrives. */
+  rowTargetConnected(): void {
+    this.#templates.resolve();
+  }
+
+  /** Lets go of a template that no longer resolves as the target. */
+  rowTargetDisconnected(template: HTMLTemplateElement): void {
+    this.#templates.depart(template);
+  }
+
+  /** The list that is first, or the current one while none resolves. */
+  get #list(): HTMLElement | null {
+    return this.#lists.resolve();
   }
 
   /** Updates a row's progress and the aggregate, emitting `progress`. */
@@ -298,15 +345,24 @@ export class DirectUploadController extends Controller<HTMLElement> {
     }
   }
 
-  /** Arms the removal of a completed row, replacing one its id already had pending. */
+  /**
+   * Arms the removal of a completed row, replacing one its id already had pending. When it is
+   * due, the modals open inside the row close first, and their listeners can turn the removal
+   * off, or the controller.
+   *
+   * @stimeoRuntimeOnly `removeOnDone` decides whether this one removal, when due, still runs.
+   */
   #scheduleRemoval(id: string, row: HTMLElement): void {
-    this.#removals.set(id, () => this.#removeRow(row), REMOVE_DELAY);
+    const due = (): void => {
+      dismissWithin([row]);
+      if (this.#connected && this.removeOnDoneValue) this.#removeRow(row);
+    };
+    this.#removals.set(id, due, REMOVE_DELAY);
   }
 
   /** Returns the live row for `id`, creating (and labeling) one on first sight. */
-  #rowFor(id: string | number | undefined, name: string): HTMLElement | null {
-    const key = this.#key(id);
-    const existing = this.#rows.get(key);
+  #rowFor(id: string, name: string): HTMLElement | null {
+    const existing = this.#rows.get(id);
     if (existing !== undefined) {
       if (this.#tracksRow(existing)) {
         this.#applyName(existing, name);
@@ -315,17 +371,21 @@ export class DirectUploadController extends Controller<HTMLElement> {
       // Removed, replaced, or no longer inside the current list: retire the
       // clone (removing it is a no-op when something else already did) and
       // rebuild from the live DOM.
-      this.#retire(key, existing);
+      this.#retire(id, existing);
     }
-    if (!this.hasRowTarget || !this.hasListTarget) return null;
-    const clone = cloneTemplateRoot(this.rowTarget);
+    const list = this.#list;
+    const template = this.#templates.resolve();
+    if (!template || !list) return null;
+    const clone = cloneTemplateRoot(template);
     if (!clone) return null;
     this.#applyName(clone, name);
-    clone.setAttribute(this.#generatedAttribute, key);
+    clone.setAttribute(this.#generatedAttribute, id);
+    // A morph renders no other element of the server's into one with an id of its own.
+    clone.id ||= uniqueId(`${this.identifier}-row`);
     clone.setAttribute("data-upload-state", "uploading");
     this.#applyProgress(clone, 0);
-    this.listTarget.appendChild(clone);
-    this.#rows.set(key, clone);
+    list.appendChild(clone);
+    this.#rows.set(id, clone);
     this.#syncAggregate();
     return clone;
   }
@@ -356,7 +416,9 @@ export class DirectUploadController extends Controller<HTMLElement> {
     return clamped;
   }
 
+  /** Removes a completed row once its delay has passed, moving focus out of it. */
   #removeRow(row: HTMLElement): void {
+    retreatFocus(row, []);
     row.remove();
     this.#syncAggregate();
   }
@@ -388,7 +450,7 @@ export class DirectUploadController extends Controller<HTMLElement> {
    */
   #tracksRow(row: HTMLElement): boolean {
     if (!row.isConnected) return false;
-    return !this.hasListTarget || this.listTarget.contains(row);
+    return this.#list?.contains(row) ?? true;
   }
 
   /**
@@ -404,10 +466,13 @@ export class DirectUploadController extends Controller<HTMLElement> {
   }
 
   /**
-   * Removes and forgets a retired clone, cancelling the removal its id had pending, so a
-   * row rebuilt for the same id never inherits that deadline.
+   * Removes and forgets a retired clone, moving focus out of it and cancelling the removal its
+   * id had pending, so a row rebuilt for the same id never inherits that deadline.
    */
   #retire(id: string, row: HTMLElement): void {
+    retreatFocus(row, []);
+    // A listener of a modal closed there can have it retired already, and rebuilt.
+    if (this.#rows.get(id) !== row) return;
     row.remove();
     this.#rows.delete(id);
     this.#removals.clear(id);
@@ -436,13 +501,22 @@ export class DirectUploadController extends Controller<HTMLElement> {
     if (field !== null) field.textContent = text;
   }
 
-  #detail(event: Event): UploadDetail {
-    return (event as CustomEvent<UploadDetail>).detail ?? {};
-  }
-
-  /** The event's file name, or `""` when it carries none. */
-  #name(detail: UploadDetail): string {
-    return detail.file?.name ?? "";
+  /**
+   * Answers an upload event in scope with `update`, which gets the upload's id and the name of its
+   * file, or `""` when the event carries none; then notes for its row the form the file was
+   * chosen in.
+   */
+  #handler(
+    update: (id: string, name: string, detail: UploadDetail, event: Event) => unknown,
+  ): (event: Event) => void {
+    return (event) => {
+      if (!this.#inScope(event)) return;
+      const detail = (event as CustomEvent<UploadDetail>).detail ?? {};
+      const id = String(detail.id ?? "");
+      update(id, detail.file?.name ?? "", detail, event);
+      const row = this.#rows.get(id);
+      if (row) this.#forms.set(row, (event.target as Partial<HTMLInputElement>).form);
+    };
   }
 
   /**
@@ -456,9 +530,5 @@ export class DirectUploadController extends Controller<HTMLElement> {
     if (this.#scopeSelector.length === 0) return true;
     const target = event.target;
     return target instanceof Element && target.closest(this.#scopeSelector) !== null;
-  }
-
-  #key(id: string | number | undefined): string {
-    return String(id ?? "");
   }
 }

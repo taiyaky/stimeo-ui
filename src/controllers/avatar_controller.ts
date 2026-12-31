@@ -1,5 +1,7 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 
 /** Public rendering phases exposed through the root's `data-state`. */
@@ -10,12 +12,13 @@ type AvatarState = "empty" | "loading" | "loaded" | "error";
  * pattern; it follows the non-text-content practice (WCAG 1.1.1).
  *
  * Markup contract (identifier: `stimeo--avatar`):
- *   <span data-controller="stimeo--avatar" role="img" aria-label="Jane Doe"
+ *   <span id="jane" data-controller="stimeo--avatar" role="img" aria-label="Jane Doe"
  *         data-stimeo--avatar-src-value="/u/123.jpg">
- *     <img alt="" aria-hidden="true"
+ *     <img id="jane-photo" alt="" aria-hidden="true"
  *          data-stimeo--avatar-target="image"
  *          data-action="load->stimeo--avatar#onLoad error->stimeo--avatar#onError" />
- *     <span aria-hidden="true" hidden data-stimeo--avatar-target="fallback">JD</span>
+ *     <span id="jane-initials" aria-hidden="true" hidden
+ *           data-stimeo--avatar-target="fallback">JD</span>
  *   </span>
  *
  * The `image` and `fallback` targets are optional. A present `src` Value owns the
@@ -34,6 +37,11 @@ type AvatarState = "empty" | "loading" | "loaded" | "error";
  * A native error from the current image dispatches `stimeo--avatar:error` with
  * `{ src: string }`; reconnecting or reconciling an already-broken image is
  * silent because no new failure event occurred.
+ *
+ * **A Turbo morph that renders the same source loads nothing again** when each of the three
+ * elements retains an authored `id` or `data-value` and every present key matches. The image keeps
+ * its `src`, so its `load` or `error` is not repeated. Without either key on the image, the source
+ * is taken off and set again.
  */
 export class AvatarController extends Controller<HTMLElement> {
   static override targets = ["image", "fallback"];
@@ -41,29 +49,45 @@ export class AvatarController extends Controller<HTMLElement> {
   static actions = ["onError", "onLoad"] as const;
   static events = ["error"] as const;
 
-  declare readonly imageTarget: HTMLImageElement;
   declare readonly imageTargets: HTMLImageElement[];
-  declare readonly fallbackTarget: HTMLElement;
   declare readonly fallbackTargets: HTMLElement[];
-  declare readonly hasImageTarget: boolean;
-  declare readonly hasFallbackTarget: boolean;
   declare srcValue: string;
 
   /** Collapses one morph's Value, target, and direct-attribute signals into one pass. */
   readonly #reconcile = new MorphRenderWatcher(() => this.#render());
   /** Preserves directly-authored source and visibility while targets are controlled. */
-  readonly #src = new AttributeLease<HTMLImageElement>("src", this.identifier);
-  readonly #imageHidden = new AttributeLease<HTMLImageElement>("hidden", this.identifier);
-  readonly #fallbackHidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #src = new AttributeLease<HTMLImageElement>("src", this);
+  readonly #imageHidden = new AttributeLease<HTMLImageElement>("hidden", this);
+  readonly #fallbackHidden = new AttributeLease<HTMLElement>("hidden", this);
+  /** Owns the phase on the controller element. */
+  readonly #phase = new AttributeLease<HTMLElement>("data-state", this);
+  /** The image and the fallback that show the phase, and the earlier ones still held. */
+  readonly #images = new HeldTarget(
+    this,
+    "image",
+    () => this.imageTargets,
+    (image) => {
+      this.#src.return(image);
+      this.#imageHidden.return(image);
+    },
+  );
+  readonly #fallbacks = new HeldTarget(
+    this,
+    "fallback",
+    () => this.fallbackTargets,
+    (fallback) => this.#fallbackHidden.return(fallback),
+  );
   /** Watches the non-Value render input used by the direct `<img src>` form. */
   readonly #srcObserver = new MutationObserver((records) => {
-    if (records.some((record) => this.hasImageTarget && record.target === this.imageTarget)) {
+    if (records.some((record) => record.target === this.#images.current)) {
       this.#reconcile.schedule();
     }
   });
 
   /** Starts retained-DOM observation and silently derives the current phase. */
   override connect(): void {
+    this.#images.connect();
+    this.#fallbacks.connect();
     this.#reconcile.observe(this.element);
     this.#srcObserver.observe(this.element, {
       attributes: true,
@@ -77,6 +101,7 @@ export class AvatarController extends Controller<HTMLElement> {
   override disconnect(): void {
     this.#reconcile.disconnect();
     this.#srcObserver.disconnect();
+    if (this.element.isConnected && DetachGate.isDetached(this)) this.#phase.return(this.element);
   }
 
   /** Repaints when application code or a Turbo morph changes the source Value. */
@@ -91,10 +116,7 @@ export class AvatarController extends Controller<HTMLElement> {
 
   /** Returns borrowed attributes once the element stops resolving as an image target. */
   imageTargetDisconnected(image: HTMLImageElement): void {
-    if (!this.scope.containsElement(image) || !this.imageTargets.includes(image)) {
-      this.#src.return(image);
-      this.#imageHidden.return(image);
-    }
+    this.#images.depart(image);
     this.#reconcile.schedule();
   }
 
@@ -105,9 +127,7 @@ export class AvatarController extends Controller<HTMLElement> {
 
   /** Returns borrowed visibility once the element stops resolving as a fallback target. */
   fallbackTargetDisconnected(fallback: HTMLElement): void {
-    if (!this.scope.containsElement(fallback) || !this.fallbackTargets.includes(fallback)) {
-      this.#fallbackHidden.return(fallback);
-    }
+    this.#fallbacks.depart(fallback);
     this.#reconcile.schedule();
   }
 
@@ -149,12 +169,12 @@ export class AvatarController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #render(): void {
-    if (!this.hasImageTarget) {
+    const image = this.#images.resolve();
+    if (!image) {
       this.#reflect("empty");
       return;
     }
 
-    const image = this.imageTarget;
     const src = this.#applySource(image);
     if (!src) {
       this.#reflect("empty");
@@ -182,20 +202,20 @@ export class AvatarController extends Controller<HTMLElement> {
   /** Accepts an action only from the singular image target currently controlled. */
   #eventImage(event: Event): HTMLImageElement | null {
     const candidate = event.currentTarget;
-    if (!(candidate instanceof HTMLImageElement)) return null;
-    if (!this.hasImageTarget || candidate !== this.imageTarget) return null;
+    if (!(candidate instanceof HTMLImageElement) || candidate !== this.#images.resolve())
+      return null;
     return candidate;
   }
 
   /** Writes the visibility pair and public root state as one controller-owned output. */
   #reflect(state: AvatarState): void {
     const showImage = state === "loading" || state === "loaded";
-    if (this.hasImageTarget) {
-      this.#imageHidden.write(this.imageTarget, showImage ? null : "");
-    }
-    if (this.hasFallbackTarget) {
-      this.#fallbackHidden.write(this.fallbackTarget, showImage ? "" : null);
-    }
-    this.element.setAttribute("data-state", state);
+    this.#images.show((image, isCurrent) =>
+      this.#imageHidden.write(image, isCurrent && showImage ? null : ""),
+    );
+    this.#fallbacks.show((fallback, isCurrent) =>
+      this.#fallbackHidden.write(fallback, isCurrent && !showImage ? null : ""),
+    );
+    this.#phase.write(this.element, state);
   }
 }

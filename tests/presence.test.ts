@@ -3,11 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CableSubscriptionMixin } from "../src/cable/consumer";
 import { createConfirmedSubscription, setCableConsumer } from "../src/cable/consumer";
 import { PresenceController } from "../src/cable/presence_controller";
+import { DialogController } from "../src/controllers/dialog_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { listens, says } from "./helpers/cable";
 import { recordListeners } from "./helpers/listeners";
+import { INNER_DIALOG, onClosingIn } from "./helpers/modal_places";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { delay } from "./helpers/timing";
+import * as gap from "./helpers/target_gap";
+import { delay, flushMicrotasks } from "./helpers/timing";
 
 /**
  * Behavioral tests for {@link PresenceController}: subscription wiring, the
@@ -31,6 +35,8 @@ describe("PresenceController", () => {
   let mixin: CableSubscriptionMixin | null = null;
   /** Every mixin the double was asked to create, in order (one per wire subscription). */
   let mixins: CableSubscriptionMixin[] = [];
+  /** Aborted after each test: takes the listeners a test put on the document. */
+  let listening = new AbortController();
   const performMock = vi.fn();
   const unsubscribeMock = vi.fn();
 
@@ -76,6 +82,8 @@ describe("PresenceController", () => {
   };
 
   afterEach(async () => {
+    listening.abort();
+    listening = new AbortController();
     controller()?.disconnect();
     disconnectAndStopApplication(application);
     document.body.innerHTML = "";
@@ -896,15 +904,34 @@ describe("PresenceController", () => {
       expect(events).toEqual([]);
     });
 
+    it("keeps the rows of the list in use when another list joins it and leaves", async () => {
+      await mount();
+      receive("bob", "Bob");
+      const row = list().firstElementChild;
+      const other = document.createElement("ul");
+      other.setAttribute("data-stimeo--presence-target", "list");
+
+      list().after(other);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(list().firstElementChild).toBe(row);
+      expect(other.childElementCount).toBe(0);
+
+      other.remove();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(list().firstElementChild).toBe(row);
+      expect(renderedNames()).toEqual(["Bob"]);
+    });
+
     it("keeps the hooks when its only count and list targets leave", async () => {
       await mount();
       receive("bob", "Bob");
-      count().remove();
-      list().remove();
+      const [size, roster] = [count(), list()];
+      size.remove();
+      roster.remove();
       await vi.advanceTimersByTimeAsync(20);
 
-      expect(() => controller()?.countTargetDisconnected()).not.toThrow();
-      expect(() => controller()?.listTargetDisconnected()).not.toThrow();
+      expect(() => controller()?.countTargetDisconnected(size)).not.toThrow();
+      expect(() => controller()?.listTargetDisconnected(roster)).not.toThrow();
       expect(root().getAttribute("data-present-count")).toBe("1");
     });
 
@@ -914,7 +941,7 @@ describe("PresenceController", () => {
       const instance = controller() as PresenceController;
       instance.disconnect();
 
-      instance.countTargetDisconnected();
+      instance.countTargetDisconnected(count());
 
       expect(count().textContent).toBe("");
     });
@@ -927,7 +954,7 @@ describe("PresenceController", () => {
       // Stimulus delivers after `disconnect()` must not clear it.
       list().innerHTML = `<li data-presence-id="bob">Bob</li>`;
 
-      instance.listTargetDisconnected();
+      instance.listTargetDisconnected(list());
 
       expect(renderedNames()).toEqual(["Bob"]);
     });
@@ -1597,6 +1624,40 @@ describe("PresenceController", () => {
       expect(wires).toHaveLength(1);
     });
 
+    it("leaves the count as authored when a pending room change outlives the connection", async () => {
+      await mount();
+      declare("params", '{"room":"doc_8"}');
+      application.unload("stimeo--presence");
+      count().textContent = "Offline";
+
+      await settle();
+      expect(count().textContent).toBe("Offline");
+      expect(wires).toHaveLength(1);
+    });
+
+    it("keeps the reconnected room and its roster through a pending change from the old connection", async () => {
+      await mount();
+      const instance = controller();
+      declare("params", '{"room":"doc_8"}');
+      instance?.disconnect();
+      instance?.connect();
+      wire(1)?.received?.({ id: "bob", name: "Bob" });
+
+      const params = "data-stimeo--presence-params-value";
+      root().setAttribute(params, '{"room":"draft"}');
+      // Deliver the draft's value callback, then restore the room before its queued pass.
+      await flushMicrotasks();
+      root().setAttribute(params, '{"room":"doc_8"}');
+      await settle();
+
+      expect(wires.map((each) => each.descriptor)).toEqual([
+        { channel: "PresenceChannel", room: "doc_7" },
+        { channel: "PresenceChannel", room: "doc_8" },
+      ]);
+      expect(renderedNames()).toEqual(["Bob"]);
+      expect(count().textContent).toBe("1");
+    });
+
     it("opens one subscription per connection, whatever callbacks precede it", async () => {
       // Stimulus delivers every Value callback before connect(), and the defaults of
       // undeclared Values again on each reconnect.
@@ -1608,4 +1669,122 @@ describe("PresenceController", () => {
       expect(log).toEqual(["0:unsubscribe"]);
     });
   });
+
+  describe("a modal open in the row of a peer that goes", () => {
+    const setValue = (name: string, value: string) =>
+      root().setAttribute(`data-stimeo--presence-${name}-value`, value);
+
+    const WAYS: [string, () => void][] = [
+      ["it leaves", () => receive("bob", "", true)],
+      ["it falls silent", () => void vi.advanceTimersByTime(40_000)],
+      [
+        "it is this client now, with another heartbeat",
+        () => {
+          setValue("heartbeat", "9000");
+          setValue("id", "bob");
+        },
+      ],
+      ["the room changes", () => setValue("params", '{"room":"doc_8"}')],
+    ];
+
+    /** Shows `bob` with a dialog open in the row, and runs `act` as it closes. */
+    const open = async (act: () => void): Promise<void> => {
+      await mount(
+        fixture.replace("<li><span data-presence-name></span></li>", `<li>${INNER_DIALOG}</li>`),
+      );
+      application.register("stimeo--dialog", DialogController);
+      confirm();
+      receive("bob", "Bob");
+      await vi.advanceTimersByTimeAsync(20);
+      onClosingIn(list().firstElementChild as HTMLElement, act);
+      performMock.mockClear();
+    };
+
+    it.each(WAYS)(
+      "changes nothing more when a listener turns the controller off as %s",
+      async (_, go) => {
+        const heard: string[] = [];
+        for (const name of ["leave", "change"]) {
+          document.addEventListener(`stimeo--presence:${name}`, () => heard.push(name), {
+            signal: listening.signal,
+          });
+        }
+        await open(() => {
+          heard.length = 0;
+          controller()?.disconnect();
+        });
+
+        go();
+        await vi.advanceTimersByTimeAsync(20);
+
+        expect(heard).toEqual([]);
+        expect(root().hasAttribute("data-present")).toBe(false);
+        expect(count().textContent).toBe("");
+        expect(mixins).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it("hands focus to the row of the next peer, and to what follows the last one", async () => {
+      await open(() => {});
+      receive("cat", "Cat");
+      document.body.insertAdjacentHTML("beforeend", '<button type="button" id="after"></button>');
+      await vi.advanceTimersByTimeAsync(20);
+      const [bob, cat] = list().querySelectorAll("#opener");
+
+      receive("bob", "", true);
+      expect(bob?.isConnected).toBe(false);
+      expect(document.activeElement).toBe(cat);
+
+      receive("cat", "", true);
+      expect(document.activeElement).toBe(document.getElementById("after"));
+    });
+
+    it("leaves focus and the modal alone as the controller is turned off", async () => {
+      let closed = 0;
+      await open(() => {
+        closed += 1;
+      });
+      const focused: unknown[] = [];
+      document.addEventListener("focusin", ({ target }) => focused.push(target), {
+        signal: listening.signal,
+      });
+
+      controller()?.disconnect();
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(renderedNames()).toEqual([]);
+      expect([closed, focused]).toEqual([0, []]);
+    });
+  });
+});
+
+/** What PresenceController writes, or reads, while the token of one of its targets is briefly away. */
+describe("PresenceController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "presence",
+      PresenceController,
+      (part) => `
+    <span ${part("count")}></span>
+    <ul ${part("list")} aria-label="Here"></ul>
+    <template ${part("template")}><li data-presence-name></li></template>`,
+      `data-stimeo--presence-channel-value="Room" data-stimeo--presence-id-value="me"`,
+      Object.fromEntries(
+        Object.entries({
+          count: { attributes: [".textContent"], former: "same", kept: true },
+          list: { attributes: [".childElementCount"], kept: true },
+          template: { attributes: [], optional: true },
+        } satisfies Record<string, Partial<gap.GapStates>>).map(([target, item]) => [
+          target,
+          {
+            ...item,
+            setup: listens,
+            open: says({ id: "ada", name: "Ada" }),
+            close: says({ id: "ada", name: "Ada", leaving: true }),
+          } as gap.GapStates,
+        ]),
+      ),
+    ),
+  ]);
 });

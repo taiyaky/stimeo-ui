@@ -10,6 +10,7 @@ import {
   reconnectKeepingFocus,
   restoreFromCache,
 } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 interface FixtureOptions {
@@ -2716,7 +2717,8 @@ describe("OtpController", () => {
     ahead.id = "error-ahead";
     original.before(ahead);
     controller().errorTargetConnected();
-    expect([ahead.hidden, original.hidden]).toEqual([false, false]);
+    // The report shows on the first one alone; the other is hidden as its author wrote it.
+    expect([ahead.hidden, original.hidden]).toEqual([false, true]);
 
     type(first, "7");
     await tick();
@@ -2968,7 +2970,7 @@ describe("OtpController", () => {
 
       instance.disconnect();
       original.remove();
-      instance.valueTargetDisconnected();
+      instance.valueTargetDisconnected(original);
       await tick();
 
       expect(survivor.value).toBe("page");
@@ -3172,4 +3174,33 @@ describe("OtpController", () => {
       expect(fields()[0]?.hasAttribute("aria-errormessage")).toBe(false);
     });
   });
+});
+
+/** What OtpController writes, or reads, while the token of one of its targets is briefly away. */
+describe("OtpController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "otp",
+      OtpController,
+      (part) => `
+    <input ${part("field", "digit")} aria-label="Digit" maxlength="1"
+           data-action="input->stimeo--otp#onInput">
+    <input ${part("value")} type="hidden">
+    <p ${part("error")}>Digits only</p>`,
+      "",
+      {
+        value: gap.mirrored(
+          ".value",
+          gap.types("otp", "field", "1"),
+          gap.types("otp", "field", ""),
+        ),
+        error: {
+          open: gap.types("otp", "field", "x"),
+          close: gap.types("otp", "field", "1"),
+          attributes: ["hidden"],
+          former: "authored",
+        },
+      },
+    ),
+  ]);
 });

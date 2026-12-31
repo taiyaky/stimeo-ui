@@ -6,6 +6,7 @@ import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 import { writeValueAttribute } from "./helpers/value_delivery";
 
 /**
@@ -500,6 +501,46 @@ describe("SpinnerController", () => {
     expect(reports).toEqual([{}]);
   });
 
+  it.each([
+    [
+      "comes back within its application's reach",
+      async () => {
+        const host = root();
+        document.documentElement.append(host);
+        await vi.advanceTimersByTimeAsync(0);
+        document.body.append(host);
+      },
+    ],
+    [
+      "is registered again",
+      async () => {
+        application.unload("stimeo--spinner");
+        await vi.advanceTimersByTimeAsync(0);
+        application.register("stimeo--spinner", SpinnerController);
+      },
+    ],
+  ])("returns a load to idle whole once it %s", async (_, comeBack) => {
+    await start();
+    const reports = reconcilesOnDocument();
+    disconnectAndStopApplication(application);
+    application = Application.start(document.body);
+    application.register("stimeo--spinner", SpinnerController);
+    await vi.advanceTimersByTimeAsync(0);
+    const shown = () => [
+      root().getAttribute("data-state"),
+      region().getAttribute("aria-busy"),
+      indicator().hidden,
+    ];
+    instance().start();
+    expect(shown()).toEqual(["loading", "true", false]);
+
+    await comeBack();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(shown()).toEqual(["idle", "false", true]);
+    expect(reports).toHaveLength(1);
+  });
+
   it("returns a restored load to idle on a spinner with no targets", async () => {
     // Every target is optional in the markup contract, so the reduced form has to
     // come back to idle as well as the full one.
@@ -532,6 +573,53 @@ describe("SpinnerController", () => {
     expect(indicator().hidden).toBe(true);
     expect(region().getAttribute("aria-busy")).toBe("false");
   });
+
+  it.each([
+    ["a delay", 'data-stimeo--spinner-delay-value="150"', "pending"],
+    ["a timeout", 'data-stimeo--spinner-timeout-value="150"', "loading"],
+  ])("ends a load with %s once the server renders idle over it", async (_, timing, phase) => {
+    await start(timing);
+    const events: string[] = [];
+    for (const type of ["show", "hide", "timeout", "reconcile"]) {
+      root().addEventListener(`stimeo--spinner:${type}`, () => events.push(type));
+    }
+    const rendered = root().cloneNode(true) as HTMLElement;
+    rendered.dataset.state = "done";
+    instance().start();
+    expect(root().dataset.state).toBe(phase);
+    events.length = 0;
+
+    morphElement(root(), rendered);
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(events).toEqual(["reconcile"]);
+    expect(root().dataset.state).toBe("idle");
+    expect(indicator().hidden).toBe(true);
+  });
+
+  it.each(["pending", "loading"])(
+    "ends a load on an element without an id where the server renders %s over it",
+    async (phase) => {
+      await start('data-stimeo--spinner-delay-value="150"');
+      root().removeAttribute("id");
+      const rendered = root().cloneNode(true) as HTMLElement;
+      rendered.dataset.state = phase;
+      instance().start();
+      if (phase === "loading") vi.advanceTimersByTime(150);
+      expect(root().dataset.state).toBe(phase);
+      const events: string[] = [];
+      for (const type of ["show", "hide", "timeout", "reconcile"]) {
+        root().addEventListener(`stimeo--spinner:${type}`, () => events.push(type));
+      }
+
+      morphElement(root(), rendered);
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(events).toEqual(["reconcile"]);
+      expect(root().dataset.state).toBe("idle");
+      expect(indicator().hidden).toBe(true);
+    },
+  );
 
   it("holds the timeout spinner for minDuration like any other end", async () => {
     await start(
@@ -736,6 +824,32 @@ describe("SpinnerController", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(indicator()).toBe(successor);
+    expect(successor.hidden).toBe(false);
+  });
+
+  it("shows a load on an indicator that arrives in front of the one that showed it", async () => {
+    await start();
+    instance().start();
+    const former = indicator();
+    const arrival = former.cloneNode(true) as HTMLElement;
+    arrival.hidden = true;
+    former.before(arrival);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(arrival.hidden).toBe(false);
+    expect(former.hidden).toBe(true);
+  });
+
+  it("shows an indicator that stays after the one that showed a load leaves", async () => {
+    await start();
+    const { original, successor } = await addSuccessor();
+    instance().start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(original.hidden).toBe(false);
+    expect(successor.hidden).toBe(true);
+    original.remove();
+    await vi.advanceTimersByTimeAsync(0);
+
     expect(successor.hidden).toBe(false);
   });
 
@@ -1035,6 +1149,152 @@ describe("SpinnerController", () => {
       await settle();
 
       expect(departed.getAttribute("aria-busy")).toBe("maybe");
+    });
+
+    it("removes the aria-busy it wrote on a region authored without one after a whole load", async () => {
+      await start();
+      region().removeAttribute("aria-busy");
+      const departed = region();
+      instance().start();
+      instance().stop();
+      expect(departed.getAttribute("aria-busy")).toBe("false");
+
+      departed.removeAttribute("data-stimeo--spinner-target");
+      await settle();
+
+      expect(departed.hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("gives a region back the value the page put there while it was loading", async () => {
+      await start();
+      instance().start();
+      const departed = region();
+      departed.setAttribute("aria-busy", "maybe");
+
+      instance().stop();
+      expect(departed.getAttribute("aria-busy")).toBe("false");
+      departed.removeAttribute("data-stimeo--spinner-target");
+      await settle();
+
+      expect(departed.getAttribute("aria-busy")).toBe("maybe");
+    });
+
+    describe.each(["turbo-frame", "form"])("a <%s> Turbo marks", (tag) => {
+      const markup = (state: string, busy: string) => `
+        <div data-controller="stimeo--spinner" data-state="${state}">
+          <div hidden data-stimeo--spinner-target="indicator">Loading…</div>
+          <${tag} ${busy} data-stimeo--spinner-target="region"></${tag}>
+        </div>`;
+      const mountMarked = async (state = "idle", busy = "") => {
+        document.body.innerHTML = markup(state, busy);
+        application = Application.start();
+        application.register("stimeo--spinner", SpinnerController);
+        await settle();
+      };
+      /** Turbo marks the element before it reports the start of its request. */
+      const turboStarts = () => {
+        region().setAttribute("aria-busy", "true");
+        instance().start();
+      };
+      /** Turbo takes the attribute off before it reports the end. */
+      const turboEnds = () => {
+        region().removeAttribute("aria-busy");
+        instance().stop();
+      };
+      const leave = async () => {
+        const departed = region();
+        departed.removeAttribute("data-stimeo--spinner-target");
+        await settle();
+        return departed.getAttribute("aria-busy");
+      };
+
+      it("has no aria-busy to go back to once its request is over", async () => {
+        await mountMarked();
+        turboStarts();
+        turboEnds();
+        expect(region().getAttribute("aria-busy")).toBe("false");
+
+        expect(await leave()).toBeNull();
+      });
+
+      it("goes back to Turbo's mark while a request runs, a later one too", async () => {
+        await mountMarked();
+        turboStarts();
+        turboEnds();
+        turboStarts();
+
+        expect(await leave()).toBe("true");
+      });
+
+      for (const state of ["pending", "loading"]) {
+        it(`gives up the mark a copy taken while ${state} kept`, async () => {
+          await mountMarked(state, 'aria-busy="true"');
+          expect(region().getAttribute("aria-busy")).toBe("false");
+
+          expect(await leave()).toBeNull();
+        });
+      }
+
+      const LIMIT = 'data-stimeo--spinner-timeout-value="100"';
+      const PAUSE = 'data-stimeo--spinner-min-duration-value="1000"';
+      /** Turbo's request outlasts the timeout, which ends the load alone. */
+      const overrun = async (values: string) => {
+        await mountMarked();
+        for (const value of values.split(" ")) {
+          const [name = "", quoted = ""] = value.split("=");
+          root().setAttribute(name, quoted.replaceAll('"', ""));
+        }
+        await settle();
+        turboStarts();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(region().getAttribute("aria-busy")).toBe("false");
+      };
+
+      it.each([
+        ["idle", LIMIT, null],
+        ["loading", `${LIMIT} ${PAUSE}`, "false"],
+      ])("gives up the mark a copy taken after the timeout has on record, %s", async (...row) => {
+        const [state, values, busy] = row;
+        await overrun(values);
+        expect(root().getAttribute("data-state")).toBe(state);
+
+        await restore();
+
+        expect(root().getAttribute("data-state")).toBe("idle");
+        expect(region().getAttribute("aria-busy")).toBe(busy);
+        expect(await leave()).toBeNull();
+      });
+
+      it("goes back to the mark after the timeout and a move, while the request runs", async () => {
+        await overrun(LIMIT);
+
+        document.body.prepend(root());
+        await settle();
+
+        expect(region().getAttribute("aria-busy")).toBe("false");
+        expect(await leave()).toBe("true");
+      });
+
+      it("goes back to the mark after a long time off the page, while the request runs", async () => {
+        await mountMarked();
+        turboStarts();
+        const host = root();
+        host.remove();
+        await vi.advanceTimersByTimeAsync(100);
+
+        document.body.append(host);
+        await settle();
+
+        expect(host.getAttribute("data-state")).toBe("idle");
+        expect(region().getAttribute("aria-busy")).toBe("false");
+        expect(await leave()).toBe("true");
+      });
+
+      it("keeps the mark of a request that runs while the spinner is idle", async () => {
+        await mountMarked("idle", 'aria-busy="true"');
+
+        expect(region().getAttribute("aria-busy")).toBe("true");
+      });
     });
 
     it("keeps a region that moves within the spinner busy without touching it", async () => {

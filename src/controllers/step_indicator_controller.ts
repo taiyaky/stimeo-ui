@@ -1,5 +1,6 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
+import { isHandedOver } from "../utils/element_morphs";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -36,6 +37,9 @@ import { NumberValueReader } from "../utils/number_value";
  *   moves the indicator and dispatches `stimeo--step-indicator:change`.
  *   `stimeo--stepper:change` carries the 0-based position as `detail.index`, so
  *   the two compose with one `data-action` and no glue.
+ * - A Turbo morph preserves the position set by `setIndex` if the server repeats its `index`
+ *   declaration and the element retains an authored `id` or `data-value`. All present keys must
+ *   match.
  */
 export class StepIndicatorController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -62,17 +66,23 @@ export class StepIndicatorController extends Controller<HTMLElement> {
    */
   readonly #repaint = new MorphRenderWatcher(() => this.#render());
   /** The current-step attribute is returned when the step stops belonging here. */
-  readonly #current = new AttributeLease<HTMLElement>("aria-current", this.identifier);
+  readonly #current = new AttributeLease<HTMLElement>("aria-current", this);
+
+  /** The Value `setIndex` moves, given back only with the identifier: a cached page restores it. */
+  readonly #index = new AttributeLease(`data-${this.identifier}-index-value`, this);
 
   /** Renders the initial state from the `index` value. */
   override connect(): void {
     this.#repaint.observe(this.element);
+    // A page from the cache comes with the Value moved, which this instance answers for from now on.
+    this.#index.adopt(this.element, { ifChanged: true });
     this.#render();
   }
 
   /** Closes the window in which a queued repaint may still run. */
   override disconnect(): void {
     this.#repaint.disconnect();
+    if (!this.scope.containsElement(this.element)) this.#index.returnAll();
   }
 
   /** Syncs a step appended or replaced at runtime (the consumer owns the list). */
@@ -80,10 +90,13 @@ export class StepIndicatorController extends Controller<HTMLElement> {
     this.#repaint.schedule();
   }
 
-  /** Re-derives the remaining steps when one is removed at runtime. */
+  /**
+   * Re-derives the remaining steps when one is removed at runtime. One that went over to another
+   * indicator shows that one's state by now.
+   */
   stepTargetDisconnected(step: HTMLElement): void {
     if (!this.stepTargets.includes(step)) {
-      step.removeAttribute("data-state");
+      if (!isHandedOver(this, step)) step.removeAttribute("data-state");
       this.#current.return(step);
     }
     this.#repaint.schedule();
@@ -110,7 +123,7 @@ export class StepIndicatorController extends Controller<HTMLElement> {
     // in the markup would otherwise be re-clamped against a later step set and land
     // somewhere the consumer never asked for. Writing it here is the consumer-driven
     // path, the only one that owns the Value.
-    this.indexValue = clamped;
+    this.#index.write(this.element, String(clamped));
     if (!moved) return;
     this.#render();
     this.dispatch("change", {

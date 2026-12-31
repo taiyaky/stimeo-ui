@@ -1,25 +1,26 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { uniqueId } from "../utils/aria_ids";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
 import { KeyedTimers } from "../utils/keyed_timers";
 import { ListenerSet } from "../utils/listener_set";
 import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { retreatFocus } from "../utils/retreat_focus";
 import { SafeInterval, SafeTimeout } from "../utils/safe_timeout";
 import { sharedRegistry } from "../utils/shared_registry";
+import { targetSelector } from "../utils/target_selector";
 import { cloneTemplateRoot } from "../utils/template_row";
-import { TransientHooks } from "../utils/transient_hooks";
 import {
   type ConfirmedCableSubscription,
   createConfirmedSubscription,
   identifierOf,
   parseSubscriptionParams,
 } from "./consumer";
-
-/** The hooks a connection may find written by an earlier, now-gone one. */
-const TRANSIENT = new TransientHooks({
-  attributes: ["data-present", "data-present-count", "data-presence-rejected"],
-});
 
 /** A peer currently present (another client in the same room). */
 interface Peer {
@@ -75,7 +76,7 @@ const speakers = sharedRegistry("stimeo-ui.presence.registry.v1", () => new Map<
  * roster converges in one round-trip instead of one heartbeat period.
  *
  * Markup contract (identifier: `stimeo--presence`):
- *   <div data-controller="stimeo--presence"
+ *   <div id="viewers" data-controller="stimeo--presence"
  *        data-stimeo--presence-channel-value="PresenceChannel"
  *        data-stimeo--presence-params-value='{"room":"doc_7"}'
  *        data-stimeo--presence-id-value="17" data-stimeo--presence-name-value="Alice">
@@ -107,7 +108,8 @@ const speakers = sharedRegistry("stimeo-ui.presence.registry.v1", () => new Map<
  * per-user rendering (avatars, links) belongs to the consumer via the `join` /
  * `leave` / `change` events or a server-rendered Turbo Stream. A `template` holds
  * one root element: the clone appended for a peer, and the node removed when the
- * peer goes, are that same element. Roster changes reach assistive tech only when
+ * peer goes, are that same element. A modal open in it closes first, and focus inside it
+ * moves to the next control of the page. Roster changes reach assistive tech only when
  * the consumer opts in through `announceJoinText` / `announceLeaveText` — reading
  * out every entry and exit of a busy room is noise, so silence is the default. The `id`
  * comparison is display-level echo suppression, not authentication — identity
@@ -127,6 +129,12 @@ const speakers = sharedRegistry("stimeo-ui.presence.registry.v1", () => new Map<
  * the subscription, heartbeat interval, per-peer expiry timers, and the
  * `pagehide` listener are all released on `disconnect()` (Turbo navigation
  * included).
+ *
+ * **A Turbo morph leaves the roster as it is**, whatever the server renders for it, since the
+ * page's HTML does not decide who is there: each row stays the same element, with the focus and
+ * the open modals inside it, and the hooks stay untouched given an `id` on the container. A row
+ * without an `id` of its own gets one, so that no row of the server's takes its place. A move
+ * within the page reopens the subscription and shows the same peers again, silently.
  *
  * The live resources follow the declaration; Values changed together move them
  * once, after the batch, and nothing moves before `connect()` or after
@@ -166,12 +174,9 @@ export class PresenceController extends Controller<HTMLElement> {
   } satisfies NumberValueConstraints<typeof PresenceController.values>;
   static events = ["join", "leave", "change"] as const;
 
-  declare readonly hasCountTarget: boolean;
-  declare readonly countTarget: HTMLElement;
-  declare readonly hasListTarget: boolean;
-  declare readonly listTarget: HTMLElement;
-  declare readonly hasTemplateTarget: boolean;
-  declare readonly templateTarget: HTMLTemplateElement;
+  declare readonly countTargets: HTMLElement[];
+  declare readonly listTargets: HTMLElement[];
+  declare readonly templateTargets: HTMLTemplateElement[];
   declare channelValue: string;
   declare paramsValue: string;
   declare idValue: string;
@@ -184,6 +189,12 @@ export class PresenceController extends Controller<HTMLElement> {
   /** Delay (ms) before one roster change is sent to the shared announcer. */
   static readonly #announceDelay = 200;
 
+  /** The element that shows the roster size, and the earlier ones still held. */
+  readonly #counts = new HeldTarget(this, "count", () => this.countTargets);
+  /** The container of the clones, and the earlier ones, which are emptied. */
+  readonly #lists = new HeldTarget(this, "list", () => this.listTargets);
+  /** The template a peer's clone is made from. */
+  readonly #templates = new HeldTarget(this, "template", () => this.templateTargets);
   #subscription: ConfirmedCableSubscription | null = null;
   readonly #follow = new MicrotaskCoalescer(() => this.#followDeclaration());
   /** The identifier the resources were last built for. */
@@ -208,6 +219,33 @@ export class PresenceController extends Controller<HTMLElement> {
    * and emptied the list, and drawing from there would overwrite what teardown left.
    */
   #connected = false;
+  /** Whether this subscription has heard of anyone, and whether the server refused it. */
+  #heard = false;
+  #refused = false;
+  /** Own the three hooks on the container. */
+  readonly #presentHook = this.#lease("data-present");
+  readonly #sizeHook = this.#lease("data-present-count");
+  readonly #refusedHook = this.#lease("data-presence-rejected");
+  readonly #morphListeners = new ListenerSet();
+  /** Shows the roster again over a page rendered without it. */
+  readonly #morphs = new MorphRenderWatcher(() => {
+    this.#paint();
+    // Turbo drops a row without asking where the server renders an `id` of the row elsewhere.
+    this.#fillList();
+  });
+  /** Tells an in-page move, after which the same peers are still there, from a real detach. */
+  readonly #gate = new DetachGate();
+  /** What the last connection knew of `#identifier`, for a move to go on with. */
+  #carried: ReadonlyMap<string, Peer> = new Map();
+  /** Keeps the row of a present peer on the page, though the server renders the list without it. */
+  readonly #onBeforeMorph = (event: Event): void => {
+    const { newElement } = (event as CustomEvent<{ newElement?: Element }>).detail;
+    // A morph that takes the identifier off, or the list off the controller, has done so by now,
+    // and takes the rows as well.
+    const row = event.target as Element;
+    if (newElement || DetachGate.isDetached(this) || !this.#isRowInUse(row)) return;
+    if (row.parentElement?.matches(targetSelector(this.identifier, "list"))) event.preventDefault();
+  };
   /** The `pagehide` listener of one open subscription; closing it releases the listener. */
   readonly #cycleListeners = new ListenerSet();
   /** The `speakers` key this element holds, recomputed on every claim. */
@@ -280,7 +318,8 @@ export class PresenceController extends Controller<HTMLElement> {
   }
 
   /** Draws the roster into the list target that stays when an earlier one leaves. */
-  listTargetDisconnected(): void {
+  listTargetDisconnected(list: HTMLElement): void {
+    this.#lists.depart(list);
     if (this.#connected) this.#drawList();
   }
 
@@ -290,21 +329,65 @@ export class PresenceController extends Controller<HTMLElement> {
   }
 
   /** Paints the roster size into the count target that stays when an earlier one leaves. */
-  countTargetDisconnected(): void {
+  countTargetDisconnected(count: HTMLElement): void {
+    this.#counts.depart(count);
     if (this.#connected) this.#drawCount();
   }
 
+  /** Takes hold of the template a row is made from when it arrives. */
+  templateTargetConnected(): void {
+    this.#templates.resolve();
+  }
+
+  /** Lets go of a template that no longer resolves as the target. */
+  templateTargetDisconnected(template: HTMLTemplateElement): void {
+    this.#templates.depart(template);
+  }
+
   override connect(): void {
+    const from = this.#gate.pending ? this.#identifier : null;
+    this.#gate.cancel();
     this.#connected = true;
+    this.#counts.connect();
+    this.#lists.connect();
+    this.#templates.connect();
+    this.#morphListeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
+    this.#morphs.observe(this.element);
     this.#follow.activate();
     this.#start();
+    if (this.#connected && from === this.#identifier) this.#goOn(this.#carried);
   }
 
   override disconnect(): void {
     this.#connected = false;
     this.#follow.cancel();
+    this.#morphs.disconnect();
+    this.#morphListeners.dispose();
+    this.#carried = new Map(this.#peers);
     this.#close();
     this.#reset();
+    this.#gate.disconnected(this, () => {
+      for (const hook of [this.#presentHook, this.#sizeHook, this.#refusedHook]) {
+        hook.return(this.element);
+      }
+    });
+  }
+
+  /**
+   * Shows the peers a move found on the page, which came and went nowhere. Each expires as if it
+   * had just been heard of.
+   *
+   * @stimeoRuntimeOnly `id` leaves out this client itself and `timeout` arms the expiries.
+   */
+  #goOn(peers: ReadonlyMap<string, Peer>): void {
+    for (const [id, peer] of peers) {
+      if (id === this.idValue) continue;
+      this.#heard = true;
+      this.#peers.set(id, peer);
+      this.#expiry.set(id, () => this.#drop(id), this.#timeout);
+    }
+    this.#paint();
+    this.#fillList();
   }
 
   /** Starts a cycle from the declaration on a known-empty roster. */
@@ -314,10 +397,12 @@ export class PresenceController extends Controller<HTMLElement> {
     // Rejection is transient server state too — the fresh subscription below
     // re-decides the hook.
     this.#reset();
+    // A listener of a modal closed in a clone can turn the controller off.
+    if (!this.#connected) return;
     // The roster is known-empty here, so the count target can say so right
     // away instead of sitting blank until the first roster change. The
     // data-present* hooks intentionally stay absent until the first beacon.
-    if (this.hasCountTarget) this.countTarget.textContent = this.#countMessage(0);
+    this.#drawCount();
     this.#open();
   }
 
@@ -340,7 +425,8 @@ export class PresenceController extends Controller<HTMLElement> {
       // The server refused the subscription: no beacon will ever go through,
       // and the hook lets the consumer's CSS reflect the dead stream.
       rejected: () => {
-        this.element.setAttribute("data-presence-rejected", "true");
+        this.#refused = true;
+        this.#reflect();
       },
       received: (data: unknown) => this.#onReceived(data),
     });
@@ -378,8 +464,8 @@ export class PresenceController extends Controller<HTMLElement> {
       this.#close();
       this.#start();
     } else if (this.#subscription) {
-      if (this.idValue !== this.#speakerId) this.#moveVoice();
       if (this.#heartbeat !== this.#period) this.#armHeartbeat();
+      if (this.idValue !== this.#speakerId) this.#moveVoice();
     }
   }
 
@@ -500,6 +586,7 @@ export class PresenceController extends Controller<HTMLElement> {
     const existing = this.#peers.get(id);
     this.#expiry.set(id, () => this.#drop(id), this.#timeout);
     this.#peers.set(id, { name });
+    this.#heard = true;
 
     if (existing === undefined) {
       this.#appendClone(id, name);
@@ -519,11 +606,8 @@ export class PresenceController extends Controller<HTMLElement> {
    * @stimeoRuntimeOnly `announceLeaveText` words the one announcement this departure makes.
    */
   #drop(id: string): void {
-    const peer = this.#peers.get(id);
-    if (peer === undefined) return;
-    this.#expiry.clear(id);
-    this.#peers.delete(id);
-    this.#removeClone(id);
+    const peer = this.#remove(id);
+    if (peer === null) return;
     this.#render();
     this.#announce(this.announceLeaveTextValue, peer.name);
     this.dispatch("leave", { detail: { id } });
@@ -531,10 +615,26 @@ export class PresenceController extends Controller<HTMLElement> {
 
   /** Drops a peer that stopped being another client, reporting no departure. */
   #forget(id: string): void {
-    if (!this.#peers.delete(id)) return;
+    if (this.#remove(id)) this.#paint();
+  }
+
+  /**
+   * Takes a peer off the roster and its clone off the page, once the modals open in that clone
+   * have closed and focus has left it.
+   *
+   * @returns The peer, or `null` when it is not there, or no longer after those closed.
+   */
+  #remove(id: string): Peer | null {
+    const peer = this.#peers.get(id);
+    if (peer === undefined) return null;
+    const clone = this.#cloneFor(id);
+    if (clone) retreatFocus(clone, []);
+    // A listener of a modal closed there can turn the controller off, which empties the roster.
+    if (this.#peers.get(id) !== peer) return null;
     this.#expiry.clear(id);
-    this.#removeClone(id);
-    this.#paint();
+    this.#peers.delete(id);
+    clone?.remove();
+    return peer;
   }
 
   /**
@@ -547,10 +647,22 @@ export class PresenceController extends Controller<HTMLElement> {
   /** Writes the roster onto the hooks + count target. */
   #paint(): Array<{ id: string; name: string }> {
     const users = [...this.#peers.entries()].map(([id, peer]) => ({ id, name: peer.name }));
-    this.element.setAttribute("data-present", users.length > 0 ? "true" : "false");
-    this.element.setAttribute("data-present-count", String(users.length));
-    if (this.hasCountTarget) this.countTarget.textContent = this.#countMessage(users.length);
+    this.#reflect();
+    this.#drawCount();
     return users;
+  }
+
+  /** Writes the hooks; the two of the roster wait for the first peer. */
+  #reflect(): void {
+    const { size } = this.#peers;
+    this.#presentHook.write(this.element, this.#heard ? String(size > 0) : null);
+    this.#sizeHook.write(this.element, this.#heard ? String(size) : null);
+    this.#refusedHook.write(this.element, this.#refused ? "true" : null);
+  }
+
+  /** A lease that keeps its value while a morph renders the attribute as it was. */
+  #lease(attribute: string): AttributeLease<HTMLElement> {
+    return new AttributeLease(attribute, this);
   }
 
   /**
@@ -577,36 +689,67 @@ export class PresenceController extends Controller<HTMLElement> {
    * `data-other` templates on the count target (`{count}`); the bare number is
    * the fallback (copy-free, so nothing to localize by default).
    */
-  #countMessage(count: number): string {
-    const templates = this.countTarget.dataset;
+  #countMessage(count: number, templates: DOMStringMap): string {
     const template =
       (count === 0 ? templates.zero : count === 1 ? templates.one : templates.other) ??
       templates.other;
     return template ? fillTemplate(template, { count }) : String(count);
   }
 
-  /** Replaces the clones in the list target with one per present peer. */
+  /**
+   * Leaves the list in use with one clone per present peer, those it has as they are; an earlier
+   * list has none.
+   */
   #drawList(): void {
-    if (!this.hasListTarget) return;
-    for (const child of this.listTarget.querySelectorAll("[data-presence-id]")) {
-      child.remove();
-    }
-    for (const [id, peer] of this.#peers) this.#appendClone(id, peer.name);
+    this.#lists.show((list) => this.#clearLists([list]));
+    this.#fillList();
   }
 
-  /** Writes the roster size into the count target. */
+  /** Appends the clones the list in use lacks. */
+  #fillList(): void {
+    const clones = this.#lists.resolve()?.querySelectorAll("[data-presence-id]") ?? [];
+    const drawn = new Set(Array.from(clones, (clone) => clone.getAttribute("data-presence-id")));
+    for (const [id, peer] of this.#peers) if (!drawn.has(id)) this.#appendClone(id, peer.name);
+  }
+
+  /**
+   * Removes the clones of no present peer from every one of `lists`. While connected, each closes
+   * the modals open in it and hands focus on first; a teardown leaves that to the modals' own.
+   */
+  #clearLists(lists: readonly HTMLElement[]): void {
+    for (const list of lists) {
+      for (const child of list.querySelectorAll<HTMLElement>("[data-presence-id]")) {
+        if (this.#isRowInUse(child)) continue;
+        if (this.#connected) retreatFocus(child, []);
+        child.remove();
+      }
+    }
+  }
+
+  /** Whether `node` is the clone that shows a present peer in the list in use. */
+  #isRowInUse(row: Element): boolean {
+    const id = row.getAttribute("data-presence-id");
+    return id !== null && this.#peers.has(id) && this.#cloneFor(id) === row;
+  }
+
+  /** Writes the roster size into every count held, each in its own wording. */
   #drawCount(): void {
-    if (this.hasCountTarget) this.countTarget.textContent = this.#countMessage(this.#peers.size);
+    this.#counts.show((count) => {
+      count.textContent = this.#countMessage(this.#peers.size, count.dataset);
+    });
   }
 
   /** Appends one template clone for a newly present peer (list + template only). */
   #appendClone(id: string, name: string): void {
-    if (!this.hasListTarget || !this.hasTemplateTarget) return;
-    const root = cloneTemplateRoot(this.templateTarget);
+    const list = this.#lists.resolve();
+    const template = this.#templates.resolve();
+    const root = list && template && cloneTemplateRoot(template);
     if (!root) return;
     root.setAttribute("data-presence-id", id);
+    // A row without an id could stand in for one the server renders.
+    root.id ||= uniqueId(this.identifier);
     this.#fillName(root, name);
-    this.listTarget.appendChild(root);
+    list.appendChild(root);
   }
 
   #updateClone(id: string, name: string): void {
@@ -614,14 +757,10 @@ export class PresenceController extends Controller<HTMLElement> {
     if (root) this.#fillName(root, name);
   }
 
-  #removeClone(id: string): void {
-    this.#cloneFor(id)?.remove();
-  }
-
-  #cloneFor(id: string): Element | null {
-    if (!this.hasListTarget) return null;
+  #cloneFor(id: string): HTMLElement | null {
+    const clones = this.#lists.resolve()?.querySelectorAll<HTMLElement>("[data-presence-id]") ?? [];
     // Attribute selectors cannot escape arbitrary ids reliably; match manually.
-    for (const child of this.listTarget.querySelectorAll("[data-presence-id]")) {
+    for (const child of clones) {
       if (child.getAttribute("data-presence-id") === id) return child;
     }
     return null;
@@ -644,13 +783,11 @@ export class PresenceController extends Controller<HTMLElement> {
     this.#announceId = null;
     this.#peers.clear();
     this.#lastBeaconAt = 0;
-    TRANSIENT.reset(this.element);
-    if (this.hasCountTarget) this.countTarget.textContent = "";
-    if (this.hasListTarget) {
-      for (const child of this.listTarget.querySelectorAll("[data-presence-id]")) {
-        child.remove();
-      }
-    }
+    this.#heard = false;
+    this.#refused = false;
+    this.#reflect();
+    for (const count of this.countTargets) count.textContent = "";
+    this.#clearLists(this.listTargets);
   }
   /** Current `heartbeat` declaration resolved against its numeric contract. */
   get #safeHeartbeat(): number {

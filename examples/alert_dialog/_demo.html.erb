@@ -3,8 +3,25 @@
     response is given. Unlike a plain dialog it does not close on a backdrop click.
     The library handles focus move, focus trap, Esc (cancel), background scroll lock,
     background inert, returning focus to the trigger, and firing confirm / cancel
-    events. Styling lives in demo.css. %>
-<div class="alert-dialog" data-controller="stimeo--alert-dialog">
+    events. Styling lives in demo.css.
+    demos--alert-dialog is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/alert_dialog.
+    Save it as app/javascript/controllers/demos/alert_dialog_controller.js. %>
+<div class="alert-dialog"
+     data-controller="stimeo--alert-dialog demos--alert-dialog"
+     data-action="stimeo--alert-dialog:confirm->demos--alert-dialog#showConfirmed
+                  stimeo--alert-dialog:cancel->demos--alert-dialog#showCancelled"
+     data-demos--alert-dialog-confirmed-value="<%= t(
+       "components.alert_dialog.demo.confirmed_message"
+     ) %>"
+     data-demos--alert-dialog-cancelled-value="<%= t(
+       "components.alert_dialog.demo.cancelled_message",
+       reason: t("components.alert_dialog.demo.cancel_reason_user")
+     ) %>"
+     data-demos--alert-dialog-escaped-value="<%= t(
+       "components.alert_dialog.demo.cancelled_message",
+       reason: t("components.alert_dialog.demo.cancel_reason_escape")
+     ) %>">
   <button
     type="button"
     class="demo-trigger"
@@ -13,23 +30,9 @@
     <%= t("components.alert_dialog.demo.open_button") %>
   </button>
 
-  <%# demo.js displays the latest confirm or cancel response here using the localized
-      data attributes. For a live announcement, expose the empty status region before
-      updating its text. %>
-  <p
-    class="alert-dialog__status"
-    role="status"
-    data-alert-dialog-status
-    data-confirm-message="<%= t("components.alert_dialog.demo.confirmed_message") %>"
-    data-cancel-message-user="<%= t(
-      "components.alert_dialog.demo.cancelled_message",
-      reason: t("components.alert_dialog.demo.cancel_reason_user")
-    ) %>"
-    data-cancel-message-escape="<%= t(
-      "components.alert_dialog.demo.cancelled_message",
-      reason: t("components.alert_dialog.demo.cancel_reason_escape")
-    ) %>"
-    hidden></p>
+  <%# Shows the latest answer. %>
+  <p class="alert-dialog__status" role="status"
+     data-demos--alert-dialog-target="status"></p>
 
   <%# The role="alertdialog" + aria-modal region. Starts hidden (closed).
        aria-labelledby points to the title, aria-describedby to the body message. %>
@@ -39,6 +42,7 @@
     aria-modal="true"
     aria-labelledby="alert-dialog-title"
     aria-describedby="alert-dialog-desc"
+    id="alert-dialog-demo-surface"
     data-stimeo--alert-dialog-target="dialog"
     hidden>
     <div class="alert-dialog__panel">

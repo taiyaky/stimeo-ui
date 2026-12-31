@@ -2,13 +2,18 @@ import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
 import { setAttributeIfChanged } from "../utils/attribute_write";
 import { toFiniteNumber } from "../utils/coerce";
-import { ownerOf } from "../utils/event_owner";
+import { holdsFocus } from "../utils/composition_tracker";
 import { commitField, writeField } from "../utils/field_mirror";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
+import { ListenerSet } from "../utils/listener_set";
 import { isRtl } from "../utils/logical_scroll";
+import { unlessByMorph } from "../utils/morph_in_progress";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { OwnedPointerSession } from "../utils/owned_pointer_session";
 import { fillTemplate } from "../utils/template";
+import { TextDraft } from "../utils/text_draft";
 
 /** CSS custom property exposing the current color to consumer CSS. */
 const COLOR_PROPERTY = "--stimeo--color";
@@ -67,7 +72,9 @@ interface Hsla {
  * A repaint the page drives replaces it only when the color it shows moves, so
  * a slider arriving or a Value rewritten without moving the color leaves the
  * typing alone. The reader's own commit, and a hex input that arrives, are
- * written with the color in its canonical form.
+ * written with the color in its canonical form. Across a Turbo morph, a draft requires the same
+ * hex input. It must keep an authored `id` or `data-value`, and every present key must match. A
+ * different input shows the color.
  *
  * A color the user committed also emits a native bubbling `change` from every
  * hidden `field`, the way a form control does, so `stimeo--auto-submit` and
@@ -126,7 +133,8 @@ interface Hsla {
  * A color the user set through a slider or the hex input is reported as
  * `stimeo--color-picker:change`. Changing `alpha` or `value` at runtime can move the
  * committed color without a user edit, and that arrives as
- * `stimeo--color-picker:reconcile` with the same detail. Neither fires on connect.
+ * `stimeo--color-picker:reconcile` with the same detail. Neither fires on connect,
+ * except `reconcile` for a color that a morph changed as it moved the picker.
  */
 export class ColorPickerController extends Controller<HTMLElement> {
   readonly #fieldWrites = new WeakMap<HTMLInputElement, number>();
@@ -148,9 +156,7 @@ export class ColorPickerController extends Controller<HTMLElement> {
   static events = ["change", "reconcile"] as const;
 
   declare readonly sliderTargets: HTMLElement[];
-  declare readonly hexTarget: HTMLInputElement;
   declare readonly hexTargets: HTMLInputElement[];
-  declare readonly hasHexTarget: boolean;
   declare readonly previewTargets: HTMLElement[];
   declare readonly fieldTargets: HTMLInputElement[];
   declare valueValue: string;
@@ -178,15 +184,50 @@ export class ColorPickerController extends Controller<HTMLElement> {
    */
   #writtenHexInput: HTMLInputElement | null = null;
 
+  /** The hex input in use, and the earlier ones still held. */
+  readonly #hexes = new HeldTarget(this, "hex", () => this.hexTargets);
+  readonly #sliders = new HeldTargets(this, "slider", () => this.sliderTargets);
+  readonly #previews = new HeldTargets(this, "preview", () => this.previewTargets);
+  readonly #fields = new HeldTargets(this, "field", () => this.fieldTargets);
+
+  /** The text the reader is typing into a hex input, until they commit it. */
+  readonly #draft = new TextDraft(() => this.hexTargets);
+
+  /** The listeners on the hex inputs that moved with the text being typed into them. */
+  readonly #moved = new ListenerSet();
+
+  /**
+   * Confirms the text of a hex input that moved with it, as the reader leaves the input. An engine
+   * can forget by the move that the text is new, and reports no `change` of it then.
+   */
+  readonly #onMovedBlur = (event: Event): void => {
+    const input = event.currentTarget as HTMLInputElement;
+    // The window's own focus leaves the input the active element.
+    if (holdsFocus(input)) return;
+    unlessByMorph(event, () => {
+      if (this.#draft.active) this.#confirmHex(input);
+    });
+  };
+
   /**
    * Collapses a morph that swaps render inputs into one repaint, and refuses the
    * pass Stimulus delivers before `connect()`.
    */
-  readonly #repaint = new MorphRenderWatcher(() => this.#reconcileColor());
+  readonly #repaint = new MorphRenderWatcher(() => this.#reconcileColor(), { acrossMoves: true });
 
-  /** Seeds the model from the initial hex value and renders every surface. */
+  /**
+   * Seeds the model from the initial hex value and renders every surface. As a morph moves the
+   * picker, both are left to the pass it resumes.
+   */
   override connect(): void {
+    this.#hexes.connect();
+    this.#sliders.connect();
+    this.#previews.connect();
+    this.#fields.connect();
+    this.#draft.observe(this.element);
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    if (isResuming) return;
     this.#adoptValue();
     this.#render();
   }
@@ -194,6 +235,8 @@ export class ColorPickerController extends Controller<HTMLElement> {
   /** Cancels any active pointer drag so document listeners never leak. */
   override disconnect(): void {
     this.#repaint.disconnect();
+    this.#draft.disconnect();
+    this.#moved.dispose();
     this.#endDrag();
   }
 
@@ -222,19 +265,22 @@ export class ColorPickerController extends Controller<HTMLElement> {
 
   /** Ends a gesture whose geometry target disappeared or ceased being a target. */
   sliderTargetDisconnected(slider: HTMLElement): void {
+    this.#sliders.depart(slider);
     if (this.#drag?.slider === slider) this.#endDrag();
   }
 
-  /** Fills a hex input inserted or replaced at runtime with the current color. */
+  /**
+   * Fills a hex input inserted or replaced at runtime through the repaint pass. One that waits
+   * behind another keeps its own text, and one that only moved the text being typed into it.
+   */
   hexTargetConnected(hex: HTMLInputElement): void {
-    this.#writeHex(hex, this.#hexString());
-    // Only the input a repaint resolves is recorded, so one arriving behind it leaves
-    // text typed into the input in use alone.
-    if (hex === this.hexTarget) this.#writtenHexInput = hex;
+    if (this.#draft.active) this.#moved.add(hex, "blur", this.#onMovedBlur);
+    this.#repaint.schedule();
   }
 
   /** Repaints so the hex input that stays when an earlier one leaves shows the current color. */
-  hexTargetDisconnected(): void {
+  hexTargetDisconnected(hex: HTMLInputElement): void {
+    this.#hexes.depart(hex);
     this.#repaint.schedule();
   }
 
@@ -243,9 +289,19 @@ export class ColorPickerController extends Controller<HTMLElement> {
     this.#mirrorColor(field, this.#hexString());
   }
 
+  /** Stops writing the color to a form field that left. */
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
+  }
+
   /** Publishes the current color on a preview inserted or replaced at runtime. */
   previewTargetConnected(preview: HTMLElement): void {
     this.#publishColor(preview, this.#hexString());
+  }
+
+  /** Stops publishing the color on a preview that left. */
+  previewTargetDisconnected(preview: HTMLElement): void {
+    this.#previews.depart(preview);
   }
 
   /** Keyboard stepping on the focused channel slider (APG Slider model). */
@@ -341,11 +397,17 @@ export class ColorPickerController extends Controller<HTMLElement> {
   /**
    * Parses the hex input the confirming event came from and syncs every channel +
    * surface. Called without an event, it reads the hex input in use; an event that
-   * no hex input dispatched commits nothing.
+   * no hex input dispatched commits nothing, nor does one an engine reports of an
+   * input that a morph takes out.
    */
   onHexInput(event?: Event): void {
     const input = this.#confirmingHexInput(event);
-    if (!input) return;
+    if (input) unlessByMorph(event, () => this.#confirmHex(input));
+  }
+
+  /** Takes in the color `input` names, or shows the last valid one there again. */
+  #confirmHex(input: HTMLInputElement): void {
+    this.#draft.settle();
     const parsed = hexToHsla(input.value);
     if (!parsed) {
       // Reject invalid input by restoring the last valid hex.
@@ -359,8 +421,9 @@ export class ColorPickerController extends Controller<HTMLElement> {
 
   /** The hex input a confirming event came from, or the one in use for a call with no event. */
   #confirmingHexInput(event?: Event): HTMLInputElement | null {
-    if (event) return ownerOf(this.hexTargets, event.target);
-    return this.hasHexTarget ? this.hexTarget : null;
+    const current = this.#hexes.resolve();
+    if (!event || event.target === current) return current;
+    return this.#hexes.ownerOf(event.target);
   }
 
   /** Replaces the model with the color `value` names, leaving an unparsable one alone. */
@@ -434,31 +497,28 @@ export class ColorPickerController extends Controller<HTMLElement> {
    * Reflects the model onto sliders, the hex input, preview, and form field. The
    * `value` Value is left as it is.
    *
-   * The hex input is written for the reader's own commit, which shows the color
-   * in its canonical form, and otherwise only when the hex it shows moved or the
-   * input it resolves is another element than the one it last wrote: a repaint the
-   * page drives that leaves the color and the input where they are keeps text the
-   * reader has typed there and not committed.
+   * Only text the reader has typed into the hex input and not committed is left
+   * alone, and only by a repaint the page drives that leaves the color and the
+   * input where they are.
    *
    * @stimeoRenderRoot
    */
   #render(byUser = false): [HTMLInputElement, number][] {
     const fields: [HTMLInputElement, number][] = [];
-    for (const slider of this.sliderTargets) this.#renderSlider(slider);
+    for (const slider of this.#sliders.all) this.#renderSlider(slider);
 
     const hex = this.#hexString();
     this.#committedHex = hex;
-    if (this.hasHexTarget) {
-      const input = this.hexTarget;
-      if (byUser || hex !== this.#writtenHex || input !== this.#writtenHexInput) {
-        this.#writtenHexInput = input;
-        this.#writeHex(input, hex);
-      }
-    }
-    for (const field of this.fieldTargets) {
+    const isDue = byUser || hex !== this.#writtenHex || !this.#draft.active;
+    this.#hexes.show((input, isCurrent) => {
+      const arrived = isCurrent && input !== this.#writtenHexInput;
+      if (arrived) this.#writtenHexInput = input;
+      if (isDue || arrived) this.#writeHex(input, hex);
+    });
+    for (const field of this.#fields.all) {
       if (this.#mirrorColor(field, hex)) fields.push([field, this.#fieldWrites.get(field) ?? 0]);
     }
-    for (const preview of this.previewTargets) this.#publishColor(preview, hex);
+    for (const preview of this.#previews.all) this.#publishColor(preview, hex);
     this.#publishColor(this.element, hex);
     return fields;
   }

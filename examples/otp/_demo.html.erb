@@ -1,10 +1,15 @@
 <%# Markup for the otp (OTP PIN passcode) demo.
     Provides auto-advance on entry in each field, Backspace to clear, paste and
-    autofill splitting, and value sync. The digit count is the number of fields. %>
+    autofill splitting, and value sync. The digit count is the number of fields.
+    The id of each field keeps the digits being entered across a Turbo morph.
+    demos--otp is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/otp.
+    Save it as app/javascript/controllers/demos/otp_controller.js. %>
 <div
   class="otp-demo"
   id="otp-passcode"
-  data-controller="stimeo--otp"
+  data-controller="stimeo--otp demos--otp"
+  data-action="stimeo--otp:complete->demos--otp#showCode"
   data-stimeo--otp-pattern-value="[0-9]"
   role="group"
   aria-label="<%= t("components.otp.demo.label") %>"
@@ -15,6 +20,7 @@
   <div class="otp-demo__fields">
     <% 6.times do |i| %>
       <input
+        id="otp-digit-<%= i + 1 %>"
         class="otp-demo__field"
         type="text"
         inputmode="numeric"
@@ -35,6 +41,7 @@
   <input
     type="hidden"
     data-stimeo--otp-target="value"
+    data-demos--otp-target="value"
     name="otp"
   />
 
@@ -53,12 +60,16 @@
     </span>
   </div>
 
-  <%# The root's data-state controls message visibility. The script fills in the code. %>
+  <%# The root's data-state controls message visibility. demos--otp fills in the code. %>
   <div id="otp-complete-message" class="otp-demo__message">
     <span class="otp-demo__success-badge">✓</span>
     <span class="otp-demo__success-text">
       <%= t("components.otp.demo.complete_msg") %>
-      <strong id="otp-success-code"></strong>
+      <strong
+        id="otp-success-code"
+        data-demos--otp-target="code"
+        data-action="turbo:morph-element->demos--otp#updateCode"
+      ></strong>
     </span>
   </div>
 

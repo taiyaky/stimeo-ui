@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { StylePropertyLease } from "../../src/utils/style_property_lease";
+import { leaseHost } from "../helpers/lease_host";
 
 /** Contract tests for temporary, authored-value-preserving inline style control. */
 describe("StylePropertyLease", () => {
   it("restores an authored value and priority", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.25", "important");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5");
     lease.write(element, "1", "important");
@@ -19,7 +20,7 @@ describe("StylePropertyLease", () => {
 
   it("removes a declaration with no authored predecessor", () => {
     const element = document.createElement("div");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5");
     lease.return(element);
@@ -30,7 +31,7 @@ describe("StylePropertyLease", () => {
   it("tracks ownership when a later write removes the declaration", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.25", "important");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5");
     lease.write(element, null, "important");
@@ -44,7 +45,7 @@ describe("StylePropertyLease", () => {
   it("tracks an initial leased removal independently of its ignored priority", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.25", "important");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, null, "important");
     lease.return(element);
@@ -55,7 +56,7 @@ describe("StylePropertyLease", () => {
 
   it("writes and returns a newly leased priority", () => {
     const element = document.createElement("div");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5", "important");
     expect(element.style.getPropertyPriority("--progress")).toBe("important");
@@ -67,7 +68,7 @@ describe("StylePropertyLease", () => {
   it("reads the declaration afresh for a lease taken after the last one came back", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.25");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
     lease.write(element, "0.5");
     lease.return(element);
 
@@ -79,14 +80,14 @@ describe("StylePropertyLease", () => {
   });
 
   it("ignores a return for an element with no lease", () => {
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     expect(() => lease.return(document.createElement("div"))).not.toThrow();
   });
 
   it("does not overwrite a later consumer declaration", () => {
     const element = document.createElement("div");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5");
     element.style.setProperty("--progress", "consumer", "important");
@@ -99,7 +100,7 @@ describe("StylePropertyLease", () => {
   it("skips identical writes", () => {
     const element = document.createElement("div");
     const setProperty = vi.spyOn(element.style, "setProperty");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5");
     lease.write(element, "0.5");
@@ -111,7 +112,7 @@ describe("StylePropertyLease", () => {
   it("skips identical priority writes", () => {
     const element = document.createElement("div");
     const setProperty = vi.spyOn(element.style, "setProperty");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5", "important");
     lease.write(element, "0.5", "important");
@@ -123,7 +124,7 @@ describe("StylePropertyLease", () => {
   it("skips an already reflected removal even when a priority is supplied", () => {
     const element = document.createElement("div");
     const removeProperty = vi.spyOn(element.style, "removeProperty");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, null, "important");
 
@@ -135,7 +136,7 @@ describe("StylePropertyLease", () => {
     const first = document.createElement("div");
     const second = document.createElement("div");
     second.style.setProperty("--progress", "0.25");
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(first, "0.5");
     lease.write(second, "1");
@@ -145,22 +146,17 @@ describe("StylePropertyLease", () => {
     expect(second.style.getPropertyValue("--progress")).toBe("0.25");
   });
 
-  it("subscribes to no document event, so a dropped lease cannot outlive its consumer", () => {
-    // Same contract as AttributeLease: the lease has no lifecycle, so rooting it
-    // in a document listener would keep a detached subtree alive until that
-    // listener next fired.
-    const add = vi.spyOn(document, "addEventListener");
-    const host = document.createElement("div");
+  it("keeps its write through turbo:before-cache, also on an element outside the document", () => {
     const element = document.createElement("div");
-    host.append(element);
-    document.body.append(host);
-    const lease = new StylePropertyLease("--progress", "stimeo--probe");
+    document.body.append(element);
+    const lease = new StylePropertyLease("--progress", leaseHost("stimeo--probe"));
 
     lease.write(element, "0.5");
-    host.remove();
+    document.dispatchEvent(new Event("turbo:before-cache"));
+    expect(element.style.getPropertyValue("--progress")).toBe("0.5");
+    element.remove();
     document.dispatchEvent(new Event("turbo:before-cache"));
 
-    expect(add).not.toHaveBeenCalled();
     expect(element.style.getPropertyValue("--progress")).toBe("0.5");
   });
 });
@@ -179,9 +175,9 @@ describe("StylePropertyLease records", () => {
   it("gives the author's declaration back from a restored clone", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.25", "important");
-    new StylePropertyLease("--progress", OWNER).write(element, "0.5");
+    new StylePropertyLease("--progress", leaseHost(OWNER)).write(element, "0.5");
     const restored = element.cloneNode() as HTMLElement;
-    const lease = new StylePropertyLease("--progress", OWNER);
+    const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
     lease.write(restored, "0.75");
     lease.return(restored);
@@ -193,9 +189,9 @@ describe("StylePropertyLease records", () => {
 
   it("removes a declaration the author never wrote from a restored clone", () => {
     const element = document.createElement("div");
-    new StylePropertyLease("--progress", OWNER).write(element, "0.5");
+    new StylePropertyLease("--progress", leaseHost(OWNER)).write(element, "0.5");
     const restored = element.cloneNode() as HTMLElement;
-    const lease = new StylePropertyLease("--progress", OWNER);
+    const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
     lease.write(restored, "0.75");
     lease.return(restored);
@@ -206,7 +202,7 @@ describe("StylePropertyLease records", () => {
 
   it("names the record after the owner and the property", () => {
     const element = document.createElement("div");
-    new StylePropertyLease("--progress", OWNER).write(element, "0.5");
+    new StylePropertyLease("--progress", leaseHost(OWNER)).write(element, "0.5");
 
     expect(records(element)).toEqual([RECORD]);
     expect(RECORD).not.toMatch(/-(value|target|outlet|class|param)$/);
@@ -215,7 +211,7 @@ describe("StylePropertyLease records", () => {
   it("returns without a write when the declaration it holds is the author's", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.5", "important");
-    const lease = new StylePropertyLease("--progress", OWNER);
+    const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
     lease.write(element, "0.5", "important");
     const setProperty = vi.spyOn(element.style, "setProperty");
 
@@ -228,7 +224,7 @@ describe("StylePropertyLease records", () => {
   it("places no record while the declaration is still the author's", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.5");
-    const lease = new StylePropertyLease("--progress", OWNER);
+    const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
     lease.write(element, "0.5");
 
@@ -237,7 +233,7 @@ describe("StylePropertyLease records", () => {
 
   it("removes the record on return, also when a consumer has taken the declaration over", () => {
     const element = document.createElement("div");
-    const lease = new StylePropertyLease("--progress", OWNER);
+    const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
     lease.write(element, "0.5");
     element.style.setProperty("--progress", "consumer");
@@ -260,11 +256,13 @@ describe("StylePropertyLease records", () => {
       '["", "", 1, ""]',
       '["", "", "", 1]',
       '["", "", "0.5", "", 1]',
+      '["0.9", "", "0.1", "", [1, ""]]',
+      '["0.9", "", "0.1", "", ["", 1]]',
     ]) {
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.1");
       element.setAttribute(RECORD, malformed);
-      const lease = new StylePropertyLease("--progress", OWNER);
+      const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
       lease.write(element, "0.5");
       lease.return(element);
@@ -279,14 +277,14 @@ describe("StylePropertyLease records", () => {
     const restored = (): HTMLElement => {
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.25", "important");
-      new StylePropertyLease("--progress", OWNER).write(element, "0.5");
+      new StylePropertyLease("--progress", leaseHost(OWNER)).write(element, "0.5");
       return element.cloneNode() as HTMLElement;
     };
 
     it("returns the author's declaration its record holds, while the copy carries the one written last", () => {
       const copy = restored();
 
-      new StylePropertyLease("--progress", OWNER).return(copy);
+      new StylePropertyLease("--progress", leaseHost(OWNER)).return(copy);
 
       expect(copy.style.getPropertyValue("--progress")).toBe("0.25");
       expect(copy.style.getPropertyPriority("--progress")).toBe("important");
@@ -297,7 +295,7 @@ describe("StylePropertyLease records", () => {
       const copy = restored();
       copy.style.setProperty("--progress", "consumer");
 
-      new StylePropertyLease("--progress", OWNER).return(copy);
+      new StylePropertyLease("--progress", leaseHost(OWNER)).return(copy);
 
       expect(copy.style.getPropertyValue("--progress")).toBe("consumer");
       expect(records(copy)).toEqual([]);
@@ -306,7 +304,7 @@ describe("StylePropertyLease records", () => {
     it("takes the author's declaration from the record when it writes the copy, whatever the copy carries", () => {
       const copy = restored();
       copy.style.setProperty("--progress", "consumer");
-      const lease = new StylePropertyLease("--progress", OWNER);
+      const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
       lease.write(copy, "0.75");
       lease.return(copy);
@@ -319,13 +317,13 @@ describe("StylePropertyLease records", () => {
     it("reads nothing from a copy it neither holds nor carries a record on when it returns it", () => {
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.25");
-      new StylePropertyLease("--progress", "stimeo--outer").write(element, "0.5");
+      new StylePropertyLease("--progress", leaseHost("stimeo--outer")).write(element, "0.5");
       const copy = element.cloneNode() as HTMLElement;
-      new StylePropertyLease("--progress", OWNER).return(copy);
+      new StylePropertyLease("--progress", leaseHost(OWNER)).return(copy);
       // A morph then keeps only what the server sent.
       copy.removeAttribute("data-stimeo--outer-style---progress-lease");
       copy.style.setProperty("--progress", "0.9");
-      const outer = new StylePropertyLease("--progress", "stimeo--outer");
+      const outer = new StylePropertyLease("--progress", leaseHost("stimeo--outer"));
 
       outer.write(copy, "0.75");
       outer.return(copy);
@@ -335,10 +333,10 @@ describe("StylePropertyLease records", () => {
 
     it("leaves an element a live lease of its owner holds alone", () => {
       const element = document.createElement("div");
-      const live = new StylePropertyLease("--progress", OWNER);
+      const live = new StylePropertyLease("--progress", leaseHost(OWNER));
       live.write(element, "0.5");
 
-      new StylePropertyLease("--progress", OWNER).return(element);
+      new StylePropertyLease("--progress", leaseHost(OWNER)).return(element);
 
       expect(element.style.getPropertyValue("--progress")).toBe("0.5");
       expect(records(element)).toEqual([RECORD]);
@@ -347,7 +345,7 @@ describe("StylePropertyLease records", () => {
 
   it("writes the record only when it changes", () => {
     const element = document.createElement("div");
-    const lease = new StylePropertyLease("--progress", OWNER);
+    const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
     const setAttribute = vi.spyOn(element, "setAttribute");
 
     lease.write(element, "0.5");
@@ -359,7 +357,7 @@ describe("StylePropertyLease records", () => {
   it("records the author's declaration with the one it wrote last, and no record once it writes the author's", () => {
     const element = document.createElement("div");
     element.style.setProperty("--progress", "0.25", "important");
-    const lease = new StylePropertyLease("--progress", OWNER);
+    const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
     lease.write(element, "0.5");
     expect(element.getAttribute(RECORD)).toBe('["0.25","important","0.5",""]');
@@ -374,8 +372,8 @@ describe("StylePropertyLease records", () => {
     const shared = () => {
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.1");
-      const first = new StylePropertyLease("--progress", OWNER);
-      const second = new StylePropertyLease("--progress", OWNER);
+      const first = new StylePropertyLease("--progress", leaseHost(OWNER));
+      const second = new StylePropertyLease("--progress", leaseHost(OWNER));
       first.write(element, "0.3");
       second.write(element, "0.5");
       return { element, first, second };
@@ -409,10 +407,10 @@ describe("StylePropertyLease records", () => {
     it("gives the second of them its own hold on a copy the first took the recorded one of", () => {
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.1");
-      new StylePropertyLease("--progress", OWNER).write(element, "0.2");
+      new StylePropertyLease("--progress", leaseHost(OWNER)).write(element, "0.2");
       const copy = element.cloneNode() as HTMLElement;
-      const first = new StylePropertyLease("--progress", OWNER);
-      const second = new StylePropertyLease("--progress", OWNER);
+      const first = new StylePropertyLease("--progress", leaseHost(OWNER));
+      const second = new StylePropertyLease("--progress", leaseHost(OWNER));
 
       first.write(copy, "0.3");
       second.write(copy, "0.5");
@@ -425,8 +423,8 @@ describe("StylePropertyLease records", () => {
 
     it("returns its own declaration though a lease of another property holds the element", () => {
       const element = document.createElement("div");
-      const other = new StylePropertyLease("--other", OWNER);
-      const lease = new StylePropertyLease("--progress", OWNER);
+      const other = new StylePropertyLease("--other", leaseHost(OWNER));
+      const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
       other.write(element, "1");
       lease.write(element, "0.5");
 
@@ -438,7 +436,7 @@ describe("StylePropertyLease records", () => {
 
     it("keeps the record while any live lease holds the element, returning down the leases in turn", () => {
       const { element, first, second } = shared();
-      const third = new StylePropertyLease("--progress", OWNER);
+      const third = new StylePropertyLease("--progress", leaseHost(OWNER));
       third.write(element, "0.7");
 
       third.return(element);
@@ -454,8 +452,8 @@ describe("StylePropertyLease records", () => {
 
     it("gives the element the priority the live lease wrote", () => {
       const element = document.createElement("div");
-      const first = new StylePropertyLease("--progress", OWNER);
-      const second = new StylePropertyLease("--progress", OWNER);
+      const first = new StylePropertyLease("--progress", leaseHost(OWNER));
+      const second = new StylePropertyLease("--progress", leaseHost(OWNER));
       first.write(element, "0.3", "important");
       second.write(element, "0.5");
 
@@ -481,9 +479,9 @@ describe("StylePropertyLease records", () => {
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.1", "important");
       element.setAttribute(RECORD, malformed);
-      new StylePropertyLease("--progress", OWNER).write(element, "0.5");
+      new StylePropertyLease("--progress", leaseHost(OWNER)).write(element, "0.5");
       const restored = element.cloneNode() as HTMLElement;
-      const lease = new StylePropertyLease("--progress", OWNER);
+      const lease = new StylePropertyLease("--progress", leaseHost(OWNER));
 
       lease.write(restored, "0.75");
       lease.return(restored);
@@ -495,8 +493,8 @@ describe("StylePropertyLease records", () => {
   });
 
   describe("leases of two owners on one element", () => {
-    const outerLease = () => new StylePropertyLease("--progress", "stimeo--outer");
-    const innerLease = () => new StylePropertyLease("--progress", "stimeo--inner");
+    const outerLease = () => new StylePropertyLease("--progress", leaseHost("stimeo--outer"));
+    const innerLease = () => new StylePropertyLease("--progress", leaseHost("stimeo--inner"));
     const declaration = (element: HTMLElement) => [
       element.style.getPropertyValue("--progress"),
       element.style.getPropertyPriority("--progress"),
@@ -585,7 +583,7 @@ describe("StylePropertyLease records", () => {
 
       inner.write(element, "0.5");
       expect(element.getAttribute("data-stimeo--inner-style---progress-lease")).toBe(
-        '["0.2","","0.5","",false,"data-stimeo--outer-style---progress-lease"]',
+        '["0.2","","0.5","",["0.1",""],false,"data-stimeo--outer-style---progress-lease"]',
       );
       inner.return(element);
 
@@ -598,7 +596,7 @@ describe("StylePropertyLease records", () => {
         ["stimeo--column-a1", "stimeo--column-b1"],
         ["stimeo--column-b2", "stimeo--column-a2"],
       ] as const) {
-        const lease = (owner: string) => new StylePropertyLease("--progress", owner);
+        const lease = (owner: string) => new StylePropertyLease("--progress", leaseHost(owner));
         const shown = first.includes("-a") ? first : second;
         const beneath = shown === first ? second : first;
         lease(first);
@@ -619,7 +617,7 @@ describe("StylePropertyLease records", () => {
     it("hands back the page's declaration from the lease written over it once the lease it lay on returned first", () => {
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.1");
-      new StylePropertyLease("--progress", "stimeo--lower").write(element, "0.2");
+      new StylePropertyLease("--progress", leaseHost("stimeo--lower")).write(element, "0.2");
       element.style.setProperty("--progress", "0.3");
       const outer = outerLease();
       const inner = innerLease();
@@ -714,9 +712,27 @@ describe("StylePropertyLease records", () => {
     });
   });
 
+  it("takes a declaration the page wrote as the author's though an owner that left had shown the same", () => {
+    const element = document.createElement("div");
+    element.style.setProperty("--progress", "1");
+    const lower = new StylePropertyLease("--progress", leaseHost("stimeo--lower"));
+    const upper = new StylePropertyLease("--progress", leaseHost("stimeo--upper"));
+    lower.write(element, "3");
+    upper.write(element, "4");
+    element.style.setProperty("--progress", "9");
+    upper.return(element);
+    element.style.setProperty("--progress", "4");
+
+    const later = new StylePropertyLease("--progress", leaseHost("stimeo--later"));
+    later.write(element, "5");
+    later.return(element);
+
+    expect(element.style.getPropertyValue("--progress")).toBe("4");
+  });
+
   describe("after the page replaced the declaration of the top lease", () => {
-    const lowerLease = () => new StylePropertyLease("--progress", "stimeo--lower");
-    const upperLease = () => new StylePropertyLease("--progress", "stimeo--upper");
+    const lowerLease = () => new StylePropertyLease("--progress", leaseHost("stimeo--lower"));
+    const upperLease = () => new StylePropertyLease("--progress", leaseHost("stimeo--upper"));
     const value = (element: HTMLElement) => element.style.getPropertyValue("--progress");
     /** An element authored `--progress: 0.1`, held by a lower and an upper lease, then rewritten by the page. */
     const replaced = () => {
@@ -767,8 +783,8 @@ describe("StylePropertyLease records", () => {
 
   it("takes back the hold a copy's record described, though another lease's return removed that record", () => {
     const element = document.createElement("div");
-    const belowLease = () => new StylePropertyLease("--progress", "stimeo--below");
-    const coverLease = () => new StylePropertyLease("--progress", "stimeo--cover");
+    const belowLease = () => new StylePropertyLease("--progress", leaseHost("stimeo--below"));
+    const coverLease = () => new StylePropertyLease("--progress", leaseHost("stimeo--cover"));
     belowLease().write(element, "0.5");
     coverLease().write(element, null);
     const restored = element.cloneNode() as HTMLElement;
@@ -795,7 +811,8 @@ describe("StylePropertyLease records", () => {
       before: (leases: StylePropertyLease[], element: HTMLElement) => void,
       then: (leases: StylePropertyLease[], element: HTMLElement) => void,
     ) => {
-      const make = () => owners.map((owner) => new StylePropertyLease("--progress", owner));
+      const make = () =>
+        owners.map((owner) => new StylePropertyLease("--progress", leaseHost(owner)));
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.1");
       const live = make();
@@ -829,13 +846,15 @@ describe("StylePropertyLease records", () => {
       const owners = ["stimeo--a", "stimeo--b", "stimeo--a"];
       const element = document.createElement("div");
       element.style.setProperty("--progress", "0.1");
-      const [first, other, second] = owners.map((o) => new StylePropertyLease("--progress", o));
+      const [first, other, second] = owners.map(
+        (o) => new StylePropertyLease("--progress", leaseHost(o)),
+      );
       first?.write(element, "0.2");
       other?.write(element, "0.3");
       second?.write(element, "0.4");
       const restored = element.cloneNode() as HTMLElement;
 
-      for (const lease of owners.map((o) => new StylePropertyLease("--progress", o))) {
+      for (const lease of owners.map((o) => new StylePropertyLease("--progress", leaseHost(o)))) {
         lease.return(restored);
       }
 

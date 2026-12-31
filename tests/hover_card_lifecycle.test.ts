@@ -187,7 +187,7 @@ describe("HoverCardController target lifetime", () => {
       if (action === "Escape") expect(pressEscape()).toBe(true);
       const open = action === "open" || action === "no action";
       if (action !== "no action") expect(next.hidden).toBe(action === "Escape");
-      if (action !== "no action") expect(attributes(old)).toEqual(["until-found", "authored"]);
+      if (action !== "no action") expect(attributes(old)).toEqual(["", "closed"]);
       await tick();
       await tick();
       expect(next.hidden).toBe(!open);
@@ -296,6 +296,7 @@ describe("HoverCardController target lifetime", () => {
         dismissed = true;
         other.deactivate();
       },
+      regions: () => [],
     });
     try {
       query("#card").replaceWith(fresh());
@@ -383,11 +384,13 @@ describe("HoverCardController target lifetime", () => {
     });
     controller().open();
     expect(next.hidden).toBe(false);
-    expect(attributes(old)).toEqual(["until-found", "authored"]);
+    expect(attributes(old)).toEqual(["", "closed"]);
     expect(expanded()).toBe("true");
     expect(heard).toEqual(["open"]);
     expect(pressEscape()).toBe(true);
     expect(next.hidden).toBe(true);
+    await tick();
+    expect(attributes(old)).toEqual(["until-found", "authored"]);
   });
 
   it("closes the previous first card when another card takes over before its departure", async () => {
@@ -404,7 +407,8 @@ describe("HoverCardController target lifetime", () => {
     expect(old.getAttribute("data-state")).toBe("closed");
     expect(next.hidden).toBe(false);
     expect(expanded()).toBe("true");
-    expect(heard).toEqual([]);
+    // The other card started closed, so the action opened it.
+    expect(heard).toEqual(["open"]);
     await tick();
     old.removeAttribute("data-stimeo--hover-card-target");
     await tick();
@@ -447,6 +451,7 @@ describe("HoverCardController target lifetime", () => {
           dismissed = true;
           other.deactivate();
         },
+        regions: () => [],
       });
     });
     try {

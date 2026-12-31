@@ -247,6 +247,7 @@ describe("TooltipController target lifetime", () => {
         dismissed = true;
         other.deactivate();
       },
+      regions: () => [],
     });
     try {
       query("#tip").replaceWith(fresh());
@@ -277,6 +278,7 @@ describe("TooltipController target lifetime", () => {
           dismissed = true;
           other.deactivate();
         },
+        regions: () => [],
       });
     });
     try {
@@ -304,6 +306,7 @@ describe("TooltipController target lifetime", () => {
         dismissed = true;
         other.deactivate();
       },
+      regions: () => [],
     });
     try {
       query("#tip").replaceWith(fresh());
@@ -386,7 +389,7 @@ describe("TooltipController target lifetime", () => {
     expect(heard).toEqual(["open", "close"]);
   });
 
-  it("returns departed attributes during a same-task action before target delivery", async () => {
+  it("hides departed content during a same-task action and returns its attributes at delivery", async () => {
     await mount();
     controller().show();
     heard.length = 0;
@@ -395,10 +398,11 @@ describe("TooltipController target lifetime", () => {
     previous.replaceWith(next);
     controller().show();
 
-    expect(values(previous)).toEqual(["until-found", "authored"]);
+    expect(values(previous)).toEqual(["", "closed"]);
     expect(next.hidden).toBe(false);
     expect(heard).toEqual([]);
     await tick();
+    expect(values(previous)).toEqual(["until-found", "authored"]);
     expect(next.hidden).toBe(false);
     expect(pressEscape()).toBe(true);
   });
@@ -416,13 +420,14 @@ describe("TooltipController target lifetime", () => {
     expect(previous.hidden).toBe(true);
     expect(previous.getAttribute("data-state")).toBe("closed");
     expect(next.hidden).toBe(false);
-    expect(heard).toEqual([]);
+    // The other tooltip started hidden, so the action showed it.
+    expect(heard).toEqual(["open"]);
     await tick();
     next.remove();
     await tick();
-    expect(previous.hidden).toBe(false);
-    expect(heard).toEqual([]);
-    expect(pressEscape()).toBe(true);
+    expect(previous.hidden).toBe(true);
+    expect(heard).toEqual(["open"]);
+    expect(pressEscape()).toBe(false);
   });
 
   it("reflects content replaced by an open subscriber before the show action returns", async () => {
@@ -436,9 +441,10 @@ describe("TooltipController target lifetime", () => {
 
     expect(next.hidden).toBe(false);
     expect(next.getAttribute("data-state")).toBe("open");
-    expect(values(previous)).toEqual(["until-found", "authored"]);
+    expect(values(previous)).toEqual(["", "closed"]);
     expect(heard).toEqual(["open"]);
     await tick();
+    expect(values(previous)).toEqual(["until-found", "authored"]);
     expect(pressEscape()).toBe(true);
   });
 
@@ -459,8 +465,11 @@ describe("TooltipController target lifetime", () => {
     expect(atOpen).toEqual([[false, "open"]]);
     expect(next.hidden).toBe(false);
     expect(next.getAttribute("data-state")).toBe("open");
-    expect(values(previous)).toEqual(["until-found", "authored"]);
+    expect(values(previous)).toEqual(["", "closed"]);
     expect(heard).toEqual(["open"]);
     expect(pressEscape()).toBe(true);
+    vi.useRealTimers();
+    await tick();
+    expect(values(previous)).toEqual(["until-found", "authored"]);
   });
 });

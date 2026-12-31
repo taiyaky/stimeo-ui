@@ -14,6 +14,8 @@
  * folded into the writes.
  */
 
+import type { HeldTarget } from "./held_target";
+
 /** How a widget's generated fields identify themselves to the form. */
 export interface GeneratedFieldOptions {
   /** The `name` every generated input submits under. */
@@ -84,6 +86,51 @@ export function writeFields(
 }
 
 /**
+ * Mirrors one value into the field of a singular target, and into every earlier field the
+ * widget still holds, which submits the same value until it leaves.
+ *
+ * @param write - Writes one field and says whether its value moved.
+ * @returns The field in use when its value moved, for {@link commitField}, else `null`.
+ *
+ * @example
+ * ```ts
+ * const field = mirrorValue(this.#fields, String(value));
+ * if (field && userDriven) commitField(field);
+ * ```
+ */
+export function mirrorValue(
+  fields: HeldTarget<HTMLInputElement>,
+  value: string,
+  write: (field: HTMLInputElement, value: string) => boolean = writeField,
+): HTMLInputElement | null {
+  let moved: HTMLInputElement | null = null;
+  fields.show((field, isCurrent) => {
+    if (write(field, value) && isCurrent) moved = field;
+  });
+  return moved;
+}
+
+/**
+ * Mirrors a set of values into the container of a singular target. An earlier container the
+ * widget still holds is emptied, so the set is submitted once.
+ *
+ * @param write - Writes one container and says whether its submitted set moved.
+ * @returns The container in use when its set moved, for {@link commitField}, else `null`.
+ */
+export function mirrorValues(
+  containers: HeldTarget,
+  values: readonly string[],
+  options: GeneratedFieldOptions,
+  write: typeof writeFields = writeFields,
+): HTMLElement | null {
+  let moved: HTMLElement | null = null;
+  containers.show((container, isCurrent) => {
+    if (write(container, isCurrent ? values : [], options) && isCurrent) moved = container;
+  });
+  return moved;
+}
+
+/**
  * Reports a committed value from `target` the way a native form control does:
  * one bubbling, non-cancelable `change`.
  *
@@ -91,10 +138,9 @@ export function writeFields(
  * validation re-checks, auto-submit — and a mirror refreshed by a morph or a
  * repair is not something the user submitted.
  *
- * `target` is the element that carries the value: the hidden field for a single
- * mirrored value, the container for a generated set (whose own inputs are
- * replaced on every write), or a widget's own native control where that is what
- * the form reads.
+ * `target` is the element that carries the value: the hidden field for a single mirrored value, the
+ * container for a generated set (whose inputs are retained while they already match the submitted
+ * set), or a widget's own native control where that is what the form reads.
  */
 export function commitField(target: HTMLElement): void {
   target.dispatchEvent(new Event("change", { bubbles: true }));

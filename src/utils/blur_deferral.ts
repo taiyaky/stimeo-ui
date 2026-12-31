@@ -1,12 +1,12 @@
 /**
  * Shared bookkeeping for updates that must wait until an element loses focus.
  *
- * A control that becomes redundant while the user is standing on it cannot be
- * removed from the page immediately: hiding a focused element (or turning it
- * into a native `disabled` one) drops focus to `<body>`, stranding a keyboard
- * user mid-widget. Every affected controller handles it the same way — keep the
- * element reachable, hold the destructive update, listen for `blur`, and apply
- * it then.
+ * A control that stays on the page but cannot be used for now, such as a step button at
+ * its bound, cannot turn into a native `disabled` one while the user is standing on it:
+ * that drops focus to `<body>`, stranding a keyboard user mid-widget. Every affected
+ * controller handles it the same way — keep the element reachable, hold the update,
+ * listen for `blur`, and apply it then. A control that goes away is another case: its
+ * focus moves on before it hides (`retreatFocus`).
  *
  * {@link BlurDeferral} owns *only* the registry part of that: which elements are
  * currently holding an update back, attaching and detaching the `blur` listener,
@@ -32,13 +32,13 @@
  *   if (this.#connected) this.#evaluate();
  * });
  *
- * #hide(trigger: HTMLElement) {
+ * #disable(trigger: HTMLButtonElement) {
  *   if (document.activeElement === trigger) {
- *     this.#deferred.deferOnly(trigger); // stays visible until blur
+ *     this.#deferred.deferOnly(trigger); // stays reachable until blur
  *     return;
  *   }
  *   this.#deferred.releaseAll();
- *   trigger.hidden = true;
+ *   trigger.disabled = true;
  * }
  *
  * disconnect() {

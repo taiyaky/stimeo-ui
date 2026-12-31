@@ -1,8 +1,8 @@
 <%# Markup for the password-strength demo.
     The controller scores the field with a lightweight zero-dependency heuristic and
-    drives the meter (aria-valuenow), the data-strength token, the 0–1 fill on the
-    --stimeo--password-strength custom property, and the visible readout — all on the
-    keystroke that caused them. The input sits inside the controller so its data-action
+    updates the meter's numeric value and localized description, the data-strength token,
+    the 0–1 fill on the --stimeo--password-strength custom property, and the visible readout
+    on each keystroke. The input sits inside the controller so its data-action
     input->...#evaluate binds directly. Level labels are localized via the levels value;
     demo.css colors the bar by the locale-independent data-strength band, so the look
     never depends on the (translated) label text.

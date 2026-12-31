@@ -2,7 +2,11 @@ import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
-import { commitField, writeField } from "../utils/field_mirror";
+import { isHandedOver } from "../utils/element_morphs";
+import { commitField, mirrorValue } from "../utils/field_mirror";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
+import { ItemFocus } from "../utils/item_focus";
 import { isRtl } from "../utils/logical_scroll";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
@@ -63,7 +67,9 @@ import { targetSelector } from "../utils/target_selector";
  * The `value` Value is the page's request. The rating shown is that request
  * normalized to the live scale, and normalizing never writes the Value back: a
  * value clamped by a shorter scale or by `clearable` comes back once the scale
- * or `clearable` allows it again. A value the user sets is written into it.
+ * or `clearable` allows it again. A value the user sets is written into it. The
+ * rating is a form value, so a Turbo morph of the element shows the server's; the
+ * symbol that has focus keeps it where the server renders the same `id` for it.
  *
  * `stimeo--rating:change` is reserved for a user operation that changes the
  * committed value. Once connected, any other move of the rating shown — a
@@ -92,42 +98,54 @@ export class RatingController extends Controller<HTMLElement> {
   static events = ["change", "reconcile"] as const;
 
   declare readonly symbolTargets: HTMLElement[];
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly hasFieldTarget: boolean;
+  declare readonly fieldTargets: HTMLInputElement[];
   declare valueValue: number;
   declare clearableValue: boolean;
   declare readonlyValue: boolean;
 
+  /** The form field that submits the value, and the earlier ones still held. */
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
   /** Borrows selection and Tab stops until a symbol leaves the target scope. */
-  readonly #checked = new AttributeLease<HTMLElement>("aria-checked", this.identifier);
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
-  readonly #managedSymbols = new Set<HTMLElement>();
-  readonly #roving = new RovingTabindex(
+  readonly #checked = new AttributeLease<HTMLElement>("aria-checked", this);
+  /** Held through a morph, which would take the focus with the `tabindex` of a symbol. */
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
+  /** The scale, in document order. */
+  readonly #symbols = new HeldTargets(
+    this,
+    "symbol",
     () => this.symbolTargets,
+    (symbol) => this.#releaseSymbol(symbol),
+  );
+  readonly #roving = new RovingTabindex(
+    () => [...this.#symbols.all],
     (symbol, tabindex) => this.#tabindex.write(symbol, String(tabindex)),
   );
-  readonly #rootRole = new AttributeLease<HTMLElement>("role", this.identifier);
-  readonly #symbolRole = new AttributeLease<HTMLElement>("role", this.identifier);
-  readonly #symbolAriaHidden = new AttributeLease<HTMLElement>("aria-hidden", this.identifier);
+  readonly #rootRole = new AttributeLease<HTMLElement>("role", this);
+  readonly #symbolRole = new AttributeLease<HTMLElement>("role", this);
+  readonly #symbolAriaHidden = new AttributeLease<HTMLElement>("aria-hidden", this);
   readonly #rootTabindex = new TabindexLoan("-1", this.identifier);
-  readonly #repaint = new MorphRenderWatcher(() => this.#reconcileScale());
-  #connected = false;
+  readonly #repaint = new MorphRenderWatcher(() => this.#reconcileScale(), { acrossMoves: true });
+  /** Where the focus goes from a symbol that a morph takes: it is on the rating shown. */
+  readonly #symbolFocus = new ItemFocus(() => this.symbolTargets, { isAtStop: true });
   #rescuedFocus = false;
 
   /** The rating shown last, which the next move is measured from. */
   #shown = 0;
 
-  /** Reflects declarative state without announcing an initial user change. */
+  /**
+   * Reflects declarative state without announcing an initial user change. As a morph moves
+   * the scale, that is left to the pass it resumes.
+   */
   override connect(): void {
-    const current = new Set(this.symbolTargets);
-    for (const symbol of this.#managedSymbols) {
-      if (!current.has(symbol)) this.#releaseSymbol(symbol);
-    }
+    this.#fields.connect();
+    this.#symbols.connect();
     this.#rootTabindex.reclaim(this.element);
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    this.#symbolFocus.observe(this.element);
+    if (isResuming) return;
     this.#shown = this.#normalize(this.#safeValue);
     this.#apply(this.#shown, { focus: false });
-    this.#connected = true;
   }
 
   /**
@@ -135,37 +153,32 @@ export class RatingController extends Controller<HTMLElement> {
    * Symbol `aria-checked` and `tabindex` stay leased until those targets leave the scope.
    */
   override disconnect(): void {
-    this.#connected = false;
     this.#repaint.disconnect();
+    this.#symbolFocus.disconnect();
     this.#releaseReadonly();
   }
 
-  /** Removes a runtime-added symbol's authored Tab stop before the batch repaint. */
-  symbolTargetConnected(symbol: HTMLElement): void {
-    if (this.#connected === false) return;
-    if (!this.#managedSymbols.has(symbol)) {
-      this.#managedSymbols.add(symbol);
-      this.#tabindex.write(symbol, "-1");
-    }
+  /** Repaints the scale for a symbol added at runtime. */
+  symbolTargetConnected(): void {
     this.#repaint.schedule();
   }
 
   /** Returns departed symbols while preserving targets moved within the same scope. */
   symbolTargetDisconnected(symbol: HTMLElement): void {
-    if (!this.scope.containsElement(symbol) || !this.symbolTargets.includes(symbol)) {
-      this.#releaseSymbol(symbol);
-    }
+    this.#symbols.depart(symbol);
     this.#repaint.schedule();
   }
 
-  /** Gives back borrowed semantics and drops the symbol's output-only fill marker. */
+  /**
+   * Gives back borrowed semantics and drops the symbol's output-only fill marker, which is the next
+   * controller's on a symbol that went over to one.
+   */
   #releaseSymbol(symbol: HTMLElement): void {
-    this.#managedSymbols.delete(symbol);
     this.#checked.return(symbol);
     this.#tabindex.return(symbol);
     this.#symbolRole.return(symbol);
     this.#symbolAriaHidden.return(symbol);
-    symbol.removeAttribute("data-rating-hover");
+    if (!isHandedOver(this, symbol)) symbol.removeAttribute("data-rating-hover");
   }
 
   /** Reflects into a hidden field added or replaced after connection. */
@@ -174,7 +187,8 @@ export class RatingController extends Controller<HTMLElement> {
   }
 
   /** Reconciles after a hidden field is removed or replaced. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     this.#repaint.schedule();
   }
 
@@ -198,12 +212,11 @@ export class RatingController extends Controller<HTMLElement> {
     if (this.readonlyValue) return;
     const { event, host, origin, reason } = actionSource(source);
     const symbol = host?.closest<HTMLElement>(targetSelector(this.identifier, "symbol"));
-    if (!symbol || !this.symbolTargets.includes(symbol)) return;
+    const ordinal = this.#symbolOrdinal(symbol);
+    if (ordinal === null) return;
     if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
       return;
     const moveFocus = event !== null || this.element.contains(document.activeElement);
-    const ordinal = this.#symbolOrdinal(symbol);
-    if (ordinal === null) return;
     const current = this.#normalize(this.#safeValue);
     this.#commit(
       this.clearableValue && ordinal === current ? 0 : ordinal,
@@ -219,11 +232,11 @@ export class RatingController extends Controller<HTMLElement> {
     if (this.readonlyValue) return;
     const { host, origin } = actionSource(source);
     const symbol = host?.closest<HTMLElement>(targetSelector(this.identifier, "symbol"));
-    if (!symbol || !this.symbolTargets.includes(symbol)) return;
+    const ordinal = this.#symbolOrdinal(symbol);
+    if (ordinal === null) return;
     if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
       return;
-    const ordinal = this.#symbolOrdinal(symbol);
-    if (ordinal !== null) this.#setFillRange(ordinal);
+    this.#setFillRange(ordinal);
   }
 
   /** Restores the fill range after hover or focus leaves a symbol. */
@@ -256,7 +269,7 @@ export class RatingController extends Controller<HTMLElement> {
         next = this.#minValue;
         break;
       case "End":
-        next = this.symbolTargets.length;
+        next = this.#symbols.all.length;
         break;
       case " ":
       case "Enter":
@@ -321,13 +334,11 @@ export class RatingController extends Controller<HTMLElement> {
   /** Synchronizes ARIA, roving focus, form state, and the visual fill hook. */
   #apply(value: number, { focus }: { focus: boolean }): HTMLInputElement | null {
     const move = this.#move;
-    this.symbolTargets.forEach((symbol, index) => {
-      this.#managedSymbols.add(symbol);
+    this.#symbols.all.forEach((symbol, index) => {
       this.#checked.write(symbol, value > 0 && index + 1 === value ? "true" : "false");
     });
 
-    const field = this.hasFieldTarget ? this.fieldTarget : null;
-    const moved = field && writeField(field, String(value));
+    const field = mirrorValue(this.#fields, String(value));
     this.#setFillRange(value);
     if (this.readonlyValue) {
       this.#applyReadonly();
@@ -337,12 +348,12 @@ export class RatingController extends Controller<HTMLElement> {
     }
 
     if (this.#moves.isLatest(move)) this.#setFillRange(value);
-    return moved ? field : null;
+    return field;
   }
 
   /** Marks the first `range` symbols with the consumer-owned fill hook. */
   #setFillRange(range: number): void {
-    this.symbolTargets.forEach((symbol, index) => {
+    this.#symbols.all.forEach((symbol, index) => {
       symbol.toggleAttribute("data-rating-hover", range > 0 && index < range);
     });
   }
@@ -350,22 +361,25 @@ export class RatingController extends Controller<HTMLElement> {
   /**
    * Temporarily turns the radiogroup into a non-interactive image snapshot.
    *
-   * Each lease is returned before it is taken again, so a value the consumer
-   * wrote while readonly becomes the value the lease restores on release. A
-   * return restores the authored value while the controller's write remains,
-   * and preserves a different value the consumer wrote.
+   * A value the consumer wrote while readonly becomes the value the lease
+   * restores on release.
    */
   #applyReadonly(): void {
     const move = this.#move;
     this.#rescueFocus();
     if (!this.#moves.isLatest(move)) return;
-    this.#rootRole.return(this.element);
-    this.#rootRole.write(this.element, "img");
-    for (const symbol of this.symbolTargets) {
-      this.#symbolRole.return(symbol);
-      this.#symbolRole.write(symbol, null);
-      this.#symbolAriaHidden.return(symbol);
-      this.#symbolAriaHidden.write(symbol, "true");
+    const borrow = (
+      lease: AttributeLease<HTMLElement>,
+      element: HTMLElement,
+      is: string | null,
+    ) => {
+      lease.adopt(element, { ifChanged: true });
+      lease.write(element, is);
+    };
+    borrow(this.#rootRole, this.element, "img");
+    for (const symbol of this.#symbols.all) {
+      borrow(this.#symbolRole, symbol, null);
+      borrow(this.#symbolAriaHidden, symbol, "true");
     }
     this.#roving.setActive(-1);
   }
@@ -398,7 +412,7 @@ export class RatingController extends Controller<HTMLElement> {
     const returning = this.#rescuedFocus && document.activeElement === this.element;
     this.#rescuedFocus = false;
     this.#rootRole.return(this.element);
-    for (const symbol of this.symbolTargets) {
+    for (const symbol of this.#symbols.all) {
       this.#symbolRole.return(symbol);
       this.#symbolAriaHidden.return(symbol);
     }
@@ -410,7 +424,7 @@ export class RatingController extends Controller<HTMLElement> {
 
   /** Normalizes a finite value to an integer ordinal in the live DOM range. */
   #normalize(raw: number): number {
-    const maximum = this.symbolTargets.length;
+    const maximum = this.#symbols.all.length;
     const ordinal = Math.round(raw);
     return Math.min(maximum, Math.max(this.#minValue, ordinal));
   }
@@ -420,10 +434,9 @@ export class RatingController extends Controller<HTMLElement> {
     return this.clearableValue ? 0 : 1;
   }
 
-  /** Returns a target's 1-based position, or null when the action host is invalid. */
-  #symbolOrdinal(target: EventTarget | null): number | null {
-    const targets: readonly (EventTarget | null)[] = this.symbolTargets;
-    const index = targets.indexOf(target);
+  /** Returns a symbol's 1-based position, or null for anything that is no symbol of this scale. */
+  #symbolOrdinal(target: EventTarget | null | undefined): number | null {
+    const index = this.#symbols.all.indexOf(target as HTMLElement);
     return index < 0 ? null : index + 1;
   }
   /** Current `value` declaration resolved against its numeric contract. */

@@ -1,13 +1,15 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AlertDialogController } from "../src/controllers/alert_dialog_controller";
+import { retreatFocus } from "../src/utils/retreat_focus";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { byId } from "./helpers/dom";
 import { press as pressKey, typeKey } from "./helpers/keyboard";
 import { expectUpperModalOnTop, openUpperModal, TARGET_SWAPS } from "./helpers/modal_stack";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import * as gap from "./helpers/target_gap";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
  * Behavioral tests for {@link AlertDialogController}: the APG alert-dialog
@@ -157,7 +159,7 @@ describe("AlertDialogController", () => {
     expect(background.inert).toBe(false);
   });
 
-  it("restores scroll and background when disconnected while open", () => {
+  it("restores scroll and background when disconnected while open", async () => {
     const background = document.getElementById("background") as HTMLElement;
     const root = document.querySelector("[data-controller='stimeo--alert-dialog']") as HTMLElement;
     trigger().click();
@@ -167,6 +169,7 @@ describe("AlertDialogController", () => {
       "stimeo--alert-dialog",
     );
     controller?.disconnect();
+    await flushMicrotasks();
     expect(document.body.style.overflow).toBe("");
     expect(background.inert).toBe(false);
   });
@@ -183,7 +186,6 @@ describe("AlertDialogController", () => {
     trigger().click();
     const phrases = await captureSpeech({ container: dialog(), steps: 4 });
     expect(phrases).toEqual([
-      "alertdialog, Delete this item?, This cannot be undone., modal",
       "alertdialog, Delete this item?, This cannot be undone., modal",
       "heading, Delete this item?, level 2",
       "paragraph",
@@ -253,6 +255,115 @@ describe("AlertDialogController", () => {
     expect(document.activeElement).toBe(trigger());
   });
 
+  describe("the one decision of each opening", () => {
+    let decisions: string[];
+
+    /** The dialog's place, which goes the way a component takes its content away. */
+    const place = () => byId("place");
+    const leave = () => {
+      retreatFocus(place(), []);
+      place().hidden = true;
+    };
+    /** Each way to a decision, with what it reports. */
+    const ROUTES: [string, string, () => unknown][] = [
+      ["the cancel button", "cancel user", () => byId("cancel").click()],
+      ["Escape", "cancel escape", () => typeKey(document, "Escape")],
+      ["the confirm button", "confirm", () => byId("confirm").click()],
+      ["the place that holds it", "cancel container", leave],
+    ];
+    /** Runs `act` in each decision event, which arrives while the dialog is on screen. */
+    const onDecision = (act: () => unknown) => {
+      for (const type of ["confirm", "cancel"]) {
+        root().addEventListener(`stimeo--alert-dialog:${type}`, (event) => {
+          const { reason } = (event as CustomEvent<{ reason?: string }>).detail;
+          decisions.push([type, reason].filter(Boolean).join(" "));
+          expect(dialog().hidden).toBe(false);
+          act();
+        });
+      }
+    };
+    /** Expects the dialog hidden and the page free of its trap, as one state. */
+    const expectClosed = () => {
+      expect(dialog().hidden).toBe(true);
+      expect(byId("background").inert).toBe(false);
+      expect(document.body.style.overflow).toBe("");
+    };
+
+    beforeEach(async () => {
+      decisions = [];
+      root().insertAdjacentHTML("beforebegin", '<section id="place"></section>');
+      place().append(root());
+      place().insertAdjacentHTML("afterend", '<button id="outside">Outside</button>');
+      await tick();
+      trigger().focus();
+      trigger().click();
+    });
+
+    it.each(ROUTES)("stands when a listener takes the place away: %s", (_, decision, decide) => {
+      onDecision(leave);
+
+      decide();
+
+      expect(decisions).toEqual([decision]);
+      expectClosed();
+      expect(document.activeElement).toBe(byId("outside"));
+    });
+
+    it.each(ROUTES)("stands when a listener decides again: %s", (_, decision, decide) => {
+      onDecision(() => {
+        controller().cancel();
+        controller().confirm();
+        typeKey(document, "Escape");
+      });
+
+      decide();
+
+      expect(decisions).toEqual([decision]);
+      expectClosed();
+    });
+
+    it.each(ROUTES)("closes when a listener asks for it again: %s", (name, decision, decide) => {
+      onDecision(() => controller().open());
+
+      decide();
+
+      expect(decisions).toEqual([decision]);
+      expectClosed();
+
+      place().hidden = false;
+      controller().open();
+      expect(dialog().hidden).toBe(false);
+      expect(byId("background").inert).toBe(true);
+      byId("confirm").click();
+      expect(decisions, name).toEqual([decision, "confirm"]);
+    });
+
+    it("opens again for a listener that asks once the event is over", async () => {
+      onDecision(() => queueMicrotask(() => controller().open()));
+
+      byId("confirm").click();
+      expectClosed();
+      await flushMicrotasks();
+
+      expect(decisions).toEqual(["confirm"]);
+      expect(dialog().hidden).toBe(false);
+      expect(byId("background").inert).toBe(true);
+    });
+
+    it.each(ROUTES)("closes a dialog a listener puts in its place: %s", async (_, __, decide) => {
+      const original = dialog();
+      const successor = original.cloneNode(true) as HTMLElement;
+      onDecision(() => original.replaceWith(successor));
+
+      decide();
+      await tick();
+
+      expect(decisions).toHaveLength(1);
+      expect(successor.hidden).toBe(true);
+      expectClosed();
+    });
+  });
+
   // --- Other markup shapes ---
 
   describe("other markup shapes", () => {
@@ -291,6 +402,23 @@ describe("AlertDialogController", () => {
       controller().open();
 
       expect(document.activeElement).toBe(document.getElementById("cancel"));
+    });
+
+    it("focuses the first focusable when the initialFocus target has just been removed", async () => {
+      await remount(`
+        <div data-controller="stimeo--alert-dialog">
+          <div data-stimeo--alert-dialog-target="dialog" role="alertdialog"
+               aria-modal="true" aria-label="Delete this item?" hidden>
+            <button id="confirm" data-action="stimeo--alert-dialog#confirm">Delete</button>
+            <button id="cancel" data-stimeo--alert-dialog-target="initialFocus"
+                    data-action="stimeo--alert-dialog#cancel">Cancel</button>
+          </div>
+        </div>`);
+
+      document.getElementById("cancel")?.remove();
+      controller().open();
+
+      expect(document.activeElement).toBe(document.getElementById("confirm"));
     });
 
     it("closes without a trigger when nothing was focused before opening", async () => {
@@ -616,6 +744,24 @@ describe("AlertDialogController", () => {
       expect(departed.getAttribute("hidden")).toBe("until-found");
     });
 
+    it("holds the page around the place its element moves to while open", async () => {
+      root().insertAdjacentHTML(
+        "beforebegin",
+        '<section id="next"><button id="near">Near</button></section>',
+      );
+      trigger().focus();
+      controller().open();
+      expect(byId("next").inert).toBe(true);
+
+      byId("next").append(root());
+      await tick();
+
+      expect(dialog().hidden).toBe(false);
+      expect(dialog().closest("[inert]")).toBeNull();
+      expect(byId("near").inert).toBe(true);
+      expect(dialog().contains(document.activeElement)).toBe(true);
+    });
+
     it("keeps the open state on a dialog that moves within the element", async () => {
       controller().open();
       const moving = dialog();
@@ -627,4 +773,20 @@ describe("AlertDialogController", () => {
       expect(document.body.style.overflow).toBe("hidden");
     });
   });
+});
+
+/** What AlertDialogController writes, or reads, while the token of one of its targets is briefly away. */
+describe("AlertDialogController with a target that is briefly not one", () => {
+  const open = (controller: gap.Actions) => void controller.open?.();
+  const cancel = (controller: gap.Actions) => void controller.cancel?.();
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "alert-dialog",
+      AlertDialogController,
+      gap.modal("dialog", "alertdialog", "initialFocus"),
+      "",
+      { trigger: gap.read(open, cancel), initialFocus: gap.read(open, cancel) },
+    ),
+  ]);
 });

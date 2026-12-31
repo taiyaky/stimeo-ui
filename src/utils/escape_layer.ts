@@ -20,9 +20,16 @@
  * `event.defaultPrevented`, so an element-level widget handler that consumes
  * Escape first (an editor cancelling its edit, a combobox closing its list)
  * always wins over every registered layer — the deepest handler resolves the
- * press. A keydown that is part of an IME composition (`event.isComposing`)
- * cancels the composition, never a layer, and is ignored here for every layer
- * at once.
+ * press. A handler whose element can hold a layer (a toast, a notice) is not always
+ * the deepest, and asks {@link holdsEscapeLayer} first. A keydown that is part of
+ * an IME composition (`event.isComposing`) cancels the composition, never a layer,
+ * and is ignored here for every layer at once.
+ *
+ * One physical press dismisses at most one layer. A key held down repeats its
+ * keydown (`event.repeat`), and by then the stack beneath has a new owner: the
+ * owner of a repeat consumes it, which keeps it from the browser's own Escape, and
+ * is not dismissed. The same holds for a layer opened while the key was already
+ * down. A repeat no layer claims is left alone.
  *
  * A WeakMap keeps documents collectible; the listener is installed only while
  * a document's stack is non-empty, and controller lifecycle hooks guarantee
@@ -31,15 +38,16 @@
  * files share one stack and one listener.
  */
 
+import { flatTreeContains } from "./focus_candidate";
 import { sharedRegistry } from "./shared_registry";
 
 /** Behavior a layer registers when it activates. */
 export interface EscapeLayerOptions {
   /**
    * Dismisses the layer. Called by the shared resolver when this layer owns a
-   * press; the resolver has already consumed the event (`preventDefault()`),
-   * so the callback only needs to close and place focus per the widget's
-   * contract.
+   * press, once per physical press; the resolver has already consumed the event
+   * (`preventDefault()`), so the callback only needs to close and place focus per
+   * the widget's contract.
    */
   onDismiss: () => void;
   /**
@@ -49,18 +57,55 @@ export interface EscapeLayerOptions {
    * it means the layer always claims while active.
    */
   claims?: () => boolean;
+  /**
+   * The elements the layer belongs to: its component, or the container of a modal. One of
+   * them inside a place puts the layer inside that place (see {@link holdsEscapeLayer}), and
+   * focus that something inside one of them gives up stays in it (`retreatFocus`).
+   */
+  regions: () => readonly (Element | null)[];
 }
 
 /** An active layer on its document's stack: what the resolver reads, from any copy. */
 interface LayerEntry {
   readonly onDismiss: () => void;
   readonly claims: (() => boolean) | null;
+  /** Absent from the entry of a copy that keeps none: that layer is inside no place. */
+  readonly regions?: () => readonly (Element | null)[];
 }
 
 /** A document's stack plus the one shared listener bound to it. */
 interface EscapeLayerRegistry {
   readonly stack: LayerEntry[];
   readonly onKeydown: (event: KeyboardEvent) => void;
+}
+
+const registries = sharedRegistry(
+  "stimeo-ui.escape-layer.registry.v1",
+  () => new WeakMap<Document, EscapeLayerRegistry>(),
+);
+
+/** Whether `layer` would take a press made now, were it the topmost one. */
+const claimsPress = (layer: LayerEntry): boolean => !layer.claims || layer.claims();
+
+/**
+ * Whether a layer inside `place` claims a press made now. A component that answers Escape on
+ * its own element, and goes with everything in it, hears the press before the shared listener
+ * does: while this holds it leaves the press alone, so the layer closes and the component
+ * stays for the next press. A layer inside that declines, such as a menu focus has left,
+ * does not hold the press back.
+ */
+export function holdsEscapeLayer(place: Element): boolean {
+  const stack = registries.get(place.ownerDocument)?.stack ?? [];
+  return stack.some(
+    (layer) =>
+      layer.regions?.().some((region) => flatTreeContains(place, region)) && claimsPress(layer),
+  );
+}
+
+/** The elements the open layers of `ownerDocument` belong to. */
+export function openLayerRegions(ownerDocument: Document): Set<Element | null> {
+  const stack = registries.get(ownerDocument)?.stack ?? [];
+  return new Set(stack.flatMap((layer) => layer.regions?.() ?? []));
 }
 
 /**
@@ -80,11 +125,6 @@ export function claimsWhileFocusWithin(element: Element): () => boolean {
 }
 
 export class EscapeLayer {
-  static readonly #registries = sharedRegistry(
-    "stimeo-ui.escape-layer.registry.v1",
-    () => new WeakMap<Document, EscapeLayerRegistry>(),
-  );
-
   /** The document and the entry of this layer while it is active. */
   #active: { readonly document: Document; readonly entry: LayerEntry } | null = null;
 
@@ -94,12 +134,13 @@ export class EscapeLayer {
    * Re-activating an already-active layer moves it to the top.
    */
   activate(ownerDocument: Document = document, options: EscapeLayerOptions): void {
-    const entry = { onDismiss: options.onDismiss, claims: options.claims ?? null };
+    const { onDismiss, claims = null, regions } = options;
+    const entry = { onDismiss, claims, regions };
     this.deactivate();
-    let registry = EscapeLayer.#registries.get(ownerDocument);
+    let registry = registries.get(ownerDocument);
     if (!registry) {
       registry = EscapeLayer.#createRegistry();
-      EscapeLayer.#registries.set(ownerDocument, registry);
+      registries.set(ownerDocument, registry);
       ownerDocument.addEventListener("keydown", registry.onKeydown);
     }
     registry.stack.push(entry);
@@ -114,16 +155,24 @@ export class EscapeLayer {
     const active = this.#active;
     if (!active) return;
 
-    const registry = EscapeLayer.#registries.get(active.document);
+    const registry = registries.get(active.document);
     if (registry) {
       const index = registry.stack.lastIndexOf(active.entry);
       if (index >= 0) registry.stack.splice(index, 1);
       if (registry.stack.length === 0) {
         active.document.removeEventListener("keydown", registry.onKeydown);
-        EscapeLayer.#registries.delete(active.document);
+        registries.delete(active.document);
       }
     }
     this.#active = null;
+  }
+
+  /**
+   * Whether this layer is on its document's Escape stack. {@link activate} moves a layer that is
+   * there to the top, so a component that only makes sure of its place asks this first.
+   */
+  get isActive(): boolean {
+    return this.#active !== null;
   }
 
   /**
@@ -134,7 +183,7 @@ export class EscapeLayer {
   get ownsEscape(): boolean {
     const active = this.#active;
     if (!active) return false;
-    const registry = EscapeLayer.#registries.get(active.document);
+    const registry = registries.get(active.document);
     if (!registry) return false;
     return EscapeLayer.#resolveOwner(registry.stack) === active.entry;
   }
@@ -148,7 +197,7 @@ export class EscapeLayer {
         const owner = EscapeLayer.#resolveOwner(registry.stack);
         if (!owner) return;
         event.preventDefault();
-        owner.onDismiss();
+        if (!event.repeat) owner.onDismiss();
       },
     };
     return registry;
@@ -158,9 +207,7 @@ export class EscapeLayer {
   static #resolveOwner(stack: readonly LayerEntry[]): LayerEntry | null {
     for (let index = stack.length - 1; index >= 0; index--) {
       const layer = stack[index];
-      if (!layer) continue;
-      if (layer.claims && !layer.claims()) continue;
-      return layer;
+      if (layer && claimsPress(layer)) return layer;
     }
     return null;
   }

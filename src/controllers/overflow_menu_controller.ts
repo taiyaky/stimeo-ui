@@ -2,6 +2,7 @@ import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
 import { ownerOf } from "../utils/event_owner";
 import { canTakeFocus } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
 import { LayoutObserver } from "../utils/layout_observer";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
@@ -109,7 +110,9 @@ interface MovableParent {
  * removed. If nothing overflows, the More wrapper (button *and* menu) is
  * `hidden`. The controller element carries
  * `data-overflowing` / `data-overflow-count`, and a `change` event fires on connect and
- * on later update or resize transitions; retained-element morphs report `reconcile`.
+ * on later update or resize transitions; retained-element morphs report `reconcile`. The
+ * connection of an element that a morph moved fires no `change`: what changed is reported as in
+ * place.
  *
  * `change` and `reconcile` dispatch `{ overflowCount, total }`.
  *
@@ -201,19 +204,15 @@ export class OverflowMenuController extends Controller<HTMLElement> {
   static actions = ["update"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly itemsTarget: HTMLElement;
   declare readonly itemsTargets: HTMLElement[];
-  declare readonly moreTarget: HTMLElement;
   declare readonly moreTargets: HTMLElement[];
-  declare readonly hasItemsTarget: boolean;
-  declare readonly hasMoreTarget: boolean;
 
   declare moreLabelValue: string;
   declare debounceValue: number;
 
   readonly #layout = new LayoutObserver(() => this.#scheduleUpdate());
   readonly #timers = new SafeTimeout();
-  readonly #moreHidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #moreHidden = new AttributeLease<HTMLElement>("hidden", this);
   /** The managed items in canonical (authored) order, rebuilt from the DOM each pass. */
   #items: HTMLElement[] = [];
   #index = new WeakMap<HTMLElement, number>();
@@ -241,6 +240,23 @@ export class OverflowMenuController extends Controller<HTMLElement> {
   #bar: HTMLElement | null = null;
   /** The More wrapper the last pass balanced, until it or the row is handed back. */
   #wrapper: HTMLElement | null = null;
+  /** The items row and the More wrapper a pass balances. */
+  readonly #rows = new HeldTarget(
+    this,
+    "items",
+    () => this.itemsTargets,
+    (bar) => {
+      if (bar === this.#bar) this.#release();
+    },
+  );
+  readonly #wrappers = new HeldTarget(
+    this,
+    "more",
+    () => this.moreTargets,
+    (more) => {
+      if (more === this.#wrapper) this.#release();
+    },
+  );
 
   /**
    * Whether `connect()` has run for this connection. Stimulus delivers Value
@@ -248,17 +264,22 @@ export class OverflowMenuController extends Controller<HTMLElement> {
    */
   #connected = false;
 
-  readonly #morphRender = new MorphRenderWatcher(() => this.#reconcile());
+  readonly #morphRender = new MorphRenderWatcher(() => this.#reconcile(), { acrossMoves: true });
 
   override connect(): void {
     this.#tabindex.reclaim(this.element);
+    const isResuming = this.#morphRender.isResuming(this.element);
     this.#morphRender.observe(this.element);
+    // As a morph moves the bar, the pass it resumes measures it and reports a count that moved.
+    if (!isResuming) this.#lastHidden = null;
     this.#connected = true;
-    if (!this.hasItemsTarget || !this.hasMoreTarget) return;
+    this.#rows.connect();
+    this.#wrappers.connect();
+    if (!this.#rows.current || !this.#wrappers.current) return;
 
     this.#layout.observe(this.element);
     this.#layout.observeViewport();
-    this.update();
+    if (!isResuming) this.update();
   }
 
   override disconnect(): void {
@@ -266,8 +287,7 @@ export class OverflowMenuController extends Controller<HTMLElement> {
     this.#connected = false;
     this.#layout.disconnect();
     this.#timers.clearAll();
-    if (this.element.isConnected) this.#restoreAll();
-    this.#lastHidden = null;
+    if (this.element.isConnected) this.#release();
   }
 
   /** Balances an items row that arrives after connect in front of the others. */
@@ -281,7 +301,7 @@ export class OverflowMenuController extends Controller<HTMLElement> {
    * balances the row that stays.
    */
   itemsTargetDisconnected(bar: HTMLElement): void {
-    if (bar === this.#bar && !this.itemsTargets.includes(bar)) this.#release();
+    this.#rows.depart(bar);
     this.#followTargets();
   }
 
@@ -295,10 +315,7 @@ export class OverflowMenuController extends Controller<HTMLElement> {
    * after `disconnect()` too, then balances the wrapper that stays.
    */
   moreTargetDisconnected(more: HTMLElement): void {
-    if (!this.scope.containsElement(more) || !this.moreTargets.includes(more)) {
-      if (more === this.#wrapper) this.#release();
-      this.#moreHidden.return(more);
-    }
+    this.#wrappers.depart(more);
     this.#followTargets();
   }
 
@@ -308,8 +325,8 @@ export class OverflowMenuController extends Controller<HTMLElement> {
    * measured and `change` is not dispatched here; the next pass measures the bar.
    */
   moreLabelValueChanged(): void {
-    if (!this.#connected || !this.hasItemsTarget || !this.hasMoreTarget) return;
-    this.#syncLabel();
+    const more = this.#wrappers.current;
+    if (this.#connected && more && this.#rows.current) this.#syncLabel(more);
   }
 
   /** Re-measures and rebalances items between the bar and the More menu. */
@@ -326,35 +343,37 @@ export class OverflowMenuController extends Controller<HTMLElement> {
 
   /** Rebalances the current item set and returns a changed published count. */
   #render(): { overflowCount: number; total: number } | null {
-    if (this.#restoring || !this.hasItemsTarget || !this.hasMoreTarget) return null;
+    if (this.#restoring) return null;
+    const bar = this.#rows.resolve();
+    const more = this.#wrappers.resolve();
+    if (!bar || !more) return null;
+    if (bar !== this.#bar || more !== this.#wrapper) this.#release();
     const pass = ++this.#pass;
-    this.#bar = this.itemsTarget;
-    this.#wrapper = this.moreTarget;
+    this.#bar = bar;
+    this.#wrapper = more;
     // The label is part of the More button's width, so it is in place before the
     // button is measured below.
-    this.#syncLabel();
-    this.#syncItems(this.itemsTarget, this.moreTarget);
+    this.#syncLabel(more);
+    this.#syncItems(bar, more);
 
     // Reveal More so its trigger is measurable, then refresh the widths of the items
     // currently in the bar (menu items keep their location-independent last value).
-    this.#moreHidden.write(this.moreTarget, null);
+    this.#moreHidden.write(more, null);
     // Server-rendered overflow arrives with items already in the menu, which is
     // hidden, so they measure zero and the budget would read as "everything fits".
     // Bring the set back to the bar once, unbanked, so the first balance works from
     // real widths taken in the context the items are actually laid out in — a
     // banked item can carry consumer styling of its own.
-    if (
-      this.#items.some((item) => item.parentElement !== this.itemsTarget && !this.#widths.has(item))
-    ) {
-      this.#removeBoundary(this.itemsTarget);
+    if (this.#items.some((item) => item.parentElement !== bar && !this.#widths.has(item))) {
+      this.#removeBoundary(bar);
       for (const item of this.#items) this.#unbank(item);
-      this.#reorder(this.itemsTarget, this.#items);
+      this.#reorder(bar, this.#items);
     }
     for (const item of this.#items) {
-      if (item.parentElement === this.itemsTarget) this.#widths.set(item, item.offsetWidth);
+      if (item.parentElement === bar) this.#widths.set(item, item.offsetWidth);
     }
-    const moreWidth = (this.#trigger(this.moreTarget) ?? this.moreTarget).offsetWidth;
-    const itemGap = this.#gap(this.itemsTarget); // between the items themselves
+    const moreWidth = (this.#trigger(more) ?? more).offsetWidth;
+    const itemGap = this.#gap(bar); // between the items themselves
     const barGap = this.#gap(this.element); // between the items row and the More button
 
     const widthOf = (el: HTMLElement): number => this.#widths.get(el) ?? el.offsetWidth;
@@ -388,8 +407,8 @@ export class OverflowMenuController extends Controller<HTMLElement> {
     const retreating =
       focused !== null &&
       hidden.has(focused) &&
-      focused.parentElement === this.itemsTarget && // i.e. *starting* to retreat
-      !this.#menuExpanded(this.moreTarget);
+      focused.parentElement === bar && // i.e. *starting* to retreat
+      !this.#menuExpanded(more);
     // The mirror image: the item holding focus is on its way *out* of an expanded
     // menu. Focus rides along with the node, but once it sits outside the More
     // wrapper the menu owns nothing that reaches it — the shared dismissal
@@ -399,14 +418,14 @@ export class OverflowMenuController extends Controller<HTMLElement> {
     const returning =
       focused !== null &&
       !hidden.has(focused) &&
-      focused.parentElement !== this.itemsTarget && // i.e. *leaving* the menu
-      this.#menuExpanded(this.moreTarget);
+      focused.parentElement !== bar && // i.e. *leaving* the menu
+      this.#menuExpanded(more);
 
     // A fully-banked snapshot retains an inert split point so a fresh controller can
     // tell prepend from append. Once a real item remains in the bar, its saved index is
     // the stronger anchor and the boundary must not participate in DOM reordering.
     if (hidden.size === 0 || hidden.size !== this.#items.length) {
-      this.#removeBoundary(this.itemsTarget);
+      this.#removeBoundary(bar);
     }
 
     // The menu pass runs first, so retreating items leave the bar before it is reordered
@@ -416,16 +435,16 @@ export class OverflowMenuController extends Controller<HTMLElement> {
       else this.#unbank(item);
     }
     this.#reorder(
-      this.#menuList(this.moreTarget),
+      this.#menuList(more),
       this.#items.filter((item) => hidden.has(item)),
     );
     this.#reorder(
-      this.itemsTarget,
+      bar,
       this.#items.filter((item) => !hidden.has(item)),
     );
 
-    if (retreating) (this.#trigger(this.moreTarget) ?? this.moreTarget).focus();
-    else if (active !== null && this.#lostFocus(active)) active.focus();
+    if (retreating) (this.#trigger(more) ?? more).focus();
+    else if (active !== null && this.#lostFocus(active)) active.focus({ preventScroll: true });
     if (pass !== this.#pass) return null;
 
     const count = hidden.size;
@@ -436,10 +455,9 @@ export class OverflowMenuController extends Controller<HTMLElement> {
       if (count > 0) item.setAttribute(this.#attr(INDEX), String(this.#indexOf(item)));
       else item.removeAttribute(this.#attr(INDEX));
     }
-    if (count > 0 && count === this.#items.length) this.#ensureBoundary();
+    if (count > 0 && count === this.#items.length) this.#ensureBoundary(bar);
     const inMore =
-      document.activeElement instanceof HTMLElement &&
-      this.moreTarget.contains(document.activeElement);
+      document.activeElement instanceof HTMLElement && more.contains(document.activeElement);
     if (count === 0 || returning) {
       // Either the wrapper is about to be hidden — collapse the menu so it cannot
       // reappear expanded without a gesture, and move focus out before it
@@ -448,11 +466,11 @@ export class OverflowMenuController extends Controller<HTMLElement> {
       // back focus the user is now holding on the returned item; `inMore` is false
       // in that case, so the rescue below stays out of the way. Items still banked
       // remain reachable by reopening from the trigger.
-      this.#closeMenu(this.moreTarget);
+      this.#closeMenu(more);
       if (inMore && pass === this.#pass) this.#rescueFocus();
       if (pass !== this.#pass) return null;
     }
-    this.#moreHidden.write(this.moreTarget, count === 0 ? "" : null);
+    this.#moreHidden.write(more, count === 0 ? "" : null);
     if (count > 0) this.element.setAttribute("data-overflowing", "true");
     else this.element.removeAttribute("data-overflowing");
     this.element.setAttribute("data-overflow-count", String(count));
@@ -614,11 +632,11 @@ export class OverflowMenuController extends Controller<HTMLElement> {
     return null;
   }
 
-  #ensureBoundary(): void {
-    if (this.#boundary(this.itemsTarget) !== null) return;
+  #ensureBoundary(bar: HTMLElement): void {
+    if (this.#boundary(bar) !== null) return;
     const boundary = document.createElement("template");
     boundary.setAttribute(this.#attr(BOUNDARY), "");
-    this.itemsTarget.appendChild(boundary);
+    bar.appendChild(boundary);
   }
 
   #removeBoundary(bar: HTMLElement): void {
@@ -640,10 +658,10 @@ export class OverflowMenuController extends Controller<HTMLElement> {
    * items again behind it.
    */
   #followTargets(): void {
+    const bar = this.#rows.resolve();
+    const wrapper = this.#wrappers.resolve();
     if (this.#restoring || this.#lastHidden === null) return;
-    const bar = this.hasItemsTarget ? this.itemsTarget : null;
-    const more = this.hasMoreTarget ? this.moreTarget : null;
-    if (bar === this.#bar && more === this.#wrapper) return;
+    if (bar === this.#bar && wrapper === this.#wrapper) return;
     this.#release();
     this.#morphRender.schedule();
   }
@@ -658,7 +676,7 @@ export class OverflowMenuController extends Controller<HTMLElement> {
   }
 
   /**
-   * Keeps the More trigger's text on `moreLabel` wherever that text is this
+   * Keeps the text of the trigger of the More wrapper `more` on `moreLabel` wherever that text is this
    * controller's to write: a bare trigger, or one still holding the label this
    * controller wrote and nothing else. An empty `moreLabel` hands such a trigger
    * back bare. A pass that finds the label already in place writes nothing, and a
@@ -666,8 +684,8 @@ export class OverflowMenuController extends Controller<HTMLElement> {
    *
    * @stimeoRenderRoot
    */
-  #syncLabel(): void {
-    const trigger = this.#trigger(this.moreTarget);
+  #syncLabel(more: HTMLElement): void {
+    const trigger = this.#trigger(more);
     if (trigger === null) return;
     const owned = this.#ownsLabel(trigger);
     if (!owned && !this.#isBareTrigger(trigger)) return;
@@ -800,12 +818,6 @@ export class OverflowMenuController extends Controller<HTMLElement> {
       this.element.contains(el) &&
       el.closest("[hidden]") === null
     );
-  }
-
-  /** Returns every item to the bar and removes all traces of this controller. */
-  #restoreAll(): void {
-    if (!this.hasItemsTarget || !this.hasMoreTarget) return;
-    this.#giveBack(this.itemsTarget, this.moreTarget);
   }
 
   /** Hands back the row and the wrapper the last pass balanced, when one did. */

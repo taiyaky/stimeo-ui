@@ -139,7 +139,7 @@ describe("CommandPaletteController", () => {
         for (const target of controller().optionTargets) target.dataset.disabled = "true";
       }
       armed = true;
-      if (action === "filter") type("no matching command");
+      if (action === "filter") type("new command");
       else controller().open();
       expect(deliveries).toBe(1);
       expect(controller().optionTargets).toContain(added);
@@ -190,6 +190,7 @@ describe("CommandPaletteController", () => {
     const added = document.createElement("li");
     added.id = "cmd-added";
     added.setAttribute("data-stimeo--command-palette-target", "option");
+    added.textContent = "Missing pages";
     option("cmd-new").parentElement?.append(added);
     controller().optionTargetConnected(added);
     await flushMicrotasks();
@@ -220,10 +221,11 @@ describe("CommandPaletteController", () => {
     "does not let an authored %s make an added option active",
     async (marker) => {
       typeKey(document, "k", hotkeyModifiers);
-      type("zzz");
+      type("late");
       expect(input().hasAttribute("aria-activedescendant")).toBe(false);
       const late = appendOption("cmd-late", { [marker]: "true" });
       await flushMicrotasks();
+      expect(late.hidden).toBe(false);
       expect(input().hasAttribute("aria-activedescendant")).toBe(false);
       expect(late.getAttribute("aria-selected")).toBe("false");
       expect(late.hasAttribute("data-active")).toBe(false);
@@ -1867,10 +1869,14 @@ describe("CommandPaletteController", () => {
     // A Turbo navigation can disconnect the controller while open; the modal side
     // effects (scroll lock, background inert) must be reverted on teardown.
     controller().disconnect();
+    await flushMicrotasks();
     expect(document.body.style.overflow).toBe("");
   });
 
-  it("keeps an open palette open, query included, when its element moves within the page", async () => {
+  it.each([
+    ["moves within the page", "hidden"],
+    ["comes back after a while", ""],
+  ])("keeps an open palette open, query included, when its element %s", async (_, overflow) => {
     typeKey(document, "k", hotkeyModifiers);
     await tick();
     type("pub");
@@ -1878,7 +1884,8 @@ describe("CommandPaletteController", () => {
     const instance = controller();
 
     instance.disconnect();
-    expect(document.body.style.overflow).toBe("");
+    if (!overflow) await flushMicrotasks();
+    expect(document.body.style.overflow).toBe(overflow);
     instance.connect();
 
     expect(dialog().hidden).toBe(false);
@@ -1886,7 +1893,7 @@ describe("CommandPaletteController", () => {
     expect(input().value).toBe("pub");
     expect(option("cmd-new").hidden).toBe(true);
     expect(input().getAttribute("aria-activedescendant")).toBe("cmd-publish");
-    // The modal side effects are taken again, so the palette still closes the usual way.
+    // The modal side effects are there, so the palette still closes the usual way.
     expect(document.body.style.overflow).toBe("hidden");
     expect(document.activeElement).toBe(input());
     dialog().dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -2288,6 +2295,23 @@ describe("CommandPaletteController", () => {
       expect(document.activeElement).toBe(successorInput(successor));
     });
 
+    it("opens the dialog a focus listener renders while the palette starts over", async () => {
+      trigger().focus();
+      controller().open();
+      const [successor, rendered] = [dialogCopy(), dialogCopy()];
+      successor.id = rendered.id = "next";
+      dialog().replaceWith(successor);
+      await flushMicrotasks();
+      // The dialog of another item closes the palette, which hands focus back to the opener.
+      trigger().addEventListener("focus", () => successor.replaceWith(rendered), { once: true });
+
+      controller().open();
+
+      expect(successor.isConnected).toBe(false);
+      expect(rendered.hidden).toBe(false);
+      expect(document.activeElement).toBe(successorInput(rendered));
+    });
+
     it("adopts an unobserved replacement before handling a navigation action", () => {
       controller().open();
       const successor = dialogCopy();
@@ -2301,15 +2325,20 @@ describe("CommandPaletteController", () => {
       expect(document.activeElement).toBe(successorInput(successor));
     });
 
-    it("leaves navigation unclaimed when only the dialog target marker is absent", () => {
+    it("navigates while the dialog target marker is away and leaves the keys once it is gone", async () => {
       const palette = controller();
       palette.open();
       dialog().removeAttribute("data-stimeo--command-palette-target");
-      const arrow = keyEvent("ArrowDown");
+      const during = keyEvent("ArrowDown");
+      palette.onKeydown(during);
+      const reached = input().getAttribute("aria-activedescendant");
+      await tick();
+      const after = keyEvent("ArrowDown");
+      palette.onKeydown(after);
 
-      palette.onKeydown(arrow);
-
-      expect(arrow.defaultPrevented).toBe(false);
+      expect(during.defaultPrevented).toBe(true);
+      expect(after.defaultPrevented).toBe(false);
+      expect(input().getAttribute("aria-activedescendant")).toBe(reached);
       expect(palette.openValue).toBe(true);
     });
 
@@ -2555,6 +2584,7 @@ describe("CommandPaletteController", () => {
       await tick();
       const instance = controller();
       instance.disconnect();
+      await flushMicrotasks();
       /**
        * Disconnect releases the modal side effects and preserves the open state.
        * The departing target leaves the visibility the page sets on the successor intact.

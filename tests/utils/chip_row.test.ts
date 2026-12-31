@@ -124,9 +124,11 @@ describe("ChipRow", () => {
     chipRow.buttons[0]?.click();
     expect(remove).toHaveBeenCalledExactlyOnceWith(1);
 
-    items()[1]?.remove();
-    expect(chipRow.focusAfterRemoval(1)).toBe(true);
+    expect(chipRow.focusBeside(1)).toBe(true);
+    expect(document.activeElement).toBe(chipRow.buttons[1]);
+    expect(chipRow.focusBeside(2)).toBe(true);
     expect(document.activeElement).toBe(chipRow.buttons[0]);
+    expect(chipRow.buttons.map((button) => button.tabIndex)).toEqual([0, -1]);
   });
 
   it("moves logically through the row and hands the end back to the input", () => {
@@ -262,7 +264,7 @@ describe("ChipRow", () => {
     expect(calls).toEqual(["chip-row", "consumer"]);
   });
 
-  it("seeds and re-homes the single Tab stop after removal", () => {
+  it("seeds and re-homes the single Tab stop ahead of a removal", () => {
     for (const button of buttons()) button.tabIndex = 0;
     chipRow.ensureTabStop();
     expect(buttons().map((button) => button.tabIndex)).toEqual([0, -1]);
@@ -271,12 +273,12 @@ describe("ChipRow", () => {
     chipRow.ensureTabStop();
     expect(buttons().map((button) => button.tabIndex)).toEqual([0, -1]);
 
-    items()[1]?.remove();
-    expect(chipRow.focusAfterRemoval(1)).toBe(true);
+    expect(chipRow.focusBeside(1)).toBe(true);
     expect(document.activeElement).toBe(buttons()[0]);
+    items()[1]?.remove();
 
-    items()[0]?.remove();
-    expect(chipRow.focusAfterRemoval(0)).toBe(false);
+    expect(chipRow.focusBeside(0)).toBe(false);
+    expect(document.activeElement).toBe(buttons()[0]);
   });
 
   it("preserves the first authored Tab stop when normalizing duplicates", () => {
@@ -343,6 +345,21 @@ describe("ChipRow", () => {
       }
     },
   );
+
+  it.each([
+    ["the first one alone is a Tab stop", [0, -1]],
+    ["every one is", [0, 0]],
+    ["none is", [-1, -1]],
+  ])("puts the Tab stop on the button the user is on where %s", (_, authored) => {
+    for (const [index, button] of buttons().entries()) button.tabIndex = authored[index] as number;
+    chipRow.ensureTabStop();
+    for (const [index, button] of buttons().entries()) button.tabIndex = authored[index] as number;
+    buttons()[1]?.focus();
+
+    chipRow.ensureTabStop();
+
+    expect(buttons().map((button) => button.tabIndex)).toEqual([-1, 0]);
+  });
 
   it("normalizes a positive tabindex when no button is the zero-tabindex stop", () => {
     const [first, second] = buttons() as [HTMLButtonElement, HTMLButtonElement];

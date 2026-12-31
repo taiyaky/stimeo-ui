@@ -1,12 +1,14 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce } from "../utils/announce";
-import { AttributeLease } from "../utils/attribute_lease";
+import { AttributeLease, leasedAuthorValue } from "../utils/attribute_lease";
 import { DetachGate } from "../utils/detach_gate";
 import { ListenerSet } from "../utils/listener_set";
+import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { OwnedText } from "../utils/owned_text";
 import { SafeTimeout } from "../utils/safe_timeout";
+import { dropCopiedBusy } from "../utils/turbo_busy";
 
 /** Native controls that can submit a form. */
 type SubmitControl = HTMLButtonElement | HTMLInputElement;
@@ -28,8 +30,16 @@ interface SubmissionSession {
   readonly controls: Set<SubmitControl>;
   timeoutId: number | null;
   labelWrite: LabelWrite | null;
-  idlePart: HTMLElement | null;
-  busyPart: HTMLElement | null;
+  /** The idle and busy parts of the submitter whose `hidden` it swapped. */
+  parts: ReadonlySet<HTMLElement>;
+  /** Whether its request is over and only the guard stays, until `finish` or the timeout. */
+  held: boolean;
+}
+
+/** What this controller reads from the detail of `turbo:submit-end`. */
+interface SubmitEndDetail {
+  fetchResponse?: { contentType?: string };
+  formSubmission?: { formElement?: HTMLFormElement };
 }
 
 /** Per-button override for the controller's default busy label. */
@@ -114,6 +124,14 @@ const SUBMITTER_MARK = "submitter";
  * with channel `text` for buttons and `value` for inputs. A connection with no
  * submission of its own restores the authored label only while the written label remains,
  * so a restored copy loses busy wording without overwriting a consumer's change.
+ * A Turbo morph preserves the leased attributes of a running submission on elements with a
+ * matching authored `id` or `data-value`. Every present key must match. Turbo's own writes to the
+ * form's `aria-busy` and the submitter's `disabled` can be replaced. After the morph the
+ * controller reapplies the form hooks, control state and submitter label to the current markup.
+ * It restores the server's values when the submission ends or a control leaves the form. A
+ * replacement submitter keeps its own label. Nothing is written while no submission runs.
+ * The end of a submission whose form has left the element or the page is read from the root
+ * element, where Turbo reports the latter, so a control elsewhere on the page is not left disabled.
  * `DetachGate` preserves an in-flight session across an in-page move. A
  * submission is never abandoned on `turbo:before-cache`, which Turbo also dispatches on
  * pages that stay (a promoted frame navigation, a state-less `popstate`, a refresh of a
@@ -159,14 +177,28 @@ export class SubmitOnceController extends Controller<HTMLElement> {
   readonly #timers = new SafeTimeout();
   readonly #gate = new DetachGate();
   readonly #listeners = new ListenerSet();
+  /** Held on the root element while a submission runs, across a disconnect that keeps it. */
+  readonly #pageListeners = new ListenerSet();
   readonly #sessions = new Map<HTMLFormElement, SubmissionSession>();
 
-  readonly #disabled = new AttributeLease<SubmitControl>("disabled", this.identifier);
-  readonly #controlBusy = new AttributeLease<SubmitControl>("aria-busy", this.identifier);
-  readonly #formBusy = new AttributeLease<HTMLFormElement>("aria-busy", this.identifier);
-  readonly #submitting = new AttributeLease<HTMLFormElement>("data-submitting", this.identifier);
-  readonly #ariaLabel = new AttributeLease<HTMLButtonElement>("aria-label", this.identifier);
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #disabled = new AttributeLease<SubmitControl>("disabled", this);
+  readonly #controlBusy = new AttributeLease<SubmitControl>("aria-busy", this);
+  readonly #formBusy = new AttributeLease<HTMLFormElement>("aria-busy", this);
+  readonly #submitting = new AttributeLease<HTMLFormElement>("data-submitting", this);
+  readonly #ariaLabel = new AttributeLease<SubmitControl>("aria-label", this);
+  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this);
+
+  /** The elements a morph rendered since the last pass over the running submissions. */
+  readonly #rendered = new Set<Element>();
+  readonly #morphPass = new MicrotaskCoalescer(() => {
+    for (const session of this.#sessions.values()) this.#renderAgain(session);
+    this.#rendered.clear();
+  });
+
+  readonly #onMorph = (event: Event): void => {
+    this.#rendered.add(event.target as Element);
+    this.#morphPass.schedule();
+  };
 
   readonly #onSubmitStart = (event: Event): void => {
     this.start(event);
@@ -176,18 +208,21 @@ export class SubmitOnceController extends Controller<HTMLElement> {
    * @stimeoRuntimeOnly `holdOnStreamSuccess` decides whether this Turbo completion releases its guard.
    */
   readonly #onSubmitEnd = (event: Event): void => {
-    const form = this.#eventForm(event);
+    const { fetchResponse, formSubmission } =
+      (event as CustomEvent<SubmitEndDetail | null>).detail ?? {};
+    const form = this.#eventForm(event) ?? formSubmission?.formElement ?? null;
     const success = this.#eventSuccess(event);
     const session = this.#sessionFor(form);
-    const response = (event as CustomEvent<{ fetchResponse?: { contentType?: string } }>).detail
-      ?.fetchResponse;
-    const mediaType = response?.contentType?.split(";", 1)[0]?.trim().toLowerCase();
+    const mediaType = fetchResponse?.contentType?.split(";", 1)[0]?.trim().toLowerCase();
     if (
       this.holdOnStreamSuccessValue &&
       success === true &&
       mediaType === "text/vnd.turbo-stream.html" &&
-      session
+      session?.form.isConnected
     ) {
+      session.held = true;
+      // Turbo has enabled the submitter, also where this session had disabled it.
+      if (session.submitter) this.#leaveControl(session, session.submitter);
       this.#syncControls(session);
       return;
     }
@@ -210,7 +245,19 @@ export class SubmitOnceController extends Controller<HTMLElement> {
     this.#listeners.add(this.element, "submit", this.#onNativeSubmit, { capture: true });
     this.#listeners.add(this.element, "turbo:submit-start", this.#onSubmitStart);
     this.#listeners.add(this.element, "turbo:submit-end", this.#onSubmitEnd);
+    this.#morphPass.activate();
     if (this.#sessions.size === 0) this.#releaseInherited();
+  }
+
+  /**
+   * Follows the page until the last submission is over. The root element reports the end of one
+   * whose form has left this element or the page, and the morphs of controls outside this element.
+   * It reports every other morph too, which a controller with nothing to guard has no use for.
+   */
+  #followPage(): void {
+    const root = this.element.ownerDocument.documentElement;
+    this.#pageListeners.add(root, "turbo:submit-end", this.#onSubmitEnd);
+    this.#pageListeners.add(root, "turbo:morph-element", this.#onMorph);
   }
 
   override disconnect(): void {
@@ -277,7 +324,7 @@ export class SubmitOnceController extends Controller<HTMLElement> {
         control.removeAttribute("aria-disabled");
       copied = true;
     }
-    if (copied && form.getAttribute("aria-busy") === "true") form.removeAttribute("aria-busy");
+    if (copied) dropCopiedBusy(form);
     return copied;
   }
 
@@ -317,15 +364,17 @@ export class SubmitOnceController extends Controller<HTMLElement> {
       controls: new Set(),
       timeoutId: null,
       labelWrite: null,
-      idlePart: null,
-      busyPart: null,
+      parts: new Set(),
+      held: false,
     };
     this.#sessions.set(form, session);
+    this.#followPage();
 
     submitter?.setAttribute(this.#submitterMark, "");
     this.#formBusy.write(form, "true");
     this.#submitting.write(form, "true");
     this.#syncControls(session, controls);
+    this.#enterParts(session);
     this.#enterLabel(session);
     this.dispatch("start", { detail: { form, submitter } });
 
@@ -366,8 +415,8 @@ export class SubmitOnceController extends Controller<HTMLElement> {
 
   /**
    * Stops an explicitly bound event while its owned form has an active submission.
-   * A document key binding on the form also covers focus falling to the body
-   * when the submit button is disabled. IME and inert forms keep their keys.
+   * A document key binding on the form also covers focus on the body or the
+   * enclosing modal itself. IME, inert forms and nested dialogs keep their keys.
    */
   preventWhileSubmitting(event: Event): void {
     const target = event.target;
@@ -377,9 +426,20 @@ export class SubmitOnceController extends Controller<HTMLElement> {
     const control = target.closest("button, input, select, textarea, fieldset, output, object");
     const associated =
       control && "form" in control && control.form instanceof HTMLFormElement ? control.form : null;
-    const form =
-      associated ??
-      (key && target === this.element.ownerDocument.body ? this.element : target.closest("form"));
+    let form: Element | null = associated ?? target.closest("form");
+    if (key) {
+      const dialogs = 'dialog, [role="dialog"], [role="alertdialog"]';
+      const dialog = target.closest(dialogs);
+      if (dialog && form && dialog !== form.closest(dialogs)) return;
+      if (
+        target === this.element.ownerDocument.body ||
+        (target === dialog &&
+          dialog === this.element.closest(dialogs) &&
+          dialog.matches('[aria-modal="true"], dialog:modal'))
+      ) {
+        form = this.element;
+      }
+    }
     if (!this.#sessionFor(form)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -402,6 +462,7 @@ export class SubmitOnceController extends Controller<HTMLElement> {
     const session = this.#sessionFor(form);
     if (!session) return;
     this.#sessions.delete(session.form);
+    if (this.#sessions.size === 0) this.#pageListeners.dispose();
     this.#returnSessionState(session);
 
     const detail =
@@ -413,40 +474,103 @@ export class SubmitOnceController extends Controller<HTMLElement> {
     if (reason !== "canceled") announce(this.announceReadyTextValue);
   }
 
+  /**
+   * Writes a running submission again on the elements a morph rendered. Any other keeps what
+   * the page changed on it itself. A control that submits another form by now, or none, is
+   * let go of, and so is a form that belongs to an instance the server put around it.
+   */
+  #renderAgain(session: SubmissionSession): void {
+    const { form, submitter } = session;
+    const controls = this.#submitControls(form);
+    for (const control of session.controls) {
+      if (!controls.includes(control)) this.#leaveControl(session, control);
+    }
+    if (!this.#ownsForm(form)) {
+      this.#returnMarks(session);
+      return;
+    }
+
+    if (this.#rendered.has(form)) {
+      this.#submitting.write(form, "true");
+      if (!session.held) this.#formBusy.write(form, "true");
+    }
+    this.#syncControls(session, controls);
+    if (!submitter) return;
+    const isRendered = this.#rendered.has(submitter);
+    // The text a morph brought is the author's, also where it repeats the busy label.
+    if (isRendered) session.labelWrite = null;
+    if (!controls.includes(submitter)) {
+      this.#leaveLabel(session);
+      return;
+    }
+    this.#enterParts(session);
+    if (isRendered) this.#enterLabel(session);
+  }
+
   /** Applies the busy state to every current native/explicit control exactly once. */
   #syncControls(session: SubmissionSession, controls = this.#submitControls(session.form)): void {
     for (const control of controls) this.#enterControl(session, control);
   }
 
-  /** Temporarily disables one enabled submit control while retaining authored state. */
+  /**
+   * Temporarily disables one submit control its author left enabled while retaining authored
+   * state, and one it had disabled before a morph rendered it.
+   */
   #enterControl(session: SubmissionSession, control: SubmitControl): void {
-    if (session.controls.has(control) || control.matches(":disabled")) return;
+    const entered = session.controls.has(control);
+    if (entered ? !this.#rendered.has(control) : this.#isUnavailable(control)) return;
     session.controls.add(control);
     this.#disabled.write(control, "");
     this.#controlBusy.write(control, "true");
   }
 
   /**
-   * Swaps only the triggering control's safe label channel.
+   * Whether `control` stays disabled without this submission: its author or Turbo wrote
+   * `disabled`, or a `<fieldset>` disables it. A `disabled` another controller put over the
+   * author's value, such as an add button's at its limit, can go while the submission runs.
+   */
+  #isUnavailable(control: SubmitControl): boolean {
+    return control.matches(":disabled") && leasedAuthorValue(control, "disabled") !== null;
+  }
+
+  /** Gives one control back what its author wrote. */
+  #leaveControl(session: SubmissionSession, control: SubmitControl): void {
+    session.controls.delete(control);
+    this.#controlBusy.return(control);
+    this.#disabled.return(control);
+  }
+
+  /** Shows the busy part of the submitter in place of its idle part, where it has both. */
+  #enterParts(session: SubmissionSession): void {
+    const control = session.submitter;
+    if (!control) return;
+    const idle = this.#partInside(control, this.idleTargets);
+    const busy = this.#partInside(control, this.busyTargets);
+    const parts = new Map<HTMLElement, string | null>();
+    if (idle && busy) parts.set(idle, "").set(busy, null);
+    for (const part of session.parts) if (!parts.has(part)) this.#hidden.return(part);
+    for (const [part, hidden] of parts) {
+      if (!session.parts.has(part) || this.#rendered.has(part)) this.#hidden.write(part, hidden);
+    }
+    session.parts = new Set(parts.keys());
+  }
+
+  /**
+   * Swaps only the triggering control's safe label channel, or gives `aria-label` back where no
+   * busy label is declared any more.
    *
-   * @stimeoRuntimeOnly `busyLabel` is the label this one submission shows until it ends; the idle
-   *   label comes back with the state it returns.
+   * @stimeoRuntimeOnly `busyLabel` is the label this one submission shows until it ends or a morph
+   *   renders its button; the idle label comes back with the state it returns.
    */
   #enterLabel(session: SubmissionSession): void {
     const control = session.submitter;
     if (!control) return;
 
-    const idlePart = this.#partInside(control, this.idleTargets);
-    const busyPart = this.#partInside(control, this.busyTargets);
-    if (idlePart && busyPart) {
-      session.idlePart = idlePart;
-      session.busyPart = busyPart;
-      this.#hidden.write(idlePart, "");
-      this.#hidden.write(busyPart, null);
-    }
-
     const label = control.getAttribute(BUTTON_BUSY_LABEL) ?? this.busyLabelValue;
-    if (label.length === 0) return;
+    if (label.length === 0) {
+      this.#ariaLabel.return(control);
+      return;
+    }
     if (control instanceof HTMLInputElement) {
       // `input[type=image]#value` is submitted data, not a visible label.
       if (control.type !== "submit") return;
@@ -478,28 +602,29 @@ export class SubmitOnceController extends Controller<HTMLElement> {
       session.timeoutId = null;
     }
 
+    if (!unfinished) session.submitter?.removeAttribute(this.#submitterMark);
+    this.#returnMarks(session);
+  }
+
+  /** Gives the form, its controls and the submitter's label back what their author wrote. */
+  #returnMarks(session: SubmissionSession): void {
+    this.#leaveLabel(session);
+    for (const control of session.controls) this.#leaveControl(session, control);
+    this.#submitting.return(session.form);
+    this.#formBusy.return(session.form);
+  }
+
+  /** Gives the submitter's label back what its author wrote, in the text, the name or the parts. */
+  #leaveLabel(session: SubmissionSession): void {
     if (session.labelWrite) {
       const { control, owner } = session.labelWrite;
       owner.restore(control, { source: "live" });
       owner.forget(control);
     }
     session.labelWrite = null;
-
-    if (!unfinished) session.submitter?.removeAttribute(this.#submitterMark);
-    if (session.submitter instanceof HTMLButtonElement) {
-      this.#ariaLabel.return(session.submitter);
-    }
-    if (session.idlePart) this.#hidden.return(session.idlePart);
-    if (session.busyPart) this.#hidden.return(session.busyPart);
-    session.idlePart = null;
-    session.busyPart = null;
-
-    for (const control of session.controls) {
-      this.#controlBusy.return(control);
-      this.#disabled.return(control);
-    }
-    this.#submitting.return(session.form);
-    this.#formBusy.return(session.form);
+    if (session.submitter) this.#ariaLabel.return(session.submitter);
+    for (const part of session.parts) this.#hidden.return(part);
+    session.parts = new Set();
   }
 
   /** Restores focus only when disabling the focused submitter actually stranded it. */
@@ -526,6 +651,7 @@ export class SubmitOnceController extends Controller<HTMLElement> {
       this.#returnSessionState(session, departed);
     }
     this.#sessions.clear();
+    this.#pageListeners.dispose();
   }
 
   /** Tears down a true detach; an in-page move is canceled by the next `connect()`. */

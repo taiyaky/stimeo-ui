@@ -1,7 +1,10 @@
 import { Controller } from "@hotwired/stimulus";
-import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTargets } from "../utils/held_targets";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { leavePlaces, retreatFocus } from "../utils/retreat_focus";
+import { SurfaceLease } from "../utils/surface_lease";
 
 /** A control whose "on" state contributes its token to the active filter set. */
 type FilterControl = HTMLElement;
@@ -48,8 +51,9 @@ interface FilterOutcome {
  * state (e.g. `aria-pressed`); the one exception is `clear`, which writes those
  * controls one way, to off. Visibility is re-derived from the live DOM on
  * `connect()`, on every native `change` that bubbles to the root, on the `apply`
- * and `clear` actions, and when `match` changes at runtime — the declaration
- * decides what is shown, so an element kept across a morph still follows it.
+ * and `clear` actions, when a target arrives or leaves, after a Turbo morph, and
+ * when `match` changes at runtime — the declaration decides what is shown, so an
+ * element kept across a morph still follows it, and the controls the morph left it.
  * Button toggles that emit no native `change` wire their events to the `apply`
  * action: `stimeo--toggle-group:change->stimeo--filter#apply` for a press, and
  * `stimeo--toggle-group:reconcile->stimeo--filter#apply` for a pressed set the
@@ -74,10 +78,16 @@ export class FilterController extends Controller<HTMLElement> {
 
   /**
    * The outcome the last `change` reported, which the next evaluation is compared
-   * with; `null` until the first evaluation after `connect()`, which reports
-   * whatever it finds.
+   * with; `null` until the first evaluation of a filter that comes onto a page, which
+   * reports whatever it finds.
    */
   #reported: FilterOutcome | null = null;
+
+  /**
+   * Counts the evaluations started and the disconnections, so one that another replaced, or
+   * whose controller was turned off, midway stands down.
+   */
+  #passes = 0;
 
   /**
    * Gates the declaration callback to the connected window.
@@ -91,33 +101,77 @@ export class FilterController extends Controller<HTMLElement> {
   readonly #morphRender = new MorphRenderWatcher(() => this.#evaluate());
 
   /** Borrows item filtering and derived group/empty visibility until their target roles end. */
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #hidden = new SurfaceLease(this, (part) => retreatFocus(part, null));
+
+  readonly #controls = new HeldTargets(this, "control", () => this.controlTargets);
+  readonly #items = new HeldTargets(this, "item", () => this.itemTargets);
+  readonly #groups = new HeldTargets(this, "group", () => this.groupTargets);
 
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
+  /** Tells a move within the page, which is no news to a listener, from a detach. */
+  readonly #gate = new DetachGate();
 
   override connect(): void {
+    this.#gate.cancel();
+    for (const held of [this.#controls, this.#items, this.#groups]) held.connect();
     this.#morphRender.observe(this.element);
-    this.#reported = null;
-    this.#evaluate();
-    this.#listeners.add(this.element, "change", this.#onChange);
     this.#connected = true;
+    this.#evaluate();
+    // A listener of its report, or of a modal closed there, can turn the controller off.
+    if (!this.#connected) return;
+    this.#listeners.add(this.element, "change", this.#onChange);
   }
 
   override disconnect(): void {
     this.#morphRender.disconnect();
     this.#connected = false;
+    this.#passes += 1;
     this.#listeners.dispose();
+    const letGo = () => {
+      this.#reported = null;
+    };
+    if (this.element.isConnected) this.#gate.disconnected(this, letGo);
+    else letGo();
+  }
+
+  /** Counts a control that arrives. */
+  controlTargetConnected(): void {
+    this.#morphRender.schedule();
+  }
+
+  /** Stops counting a control that left. */
+  controlTargetDisconnected(control: HTMLElement): void {
+    this.#controls.depart(control);
+    this.#morphRender.schedule();
+  }
+
+  /** Filters an item that arrives. */
+  itemTargetConnected(): void {
+    this.#morphRender.schedule();
   }
 
   /** Gives a former item its hidden state back after its final visibility role ends. */
   itemTargetDisconnected(item: HTMLElement): void {
+    this.#items.depart(item);
+    this.#morphRender.schedule();
     this.#releaseHidden(item);
+  }
+
+  /** Hides a group that arrives with no item to show. */
+  groupTargetConnected(): void {
+    this.#morphRender.schedule();
   }
 
   /** Gives a former group its hidden state back after its final visibility role ends. */
   groupTargetDisconnected(group: HTMLElement): void {
+    this.#groups.depart(group);
     this.#releaseHidden(group);
+  }
+
+  /** Shows or hides an empty region that arrives. */
+  emptyTargetConnected(): void {
+    this.#morphRender.schedule();
   }
 
   /** Gives a former empty region its hidden state back after its final visibility role ends. */
@@ -164,22 +218,35 @@ export class FilterController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #evaluate(): void {
+    const pass = ++this.#passes;
     const active = this.#activeTokens();
     let visibleCount = 0;
-    for (const item of this.itemTargets) {
-      if (this.#matches(item, active)) this.#hidden.return(item);
-      else if (!item.hidden) this.#hidden.write(item, "");
-      if (!item.hidden) visibleCount += 1;
+    const going = new Set<HTMLElement>();
+    for (const item of this.#items.all) {
+      if (this.#matches(item, active)) {
+        this.#hidden.return(item);
+        if (!item.hidden) visibleCount += 1;
+      } else if (!item.hidden) going.add(item);
     }
+    const kept = this.#items.all.filter((item) => !item.hidden && !going.has(item));
+    // An element with two roles goes by the later one here.
+    const reflect = (part: HTMLElement, isShown: boolean) => {
+      if (!isShown) going.add(part);
+      else if (this.#hidden.write(part, null)) going.delete(part);
+    };
+    for (const group of this.#groups.all) {
+      reflect(
+        group,
+        kept.some((item) => group.contains(item)),
+      );
+    }
+    for (const empty of this.emptyTargets) reflect(empty, visibleCount === 0);
+    // What stays is on screen by now, for focus to go to.
+    leavePlaces([...going]);
+    if (pass !== this.#passes) return;
+    for (const part of going) this.#hidden.write(part, "");
 
-    for (const group of this.groupTargets) {
-      this.#hidden.write(group, this.#hasVisibleItem(group) ? null : "");
-    }
-    for (const empty of this.emptyTargets) {
-      this.#hidden.write(empty, visibleCount > 0 ? "" : null);
-    }
-
-    const total = this.itemTargets.length;
+    const total = this.#items.all.length;
     const reported = this.#reported;
     if (
       reported !== null &&
@@ -196,7 +263,7 @@ export class FilterController extends Controller<HTMLElement> {
 
   /** Turns every control off (uncheck / aria-pressed="false") and re-applies. */
   clear(): void {
-    for (const control of this.controlTargets) {
+    for (const control of this.#controls.all) {
       if (control instanceof HTMLInputElement) {
         control.checked = false;
       } else if (control.hasAttribute("aria-pressed")) {
@@ -209,7 +276,7 @@ export class FilterController extends Controller<HTMLElement> {
   /** The tokens of every control currently "on" (checked or aria-pressed="true"). */
   #activeTokens(): string[] {
     const tokens: string[] = [];
-    for (const control of this.controlTargets) {
+    for (const control of this.#controls.all) {
       if (this.#isOn(control)) tokens.push(this.#tokenOf(control));
     }
     return tokens.filter(Boolean);
@@ -240,10 +307,5 @@ export class FilterController extends Controller<HTMLElement> {
   /** An item's declared tokens (`data-stimeo--filter-tokens`, space-separated). */
   #tokensOf(item: HTMLElement): string[] {
     return (item.getAttribute(`data-${this.identifier}-tokens`) ?? "").split(/\s+/).filter(Boolean);
-  }
-
-  /** Whether a group still contains at least one non-hidden item. */
-  #hasVisibleItem(group: HTMLElement): boolean {
-    return this.itemTargets.some((item) => !item.hidden && group.contains(item));
   }
 }

@@ -1,4 +1,4 @@
-import type { CompositionRules } from "./types";
+import type { CompositionRules, EventConflictRules } from "./types";
 
 /**
  * Hand-written **composition rules** (Inspector stage 3).
@@ -71,6 +71,40 @@ export const compositionRules: CompositionRules = {
       require: { value: "axis", oneOf: ["x", "both"], default: "both" },
       suggestion:
         'Set data-stimeo--pointer-drag-axis-value="x" on the item so grabbed Left/Right (and horizontal drags) move it along the list.',
+    },
+  ],
+};
+
+/**
+ * Hand-written **event-conflict rules** (Inspector stage 3).
+ *
+ * Two parts can be wired correctly on their own and still undo each other: the event
+ * of one arrives while the user is pressing a control the action it runs takes away.
+ * The rule sits with the part that dispatches the event, whose Values decide when it
+ * comes.
+ */
+export const eventConflictRules: EventConflictRules = {
+  // Idle reports `active` on the first event of a press, before the `click` the press
+  // ends with. A dialog closed there hands focus back, and the rest of the press lands on
+  // whatever holds focus or lies under the finger. With `resumeOnActivity` off, `active`
+  // comes from `resume` alone, which a finished press runs.
+  "stimeo--idle": [
+    {
+      event: "active",
+      runs: {
+        "stimeo--alert-dialog": ["cancel", "confirm"],
+        "stimeo--command-palette": ["close"],
+        "stimeo--confirm": ["cancel", "confirm"],
+        "stimeo--dialog": ["close"],
+        "stimeo--drawer": ["close"],
+        "stimeo--sidebar": ["close"],
+      },
+      when: { value: "resumeOnActivity", type: "boolean", equals: ["true"], default: "true" },
+      whenListed: { value: "events", anyOf: ["keydown", "mousedown", "touchstart", "pointerdown"] },
+      // A press that comes from inside a notice is not activity.
+      exceptInside: ["prompt", "idle"],
+      suggestion:
+        'A press inside the dialog is activity from its first event on, so the dialog closes before the press completes. Set data-stimeo--idle-resume-on-activity-value="false" and wire what the dialog dispatches when it is answered to resume (for example, stimeo--alert-dialog:cancel->stimeo--idle#resume:self).',
     },
   ],
 };

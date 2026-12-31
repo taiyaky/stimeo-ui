@@ -1,15 +1,26 @@
 <%# The card supports pointer and keyboard dragging. With follow enabled, the
     controller reads the inline translate in pixels, moves the card during a drag,
     keeps its position on drop and restores it on cancel. The dashed area clips
-    the card. The external reset button dispatches demo:reset on the card to
-    cancel an active drag and clear the translation. %>
-<div class="pointer-drag-demo">
+    the card. The external reset button cancels an active drag and clears the
+    translation. The id on the card keeps it where the user put it when a Turbo morph
+    renders the page again.
+    demos--pointer-drag is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/pointer_drag.
+    Save it as app/javascript/controllers/demos/pointer_drag_controller.js.
+    The button starts disabled and stays so until that controller has reached the card's.
+    autocomplete="off" keeps Firefox from enabling it early on a reload. %>
+<div class="pointer-drag-demo" data-controller="demos--pointer-drag"
+     data-action="stimeo--pointer-drag:move->demos--pointer-drag#showMove
+                  stimeo--pointer-drag:end->demos--pointer-drag#showIdle
+                  stimeo--pointer-drag:cancel->demos--pointer-drag#showIdle"
+     data-demos--pointer-drag-idle-value="<%= t("components.pointer_drag.demo.idle_text") %>"
+     data-demos--pointer-drag-moved-value="<%= t("components.pointer_drag.demo.moved_template") %>"
+     data-demos--pointer-drag-stimeo--pointer-drag-outlet="#pointer-drag-card">
   <p class="pointer-drag-demo__hint"><%= t("components.pointer_drag.demo.hint") %></p>
   <div class="pointer-drag-demo__area">
     <button type="button" class="pointer-drag-demo__card" id="pointer-drag-card"
             data-controller="stimeo--pointer-drag"
-            data-stimeo--pointer-drag-follow-value="true"
-            data-action="demo:reset->stimeo--pointer-drag#reset">
+            data-stimeo--pointer-drag-follow-value="true">
       <svg class="demo-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none"
            aria-hidden="true">
         <circle cx="9" cy="6" r="1.5"></circle><circle cx="15" cy="6" r="1.5"></circle>
@@ -20,11 +31,15 @@
     </button>
   </div>
   <p class="pointer-drag-demo__actions">
-    <button type="button" class="demo-trigger" data-pointer-drag-reset>
+    <button type="button" class="demo-trigger" disabled autocomplete="off"
+            data-demos--pointer-drag-target="button"
+            data-action="click->demos--pointer-drag#reset
+                         turbo:morph-element->demos--pointer-drag#enableButtons">
       <%= t("components.pointer_drag.demo.reset_label") %>
     </button>
   </p>
-  <p class="pointer-drag-demo__status" data-pointer-drag-status aria-live="polite"
-     data-moved-template="<%= t("components.pointer_drag.demo.moved_template") %>"
-     data-idle-text="<%= t("components.pointer_drag.demo.idle_text") %>"></p>
+  <p class="pointer-drag-demo__status" aria-live="polite"
+     data-demos--pointer-drag-target="status"><%= t(
+       "components.pointer_drag.demo.idle_text"
+     ) %></p>
 </div>

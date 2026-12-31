@@ -1,9 +1,11 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubmitOnceController } from "../src/controllers/submit_once_controller";
+import { AttributeLease } from "../src/utils/attribute_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { press, typeKey } from "./helpers/keyboard";
+import { leaseHost } from "./helpers/lease_host";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
@@ -36,19 +38,6 @@ describe("SubmitOnceController", () => {
       <form id="form" action="#" data-controller="stimeo--submit-once" ${attributes}>
         ${contents}
       </form>`;
-    await startApplication();
-  };
-
-  /**
-   * Mounts on a wrapper around the form: happy-dom connects a second instance to a
-   * `<form>` host when one of its attributes changes, under another identity of the same
-   * element, and that instance takes the form's leased attributes for a restored copy's.
-   */
-  const mountAround = async (attributes: string, contents: string) => {
-    document.body.innerHTML = `
-      <div id="root" data-controller="stimeo--submit-once" ${attributes}>
-        <form id="form" action="#">${contents}</form>
-      </div>`;
     await startApplication();
   };
 
@@ -89,11 +78,11 @@ describe("SubmitOnceController", () => {
   const streamType = "text/vnd.turbo-stream.html; charset=utf-8";
 
   it("holds a successful Turbo submission until explicit completion", async () => {
-    await mountAround(
+    await mount(
       'data-stimeo--submit-once-hold-on-stream-success-value="true"',
       '<button id="send" type="submit">Send</button>',
     );
-    const root = query("#root");
+    const root = form();
     const button = control("#send");
     const ends = vi.fn();
     root.addEventListener("stimeo--submit-once:end", ends);
@@ -147,7 +136,7 @@ describe("SubmitOnceController", () => {
   );
 
   it("keeps the original timeout while holding a successful response", async () => {
-    await mountAround(
+    await mount(
       'data-stimeo--submit-once-hold-on-stream-success-value="true" data-stimeo--submit-once-timeout-value="1000"',
       '<button id="send" type="submit">Send</button>',
     );
@@ -163,11 +152,11 @@ describe("SubmitOnceController", () => {
   });
 
   it("silently releases a held successful response on a true detach", async () => {
-    await mountAround(
+    await mount(
       'data-stimeo--submit-once-hold-on-stream-success-value="true"',
       '<button id="send" type="submit">Send</button>',
     );
-    const root = query("#root");
+    const root = form();
     const button = control("#send");
     const ends = vi.fn();
     root.addEventListener("stimeo--submit-once:end", ends);
@@ -184,7 +173,7 @@ describe("SubmitOnceController", () => {
   });
 
   it("prevents declared cancellation actions only while their form is submitting", async () => {
-    await mountAround(
+    await mount(
       'data-action="keydown.esc->stimeo--submit-once#preventWhileSubmitting"',
       `<button id="send" type="submit">Send</button>
        <button id="stop" type="button"
@@ -264,6 +253,53 @@ describe("SubmitOnceController", () => {
     turboEnd();
     expect(guarded(document.body)).toBe(false);
   });
+
+  it.each(["dialog", "alertdialog"])(
+    "guards Escape on the nearest modal %s itself only for its submitting form",
+    async (role) => {
+      document.body.innerHTML = `
+        <div id="outer" role="dialog" aria-modal="true">
+          <div id="panel" role="${role}" aria-modal="true">
+            <form id="form" data-controller="stimeo--submit-once">
+              <button type="submit">Save</button>
+              <div id="nested" role="dialog" aria-modal="true"><input id="inside"></div>
+            </form>
+            <form id="other"><input id="sibling"></form>
+            <input id="linked" form="form">
+            <div role="dialog" aria-modal="true"><input id="child" form="form"></div>
+            <button id="help">Help</button>
+          </div>
+        </div>`;
+      await startApplication();
+      const guard = controller();
+      const guarded = (selector: string, isComposing = false) => {
+        const event = typeKey(query(selector), "Escape", { isComposing });
+        guard.preventWhileSubmitting(event);
+        return event.defaultPrevented;
+      };
+      expect(guarded("#panel")).toBe(false);
+      turboStart(control());
+      expect(guarded("#panel")).toBe(true);
+      expect(guarded("#panel", true)).toBe(false);
+      const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+      query("#panel").dispatchEvent(click);
+      guard.preventWhileSubmitting(click);
+      expect(click.defaultPrevented).toBe(false);
+      expect(guarded("#linked")).toBe(true);
+      for (const selector of ["#outer", "#nested", "#inside", "#sibling", "#help", "#child"]) {
+        expect(guarded(selector), selector).toBe(false);
+      }
+      query("#panel").removeAttribute("aria-modal");
+      expect(guarded("#panel")).toBe(false);
+      expect(guarded("#outer")).toBe(false);
+      query("#panel").setAttribute("aria-modal", "true");
+      form().setAttribute("inert", "");
+      expect(guarded("#panel")).toBe(false);
+      form().removeAttribute("inert");
+      turboEnd();
+      expect(guarded("#panel")).toBe(false);
+    },
+  );
 
   it("starts from a native action with exact form/submitter detail and form hooks", async () => {
     await mount(
@@ -440,6 +476,26 @@ describe("SubmitOnceController", () => {
     expect(ends).toEqual([{ form: form(), submitter: button, reason: "turbo", success: false }]);
   });
 
+  it("releases the form each time an element around it keeps the end of the submission to itself", async () => {
+    document.body.innerHTML = `
+      <div id="around">
+        <form id="form" action="#" data-controller="stimeo--submit-once">
+          <button id="send" type="submit">Send</button>
+        </form>
+      </div>`;
+    await startApplication();
+    const button = control("#send");
+    query("#around").addEventListener("turbo:submit-end", (event) => event.stopPropagation());
+
+    for (const submission of [1, 2]) {
+      turboStart(button);
+      expect(button.disabled, `submission ${submission} runs`).toBe(true);
+      turboEnd();
+      expect(button.disabled, `submission ${submission} ended`).toBe(false);
+      expect(form().hasAttribute("data-submitting")).toBe(false);
+    }
+  });
+
   it("restores after timeout and identifies the timeout completion", async () => {
     await mount(
       'data-stimeo--submit-once-timeout-value="5000" data-stimeo--submit-once-busy-label-value="Working…"',
@@ -474,19 +530,19 @@ describe("SubmitOnceController", () => {
   ])(
     "keeps a session's watchdog deadline when timeout $direction, and arms the next submission anew",
     async ({ next }) => {
-      await mountAround(
+      await mount(
         'data-stimeo--submit-once-timeout-value="1000"',
         '<button id="send" type="submit">Send</button>',
       );
       const button = control("#send");
       const reasons: string[] = [];
-      query("#root").addEventListener("stimeo--submit-once:end", (event) => {
+      form().addEventListener("stimeo--submit-once:end", (event) => {
         reasons.push((event as CustomEvent<{ reason: string }>).detail.reason);
       });
       turboStart(button);
       await vi.advanceTimersByTimeAsync(100);
 
-      await declareTimeout(next, query("#root"));
+      await declareTimeout(next, form());
       await vi.advanceTimersByTimeAsync(899);
       expect(button.disabled).toBe(true);
       await vi.advanceTimersByTimeAsync(1);
@@ -579,18 +635,18 @@ describe("SubmitOnceController", () => {
   });
 
   it("stays busy across a non-Turbo async round trip until finish", async () => {
-    await mountAround(
+    await mount(
       'data-action="submit->stimeo--submit-once#start custom:done->stimeo--submit-once#finish"',
       '<button id="send" type="submit">Send</button>',
     );
     const button = control("#send");
     const ends: unknown[] = [];
-    query("#root").addEventListener("stimeo--submit-once:end", (event) => {
+    form().addEventListener("stimeo--submit-once:end", (event) => {
       ends.push((event as CustomEvent).detail);
     });
     // Such a form has to cancel the native navigation to issue its own request,
     // which is why cancelling the default cannot mean the submission died.
-    query("#root").addEventListener("submit", (event) => {
+    form().addEventListener("submit", (event) => {
       event.preventDefault();
       window.setTimeout(() => {
         form().dispatchEvent(
@@ -685,19 +741,19 @@ describe("SubmitOnceController", () => {
   });
 
   it("keeps a submit alive when a later listener only suppresses navigation", async () => {
-    await mountAround(
+    await mount(
       'data-action="submit->stimeo--submit-once#start"',
       '<button id="send" type="submit">Send</button>',
     );
     const button = control("#send");
-    query("#root").addEventListener("submit", (event) => event.preventDefault());
+    form().addEventListener("submit", (event) => event.preventDefault());
 
     nativeSubmit(button);
     await vi.advanceTimersByTimeAsync(0);
 
     expect(button.disabled).toBe(true);
     expect(form().getAttribute("data-submitting")).toBe("true");
-    controller(query("#root")).finish();
+    controller(form()).finish();
   });
 
   it("lets a direct cancel abandon the sole active form", async () => {
@@ -840,6 +896,49 @@ describe("SubmitOnceController", () => {
     expect(control("#authored").disabled).toBe(true);
     expect(control("#authored").hasAttribute("aria-busy")).toBe(false);
     expect(control("#send").disabled).toBe(false);
+  });
+
+  describe("a submit control another controller disables", () => {
+    const limit = new AttributeLease<SubmitControl>("disabled", leaseHost("limit"));
+    const mountLimited = async (authored = "") => {
+      await mount(
+        "",
+        `<button id="add" type="submit" ${authored}>Add</button>
+         <button id="live" type="submit">Send</button>`,
+      );
+      limit.write(control("#add"), "");
+      turboStart(control("#live"));
+    };
+    const add = () => control("#add");
+
+    it("stays disabled when the other lets go during the submission, and is enabled after it", async () => {
+      await mountLimited();
+      expect(add().getAttribute("aria-busy")).toBe("true");
+      limit.write(add(), null);
+      expect(add().disabled).toBe(true);
+
+      controller().finish();
+      expect(add().disabled).toBe(false);
+      expect(add().hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("stays disabled after the submission while the other still holds it", async () => {
+      await mountLimited();
+      controller().finish();
+      expect(add().disabled).toBe(true);
+      expect(add().hasAttribute("aria-busy")).toBe(false);
+
+      limit.return(add());
+      expect(add().disabled).toBe(false);
+    });
+
+    it("is left alone when its author disabled it as well", async () => {
+      await mountLimited("disabled");
+      expect(add().hasAttribute("aria-busy")).toBe(false);
+      limit.return(add());
+      controller().finish();
+      expect(add().disabled).toBe(true);
+    });
   });
 
   it("does not overwrite consumer mutations made while busy", async () => {
@@ -1086,20 +1185,19 @@ describe("SubmitOnceController", () => {
   });
 
   it("preserves a live session and timeout across an in-page move", async () => {
-    // The host is a wrapper: happy-dom connects a second instance to a moved `<form>` host.
     document.body.innerHTML = `
       <div id="from">
-        <div id="root" data-controller="stimeo--submit-once"
-             data-stimeo--submit-once-timeout-value="1000">
-          <form id="form"><button id="send" type="submit">Send</button></form>
-        </div>
+        <form id="form" data-controller="stimeo--submit-once"
+              data-stimeo--submit-once-timeout-value="1000">
+          <button id="send" type="submit">Send</button>
+        </form>
       </div>
       <div id="to"></div>`;
     await startApplication();
     const button = control("#send");
     turboStart(button);
 
-    query<HTMLElement>("#to").append(query("#root"));
+    query<HTMLElement>("#to").append(form());
     await vi.advanceTimersByTimeAsync(0);
     expect(button.disabled).toBe(true);
 
@@ -1132,8 +1230,8 @@ describe("SubmitOnceController", () => {
   });
 
   it("drops detached sessions so the same instance can start the same form again", async () => {
-    await mountAround("", '<button id="send" type="submit">Send</button>');
-    const root = query<HTMLElement>("#root");
+    await mount("", '<button id="send" type="submit">Send</button>');
+    const root = form();
     const instance = controller(root);
     const button = control("#send");
     const starts = vi.fn();
@@ -1162,11 +1260,11 @@ describe("SubmitOnceController", () => {
   });
 
   it("does not let a detached submission's deadline complete the next session of the same form", async () => {
-    await mountAround(
+    await mount(
       'data-stimeo--submit-once-timeout-value="1000"',
       '<button id="send" type="submit">Send</button>',
     );
-    const root = query<HTMLElement>("#root");
+    const root = form();
     const instance = controller(root);
     const button = control("#send");
     const ends: unknown[] = [];
@@ -1444,9 +1542,8 @@ describe("SubmitOnceController", () => {
 
     await restore();
 
-    // happy-dom binds a form host twice, so only the forms named are asserted, not the count.
-    expect(reports.length).toBeGreaterThan(0);
-    for (const { forms } of reports) expect(forms).toEqual([form()]);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.forms).toEqual([form()]);
   });
 
   it("gives a page restored mid-submission the authored disabled, aria-busy, data-submitting, aria-label and hidden back", async () => {
@@ -1516,7 +1613,7 @@ describe("SubmitOnceController", () => {
       reports.push((e as CustomEvent).detail),
     );
 
-    // A visit takes the page out of the document first and copies it afterwards.
+    // This copy captures the form after its controller has disconnected.
     const left = query("#root");
     left.remove();
     disconnectAndStopApplication(application);
@@ -1636,7 +1733,7 @@ describe("SubmitOnceController", () => {
   });
 
   it("reads the owned busy label and returns the original button name", async () => {
-    await mountAround(
+    await mount(
       'data-stimeo--submit-once-busy-label-value="Saving"',
       '<button id="speech-send" type="submit">Save</button>',
     );

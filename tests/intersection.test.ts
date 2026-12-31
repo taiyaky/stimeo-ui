@@ -66,10 +66,17 @@ const unrendered = (): Entry => ({
   rootBounds: { top: 0 },
 });
 
+/** Every side but the top of the area whose start edge is watched reaches further than any page. */
+const EVERYWHERE = "1000000px 1000000px 1000000px";
+
 describe("IntersectionController", () => {
   let application: Application;
   let observerCallback: ((entries: Entry[]) => void) | null = null;
   let observerOptions: IntersectionObserverInit | undefined;
+  /** What the observer of the start edge alone reports to, and what it was built with. */
+  let edgeCallback: ((entries: Entry[]) => void) | null = null;
+  let edgeOptions: IntersectionObserverInit | undefined;
+  const edgeMock = { observe: vi.fn(), unobserve: vi.fn(), disconnect: vi.fn() };
   let rejectedRootMargin: string | null = null;
   /** Observers built so far, so a rebuild — or the absence of one — is countable. */
   let constructed = 0;
@@ -80,6 +87,9 @@ describe("IntersectionController", () => {
   beforeEach(() => {
     observerCallback = null;
     observerOptions = undefined;
+    edgeCallback = null;
+    edgeOptions = undefined;
+    for (const mock of Object.values(edgeMock)) mock.mockClear();
     rejectedRootMargin = null;
     constructed = 0;
     observeMock.mockClear();
@@ -90,6 +100,12 @@ describe("IntersectionController", () => {
       constructor(callback: (entries: Entry[]) => void, options?: IntersectionObserverInit) {
         if (options?.rootMargin === rejectedRootMargin) {
           throw new SyntaxError("invalid rootMargin");
+        }
+        if (options?.rootMargin?.endsWith(EVERYWHERE)) {
+          edgeCallback = callback;
+          edgeOptions = options;
+          Object.assign(this, edgeMock);
+          return;
         }
         constructed += 1;
         observerCallback = callback;
@@ -443,6 +459,117 @@ describe("IntersectionController", () => {
       await tick();
       expect(events.passed).toEqual([{ passed: true }, { passed: false }]);
       expect(root().getAttribute("data-passed")).toBe("false");
+    });
+
+    /** In the edge's area, which holds everything below the edge, whether in view or not. */
+    const belowEdge = (): Entry => ({ ...hiddenAfter(), isIntersecting: true });
+
+    it("fires passed alone when one scroll takes the element past the root, and back", async () => {
+      const events = await mount(defaultFixture);
+      observerCallback?.([hiddenAfter()]);
+      edgeCallback?.([belowEdge()]);
+      await delay(5);
+      events.change = [];
+
+      edgeCallback?.([hiddenBefore()]);
+      await delay(5);
+      expect(events.passed).toEqual([{ passed: true }]);
+      expect(root().getAttribute("data-passed")).toBe("true");
+      expect(root().getAttribute("data-intersecting")).toBe("false");
+
+      edgeCallback?.([belowEdge()]);
+      await delay(5);
+      expect(events.passed).toEqual([{ passed: true }, { passed: false }]);
+      expect(root().getAttribute("data-passed")).toBe("false");
+      expect([events.enter, events.exit, events.change]).toEqual([[], [], []]);
+    });
+
+    it("fires exit before passed, whichever observer reports first", async () => {
+      const events = await mount(defaultFixture);
+      const order: string[] = [];
+      for (const name of ["exit", "passed"]) {
+        root().addEventListener(`stimeo--intersection:${name}`, () => order.push(name));
+      }
+      observerCallback?.([visible()]);
+
+      edgeCallback?.([hiddenBefore()]);
+      observerCallback?.([hiddenBefore()]);
+      await delay(5);
+
+      expect(order).toEqual(["exit", "passed"]);
+      expect(events.passed).toHaveLength(1);
+    });
+
+    it.each([
+      ["the last of several crossings", [[hiddenBefore(), belowEdge()]]],
+      ["a crossing taken back before its turn", [[hiddenBefore()], [belowEdge()]]],
+      ["an element that touches the edge", [[{ ...hiddenBefore(), isIntersecting: true }]]],
+    ])("reports nothing new for %s", async (_, reports) => {
+      const events = await mount(defaultFixture);
+      observerCallback?.([visible()]);
+
+      for (const entries of reports) edgeCallback?.(entries);
+      await delay(5);
+
+      expect(events.passed).toEqual([]);
+      expect(root().getAttribute("data-passed")).toBe("false");
+    });
+
+    it.each([
+      ["", "0px"],
+      [" 200px ", "200px"],
+      ["10% 0px 5px", "10%"],
+    ])("watches the start edge that rootMargin %j gives", async (margin, top) => {
+      await mount(`
+        <div id="scroller"><div data-controller="stimeo--intersection" aria-hidden="true"
+             data-stimeo--intersection-root-selector-value="#scroller"
+             data-stimeo--intersection-root-margin-value="${margin}"></div></div>`);
+      expect(edgeOptions).toEqual({
+        root: document.querySelector("#scroller"),
+        rootMargin: `${top} ${EVERYWHERE}`,
+        threshold: 0,
+      });
+      expect(edgeMock.observe).toHaveBeenCalledExactlyOnceWith(root());
+    });
+
+    it("watches the root's own edge where the browser refuses the rootMargin", async () => {
+      rejectedRootMargin = "nonsense";
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      await mount(`
+        <div data-controller="stimeo--intersection" aria-hidden="true"
+             data-stimeo--intersection-root-margin-value="nonsense"></div>`);
+      expect(edgeOptions?.rootMargin).toBe(`0px ${EVERYWHERE}`);
+      expect(console.warn).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["the controller disconnects", () => controller()?.disconnect()],
+      ["a one-shot enter is spent", () => observerCallback?.([visible()])],
+    ])("stops watching the edge once %s", async (_, stop) => {
+      const events = await mount(`
+        <div data-controller="stimeo--intersection" aria-hidden="true"
+             data-stimeo--intersection-once-value="true"></div>`);
+      edgeCallback?.([hiddenBefore()]);
+
+      stop();
+      await delay(5);
+
+      expect(edgeMock.disconnect).toHaveBeenCalledOnce();
+      expect(events.passed).toEqual([]);
+    });
+
+    it("asks both observers again on refresh", async () => {
+      const events = await mount(defaultFixture);
+      edgeCallback?.([hiddenBefore()]);
+      await delay(5);
+
+      controller()?.refresh();
+      expect(edgeMock.unobserve).toHaveBeenCalledExactlyOnceWith(root());
+      expect(edgeMock.observe).toHaveBeenCalledTimes(2);
+
+      edgeCallback?.([hiddenBefore()]);
+      await delay(5);
+      expect(events.passed).toEqual([{ passed: true }, { passed: true }]);
     });
 
     it("does not report an unrendered element as passed (empty rect)", async () => {

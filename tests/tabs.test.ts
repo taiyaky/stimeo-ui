@@ -6,6 +6,7 @@ import { keyEvent, press } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /**
@@ -344,9 +345,7 @@ describe("TabsController", () => {
     ]);
   });
 
-  // Context-teardown check. The controller holds no timers, observers, or
-  // document/window listeners (only Stimulus-managed data-action bindings), so
-  // unloading its identifier must make the tabs inert.
+  /** Unloading the identifier removes its action bindings, so the tabs stop responding. */
   it("becomes inert after disconnect (no lingering side effects)", () => {
     application.unload("stimeo--tabs");
     tab(1).click();
@@ -678,5 +677,153 @@ describe("TabsController target API", () => {
     expect(element("api-b").getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(element("api-b"));
     expect(reports).toHaveBeenCalledOnce();
+  });
+});
+
+/** What TabsController reads while the token of one of its targets is briefly away. */
+describe("TabsController with a target that is briefly not one", () => {
+  const tab = (id: string) =>
+    `<button id="${id}" type="button" role="tab" data-stimeo--tabs-target="tab"
+             data-action="keydown->stimeo--tabs#onKeydown">${id}</button>`;
+
+  gap.describeTargetGap(
+    gap.gapCases(
+      "tabs",
+      TabsController,
+      (part) => `
+    <div ${part("list")} role="tablist" aria-label="Views" style="direction: rtl">
+      ${tab("one")}${tab("two")}${tab("three")}
+    </div>`,
+      "",
+      { list: gap.read(gap.keys("ArrowRight", "one"), gap.keys("ArrowLeft", "three")) },
+    ),
+  );
+});
+
+/** How TabsController tells which panel is a tab's. */
+describe("TabsController pairs", () => {
+  let application: Application;
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.innerHTML = "";
+  });
+
+  /** A tab `<name>` or a panel `p<name>`, with the attributes that name its pair. */
+  const tab = (name: string, attributes = "") =>
+    `<button ${name ? `id="${name}"` : ""} type="button" role="tab" ${attributes}
+             data-stimeo--tabs-target="tab" data-action="stimeo--tabs#select">${name}</button>`;
+  const panel = (name: string, attributes = "") =>
+    `<div id="${name}" role="tabpanel" ${attributes} data-stimeo--tabs-target="panel"></div>`;
+  const controls = (ids: string) => `aria-controls="${ids}"`;
+  const labelledby = (ids: string) => `aria-labelledby="${ids}"`;
+
+  const start = async (tabs: string, panels: string) => {
+    document.body.innerHTML = `<h2 id="heading">Parts</h2>
+      <div id="root" data-controller="stimeo--tabs">
+        <div role="tablist" aria-label="Parts" data-stimeo--tabs-target="list">${tabs}</div>
+        ${panels}</div>`;
+    application = Application.start();
+    application.register("stimeo--tabs", TabsController);
+    await tick();
+  };
+  const own = (role: string) =>
+    [...document.querySelectorAll<HTMLElement>(`[role="${role}"]`)].filter(
+      (each) => each.closest("[data-controller]")?.id === "root",
+    );
+  /** The panels in view for each tab, in the order of the tabs. */
+  const shownByEach = () =>
+    own("tab").map((each) => {
+      each.click();
+      return own("tabpanel")
+        .filter((panel) => !panel.hidden)
+        .map((panel) => panel.id)
+        .join(" ");
+    });
+
+  it.each<[string, string, string, string[]]>([
+    [
+      "the panel its aria-controls names",
+      tab("a", controls("pa")) + tab("b", controls("pb")) + tab("c", controls("pc")),
+      panel("pc") + panel("pa") + panel("pb"),
+      ["pa", "pb", "pc"],
+    ],
+    [
+      "the panel labelled by it, where it names none",
+      tab("a") + tab("b") + tab("c"),
+      panel("pc", labelledby("c")) + panel("pa", labelledby("a")) + panel("pb", labelledby("b")),
+      ["pa", "pb", "pc"],
+    ],
+    [
+      "the panel it names before the one labelled by it",
+      tab("a", controls("pb")) + tab("b", controls("pa")),
+      panel("pa", labelledby("a")) + panel("pb", labelledby("b")),
+      ["pb", "pa"],
+    ],
+    [
+      "the first panel among the several it names",
+      tab("a", controls("heading pc pb")) + tab("b", controls("pa")) + tab("c", controls("pb")),
+      panel("pa") + panel("pb") + panel("pc"),
+      ["pc", "pa", "pb"],
+    ],
+    [
+      "the panel that several elements label, it being one of them",
+      tab("a") + tab("b"),
+      panel("pb", labelledby("heading\nb")) + panel("pa", labelledby("a heading")),
+      ["pa", "pb"],
+    ],
+    [
+      "the panel it shares with another tab",
+      tab("a", controls("pa")) + tab("b", controls("pa")) + tab("c", controls("pc")),
+      panel("pa") + panel("pc"),
+      ["pa", "pa", "pc"],
+    ],
+    [
+      "the panel in its place, where nothing is named",
+      tab("a") + tab("b"),
+      panel("pa") + panel("pb"),
+      ["pa", "pb"],
+    ],
+    [
+      "the panel in its place, where the names lead nowhere",
+      tab("a", controls("p-a")) + tab("b", controls("")),
+      panel("pa", labelledby("t-a")) + panel("pb", labelledby("")),
+      ["pa", "pb"],
+    ],
+    [
+      "the panel in its place, where the tabs have no id and something else labels the panels",
+      tab("") + tab(""),
+      panel("pa", labelledby("heading")) + panel("pb", labelledby("heading")),
+      ["pa", "pb"],
+    ],
+    [
+      "no panel, where the one in its place is another tab's by its aria-controls",
+      tab("a", controls("p-a")) + tab("b", controls("heading pa")),
+      panel("pa") + panel("pb"),
+      ["", "pa"],
+    ],
+    [
+      "no panel, where the one in its place is labelled by another tab",
+      tab("a") + tab("b"),
+      panel("pa", labelledby("heading b")) + panel("pb"),
+      ["", "pa"],
+    ],
+  ])("shows for a tab %s", async (_, tabs, panels, expected) => {
+    await start(tabs, panels);
+
+    expect(shownByEach()).toEqual(expected);
+  });
+
+  it("shows no panel of tabs inside its own", async () => {
+    const inside = `<div id="inner" data-controller="stimeo--tabs">
+        <div role="tablist" aria-label="Inside" data-stimeo--tabs-target="list">
+          ${tab("c", controls("pc"))}${tab("d", controls("pd"))}</div>
+        ${panel("pc")}${panel("pd", labelledby("a"))}</div>`;
+    await start(
+      tab("a", controls("pd")) + tab("b", controls("pb")),
+      panel("pa").replace("></div>", `>${inside}</div>`) + panel("pb"),
+    );
+
+    expect(shownByEach()).toEqual(["pa", "pb"]);
+    expect(["pc", "pd"].map((id) => document.getElementById(id)?.hidden)).toEqual([false, true]);
   });
 });

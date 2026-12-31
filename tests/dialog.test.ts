@@ -7,7 +7,8 @@ import { expectUpperModalOnTop, openUpperModal, TARGET_SWAPS } from "./helpers/m
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import * as gap from "./helpers/target_gap";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
  * Behavioral tests for {@link DialogController}: the APG modal contract — focus
@@ -170,20 +171,15 @@ describe("DialogController", () => {
     const phrases = await captureSpeech({ container: dialog(), steps: 3 });
     expect(phrases).toEqual([
       "dialog, Confirm, modal",
-      "dialog, Confirm, modal",
       "heading, Confirm, level 2",
       "button, OK",
       "button, Cancel",
     ]);
   });
 
-  // Teardown check: disconnect() must drop the document-level keydown
-  // listener and revert the modal side effects (scroll lock, background inert)
-  // even though it leaves the markup as-is. A surviving listener would still act
-  // on the detached controller, so Escape closing the dialog would surface the
-  // leak. The test stays synchronous, so it calls disconnect() directly instead
-  // of removing the element and waiting for the MutationObserver delivery.
-  it("releases the global keydown listener and modal side effects on disconnect", () => {
+  // Call disconnect() directly to keep the dialog in the document. Once deferred
+  // cleanup runs, the page must be interactive and Escape must leave the dialog open.
+  it("releases the global keydown listener and modal side effects on disconnect", async () => {
     const background = document.getElementById("background") as HTMLElement;
     const root = document.querySelector("[data-controller='stimeo--dialog']") as HTMLElement;
     trigger().click();
@@ -194,6 +190,7 @@ describe("DialogController", () => {
     const controller = application.getControllerForElementAndIdentifier(root, "stimeo--dialog");
     if (!controller) throw new Error("dialog controller not found");
     controller.disconnect();
+    await flushMicrotasks();
 
     expect(document.body.style.overflow).toBe("");
     expect(background.inert).toBe(false);
@@ -678,4 +675,16 @@ describe("DialogController", () => {
       expect(document.body.style.overflow).toBe("hidden");
     });
   });
+});
+
+/** What DialogController writes, or reads, while the token of one of its targets is briefly away. */
+describe("DialogController with a target that is briefly not one", () => {
+  const open = (controller: gap.Actions) => void controller.open?.();
+  const close = (controller: gap.Actions) => void controller.close?.();
+
+  gap.describeTargetGap([
+    ...gap.gapCases("dialog", DialogController, gap.modal("dialog", "dialog"), "", {
+      trigger: gap.read(open, close),
+    }),
+  ]);
 });

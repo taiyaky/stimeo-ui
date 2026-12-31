@@ -12,80 +12,89 @@
     42 cells are reused for a different date every month, so availability has to
     be keyed by the date; the controller derives each cell's aria-disabled from
     this array on every paint. A range may still span such a day — it just cannot
-    end on one. %>
-<% blackout = [3.days.from_now, 4.days.from_now].map { |day| day.strftime("%Y-%m-%d") } %>
-<div class="drp demo-card" data-controller="stimeo--date-range-picker"
-     data-stimeo--date-range-picker-disabled-dates-value="<%= blackout.to_json %>"
-     data-stimeo--date-range-picker-selected-label-value="<%= t(
-       "components.date_range_picker.demo.selected_label",
-     ) %>">
-  <div class="drp__header">
-    <button class="drp__nav" type="button"
-            data-action="click->stimeo--date-range-picker#prev"
-            aria-label="<%= t("components.date_range_picker.demo.prev_month") %>">‹</button>
-    <span class="drp__label" id="drp-month" aria-live="polite"
-          data-stimeo--date-range-picker-target="monthLabel"></span>
-    <button class="drp__nav" type="button"
-            data-action="click->stimeo--date-range-picker#next"
-            aria-label="<%= t("components.date_range_picker.demo.next_month") %>">›</button>
-  </div>
+    end on one, so the last day of a month, where "This month" ends, is never one.
+    demos--field-readout is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/date_range_picker.
+    Save it as app/javascript/controllers/demos/field_readout_controller.js. %>
+<% upcoming = (3..5).map { |days| days.days.from_now.to_date }
+   blackout = upcoming.reject { |day| day == day.end_of_month }.first(2) %>
+<div data-controller="demos--field-readout"
+     data-demos--field-readout-empty-value="<%= t("catalog.readout.empty") %>"
+     data-action="change->demos--field-readout#update
+                  stimeo--date-range-picker:reconcile->demos--field-readout#update">
+  <div class="drp demo-card" data-controller="stimeo--date-range-picker"
+       data-stimeo--date-range-picker-disabled-dates-value="<%= blackout.to_json %>"
+       data-stimeo--date-range-picker-selected-label-value="<%= t(
+         "components.date_range_picker.demo.selected_label",
+       ) %>">
+    <div class="drp__header">
+      <button class="drp__nav" type="button"
+              data-action="click->stimeo--date-range-picker#prev"
+              aria-label="<%= t("components.date_range_picker.demo.prev_month") %>">‹</button>
+      <span class="drp__label" id="drp-month" aria-live="polite"
+            data-stimeo--date-range-picker-target="monthLabel"></span>
+      <button class="drp__nav" type="button"
+              data-action="click->stimeo--date-range-picker#next"
+              aria-label="<%= t("components.date_range_picker.demo.next_month") %>">›</button>
+    </div>
 
-  <div class="drp__weekdays" aria-hidden="true">
-    <% t("components.date_range_picker.demo.weekdays").each do |day| %>
-      <span class="drp__weekday"><%= day %></span>
-    <% end %>
-  </div>
+    <div class="drp__weekdays" aria-hidden="true">
+      <% t("components.date_range_picker.demo.weekdays").each do |day| %>
+        <span class="drp__weekday"><%= day %></span>
+      <% end %>
+    </div>
 
-  <div class="drp__grid" role="grid" aria-labelledby="drp-month"
-       data-stimeo--date-range-picker-target="grid">
-    <% 6.times do %>
-      <div class="drp__row" role="row">
-        <% 7.times do %>
-          <button class="drp__cell" type="button" role="gridcell" tabindex="-1"
-                  data-stimeo--date-range-picker-target="cell"
-                  data-action="click->stimeo--date-range-picker#selectDate
-                               mouseenter->stimeo--date-range-picker#previewTo
-                               focus->stimeo--date-range-picker#previewTo
-                               keydown->stimeo--date-range-picker#onKeydown"></button>
-        <% end %>
-      </div>
-    <% end %>
-  </div>
+    <div class="drp__grid" role="grid" aria-labelledby="drp-month"
+         data-stimeo--date-range-picker-target="grid">
+      <% 6.times do %>
+        <div class="drp__row" role="row">
+          <% 7.times do %>
+            <button class="drp__cell" type="button" role="gridcell" tabindex="-1"
+                    data-stimeo--date-range-picker-target="cell"
+                    data-action="click->stimeo--date-range-picker#selectDate
+                                 mouseenter->stimeo--date-range-picker#previewTo
+                                 focus->stimeo--date-range-picker#previewTo
+                                 keydown->stimeo--date-range-picker#onKeydown"></button>
+          <% end %>
+        </div>
+      <% end %>
+    </div>
 
-  <div class="drp__presets" role="group"
-       aria-label="<%= t("components.date_range_picker.demo.presets_label") %>">
-    <button class="drp__preset" type="button" data-range="today"
-            data-action="click->stimeo--date-range-picker#applyPreset">
-      <%= t("components.date_range_picker.demo.preset_today") %>
-    </button>
-    <button class="drp__preset" type="button" data-range="last7"
-            data-action="click->stimeo--date-range-picker#applyPreset">
-      <%= t("components.date_range_picker.demo.preset_last7") %>
-    </button>
-    <button class="drp__preset" type="button" data-range="thisMonth"
-            data-action="click->stimeo--date-range-picker#applyPreset">
-      <%= t("components.date_range_picker.demo.preset_this_month") %>
-    </button>
-  </div>
+    <div class="drp__presets" role="group"
+         aria-label="<%= t("components.date_range_picker.demo.presets_label") %>">
+      <button class="drp__preset" type="button" data-range="today"
+              data-action="click->stimeo--date-range-picker#applyPreset">
+        <%= t("components.date_range_picker.demo.preset_today") %>
+      </button>
+      <button class="drp__preset" type="button" data-range="last7"
+              data-action="click->stimeo--date-range-picker#applyPreset">
+        <%= t("components.date_range_picker.demo.preset_last7") %>
+      </button>
+      <button class="drp__preset" type="button" data-range="thisMonth"
+              data-action="click->stimeo--date-range-picker#applyPreset">
+        <%= t("components.date_range_picker.demo.preset_this_month") %>
+      </button>
+    </div>
 
-  <span class="drp__status" role="status" aria-live="polite" aria-atomic="true">
-    <span class="visually-hidden">
-      <%= t("components.date_range_picker.demo.range_selected") %>
+    <span class="drp__status" role="status" aria-live="polite" aria-atomic="true">
+      <span class="visually-hidden">
+        <%= t("components.date_range_picker.demo.range_selected") %>
+      </span>
+      <span data-stimeo--date-range-picker-target="status"></span>
     </span>
-    <span data-stimeo--date-range-picker-target="status"></span>
-  </span>
 
-  <%# The note describes the two unavailable dates relative to today. %>
-  <p class="drp__note"><%= t("components.date_range_picker.demo.blackout_note") %></p>
+    <%# The note describes the two unavailable dates relative to today. %>
+    <p class="drp__note"><%= t("components.date_range_picker.demo.blackout_note") %></p>
 
-  <input type="hidden" name="start_date" data-stimeo--date-range-picker-target="startField" />
-  <input type="hidden" name="end_date" data-stimeo--date-range-picker-target="endField" />
+    <input type="hidden" name="start_date" data-stimeo--date-range-picker-target="startField" />
+    <input type="hidden" name="end_date" data-stimeo--date-range-picker-target="endField" />
+  </div>
+
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.field") %></span>
+    <span class="demo-readout__value" data-demos--field-readout-target="output"
+          data-action="turbo:morph-element->demos--field-readout#update">—</span>
+  </p>
 </div>
-
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.field") %></span>
-  <span class="demo-readout__value" data-readout
-        data-empty-text="<%= t("catalog.readout.empty") %>">—</span>
-</p>

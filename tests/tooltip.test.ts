@@ -8,7 +8,7 @@ import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
  * Behavioral tests for {@link TooltipController}: hover/focus show-hide with
@@ -82,7 +82,29 @@ describe("TooltipController", () => {
     focus(trigger(), "focusin");
     expect(content().hidden).toBe(false);
     focus(trigger(), "focusout");
+    vi.advanceTimersByTime(0);
     expect(content().hidden).toBe(true);
+  });
+
+  it("hides at once as focus goes to another element", () => {
+    focus(trigger(), "focusin");
+    trigger().dispatchEvent(
+      new FocusEvent("focusout", { bubbles: true, relatedTarget: document.body }),
+    );
+    expect(content().hidden).toBe(true);
+  });
+
+  it("reports nothing where the browser takes the focus off an element that leaves", async () => {
+    const events: string[] = [];
+    for (const name of ["open", "close"]) {
+      root().addEventListener(`stimeo--tooltip:${name}`, () => events.push(name));
+    }
+    focus(trigger(), "focusin");
+    focus(trigger(), "focusout");
+    root().remove();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(events).toEqual(["open"]);
   });
 
   it("respects showDelay before revealing", async () => {
@@ -205,6 +227,7 @@ describe("TooltipController", () => {
     fire(trigger(), "mouseleave");
     expect(content().hidden).toBe(false);
     focus(trigger(), "focusout");
+    vi.advanceTimersByTime(0);
     expect(content().hidden).toBe(true);
   });
 
@@ -240,7 +263,7 @@ describe("TooltipController", () => {
     // dismisses the newest layer, never the stale tooltip under focus.
     let aboveDismissed = 0;
     const above = new EscapeLayer();
-    above.activate(document, { onDismiss: () => aboveDismissed++ });
+    above.activate(document, { onDismiss: () => aboveDismissed++, regions: () => [] });
     const first = pressKey(trigger(), "Escape");
     expect(first.defaultPrevented).toBe(true);
     expect(aboveDismissed).toBe(1);
@@ -257,7 +280,7 @@ describe("TooltipController", () => {
 
     let aboveDismissed = 0;
     const above = new EscapeLayer();
-    above.activate(document, { onDismiss: () => aboveDismissed++ });
+    above.activate(document, { onDismiss: () => aboveDismissed++, regions: () => [] });
     try {
       // A show request while the tooltip is already shown leaves the state, and
       // so the order of the Escape stack, where it was.
@@ -314,6 +337,7 @@ describe("TooltipController", () => {
     await start('data-stimeo--tooltip-show-delay-value="200"');
     fire(trigger(), "mouseenter");
     controller().disconnect();
+    await flushMicrotasks();
     vi.advanceTimersByTime(500);
     expect(content().hidden).toBe(true);
   });
@@ -324,13 +348,15 @@ describe("TooltipController", () => {
     fire(trigger(), "mouseenter");
     fire(trigger(), "mouseleave");
     controller().disconnect();
+    await flushMicrotasks();
     vi.advanceTimersByTime(200);
     expect(content().hidden).toBe(false);
   });
 
-  it("removes the document Escape listener on disconnect while open", () => {
+  it("removes the document Escape listener on disconnect while open", async () => {
     fire(trigger(), "mouseenter");
     controller().disconnect();
+    await flushMicrotasks();
     const event = typeKey(document, "Escape");
     expect(event.defaultPrevented).toBe(false);
     expect(content().hidden).toBe(false);
@@ -356,10 +382,14 @@ describe("TooltipController", () => {
     expect(content().hidden).toBe(false);
   });
 
-  it("forgets a focus from before the same instance reconnected", async () => {
+  it.each([
+    ["at once", 0],
+    ["later", 1],
+  ])("forgets a focus from before the same instance reconnected %s", async (_, turns) => {
     fire(trigger(), "focusin");
     await vi.advanceTimersByTimeAsync(1000);
     controller().disconnect();
+    if (turns > 0) await vi.advanceTimersByTimeAsync(turns);
     controller().connect();
     fire(trigger(), "mouseenter");
     await vi.advanceTimersByTimeAsync(1000);
@@ -718,6 +748,7 @@ describe("TooltipController", () => {
       await start('data-stimeo--tooltip-show-delay-value="200"');
       capture.clear();
       controller().disconnect();
+      await flushMicrotasks();
       controller().show();
       expect(vi.getTimerCount()).toBe(1);
       controller().connect();
@@ -736,6 +767,7 @@ describe("TooltipController", () => {
       // Stimulus tears down the controller first, then each of its targets.
       controller().disconnect();
       controller().contentTargetDisconnected(shown);
+      await flushMicrotasks();
       expect(shown.hidden).toBe(false);
       expect(pressEscape()).toBe(false);
       window.dispatchEvent(new Event("scroll"));
@@ -757,6 +789,7 @@ describe("TooltipController", () => {
       controller().contentTargetDisconnected(departed);
       controller().disconnect();
       controller().contentTargetDisconnected(departed);
+      await flushMicrotasks();
       expect(pressEscape()).toBe(false);
       expect(capture.names()).toEqual(["open"]);
     });

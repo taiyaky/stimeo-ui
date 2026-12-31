@@ -1,14 +1,19 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ComboboxController } from "../src/controllers/combobox_controller";
+import { StateRegions } from "../src/utils/state_regions";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { query } from "./helpers/dom";
 import { captureFieldCommits } from "./helpers/field_commits";
 import { composeDraft } from "./helpers/ime";
 import { keyEvent, press as pressKey } from "./helpers/keyboard";
+import { leaseHost } from "./helpers/lease_host";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
-import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import { withoutAttribute } from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link ComboboxController}: list-autocomplete filtering,
@@ -597,6 +602,17 @@ describe("ComboboxController", () => {
     expect(input().getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("consumes the repeats of a held Escape without closing the list", () => {
+    type("ap");
+    expect(pressKey(input(), "Escape", { repeat: true }).defaultPrevented).toBe(true);
+    expect(list().hidden).toBe(false);
+
+    // With the list closed the widget owns no Escape, held or not.
+    press("Escape");
+    expect(list().hidden).toBe(true);
+    expect(pressKey(input(), "Escape", { repeat: true }).defaultPrevented).toBe(false);
+  });
+
   it("leaves Escape unconsumed while the list is closed", () => {
     input().focus();
     controller().close();
@@ -679,7 +695,7 @@ describe("ComboboxController", () => {
 
     const before = await captureSpeech({ container: root, steps: 4 });
     expect(before).toEqual([
-      "combobox, Fruit, ap, has popup listbox, expanded, autocomplete in list, 1 control",
+      "combobox, Fruit, ap, expanded, has popup listbox, autocomplete in list, 1 control",
       "listbox, orientated vertically",
       "option, Apple, not selected, position 1, set size 2",
       "option, Apricot, not selected, position 2, set size 2",
@@ -689,7 +705,7 @@ describe("ComboboxController", () => {
     press("ArrowDown");
     const after = await captureSpeech({ container: root, steps: 4 });
     expect(after).toEqual([
-      "combobox, Fruit, ap, has popup listbox, expanded, active descendant Apple, autocomplete in list, 1 control",
+      "combobox, Fruit, ap, expanded, has popup listbox, active descendant Apple, autocomplete in list, 1 control",
       "listbox, orientated vertically",
       "option, Apple, selected, position 1, set size 2",
       "option, Apricot, not selected, position 2, set size 2",
@@ -1024,6 +1040,27 @@ describe("ComboboxController", () => {
 
     expect(list().hidden).toBe(true);
     expect(selected).toEqual(["apricot"]);
+  });
+
+  it("closes and reports a local choice after Stimulus delivers the input removal", async () => {
+    type("ap");
+    const field = input();
+    const changes = vi.fn();
+    field.addEventListener("change", changes);
+    const selected: unknown[] = [];
+    root().addEventListener("stimeo--combobox:selected", (event) => {
+      selected.push((event as CustomEvent).detail);
+    });
+
+    field.remove();
+    await tick();
+    expect(list().hidden).toBe(false);
+    option("opt-apricot").click();
+
+    expect(list().hidden).toBe(true);
+    expect(selected).toEqual([{ value: "apricot", reason: "user" }]);
+    expect(field.value).toBe("ap");
+    expect(changes).not.toHaveBeenCalled();
   });
 
   it("registers the outside-click listener when the input arrives after connect", async () => {
@@ -1463,6 +1500,7 @@ describe("ComboboxController", () => {
       const popup = list();
       const targetAttribute = "data-stimeo--combobox-target";
       popup.removeAttribute(targetAttribute);
+      await tick();
       expect(option("opt-apple").hidden).toBe(false);
 
       expect(press("ArrowDown")).toBe(false);
@@ -1864,6 +1902,49 @@ describe("ComboboxController", () => {
     });
   });
 
+  it.each(["available", "disabled", "missing"])(
+    "moves focus before hiding an empty result with the input %s",
+    async (state) => {
+      const region = document.createElement("div");
+      region.setAttribute("data-stimeo--combobox-target", "empty");
+      const reset = document.createElement("button");
+      region.append(reset);
+      root().append(region);
+      await tick();
+      const field = input();
+      field.value = "zzz";
+      controller().filter();
+      expect(region.hidden).toBe(false);
+      reset.focus();
+      if (state === "disabled") field.disabled = true;
+      if (state === "missing") field.remove();
+      const destination = state === "available" ? field : root();
+      const observed: HTMLElement["hidden"][] = [];
+      destination.addEventListener("focus", () => observed.push(region.hidden));
+      controller().close();
+      expect(observed).toEqual([false]);
+      expect(document.activeElement).toBe(destination);
+      expect(region.hidden).toBe(true);
+      expect(list().hidden).toBe(true);
+      if (field.isConnected) expect(field.getAttribute("aria-expanded")).toBe("false");
+      expect(root().getAttribute("tabindex")).toBe(state === "available" ? null : "-1");
+      if (state === "missing") {
+        application = await restoreFromCache(application, (restored) =>
+          restored.register("stimeo--combobox", ComboboxController),
+        );
+        expect(destination.hasAttribute("tabindex")).toBe(false);
+        expect(root()).not.toBe(destination);
+        expect(root().hasAttribute("tabindex")).toBe(false);
+        return;
+      }
+      destination.blur();
+      expect(root().hasAttribute("tabindex")).toBe(false);
+      field.disabled = false;
+      field.focus();
+      expect(list().hidden).toBe(false);
+    },
+  );
+
   describe("the declared empty-state region", () => {
     // The region is a declared target that sits OUTSIDE the listbox: it is what the
     // page shows in place of options, so `role="listbox"` never owns it.
@@ -1909,6 +1990,41 @@ describe("ComboboxController", () => {
       field(host).value = value;
       field(host).dispatchEvent(new Event("input", { bubbles: true }));
     };
+
+    it.each([
+      ["connected", "input"],
+      ["unloaded", "#next"],
+      ["target removed", "#previous"],
+    ])(
+      "moves focus before another owner stops showing the empty result (%s)",
+      async (state, selector) => {
+        const host = await mountWithRegion(`
+          <button id="previous">Previous</button>
+          <button hidden data-stimeo--combobox-target="empty">Clear search</button>
+          <button id="next">Next</button>`);
+        const region = emptyRegion(host);
+        const cover = new StateRegions({ whenTrue: () => [region] }, leaseHost("other-owner"));
+        expect(region.hidden).toBe(true);
+        cover.reflect(region, true);
+        region.focus();
+        if (state === "unloaded") application.unload("stimeo--combobox");
+        if (state === "target removed") {
+          region.removeAttribute("data-stimeo--combobox-target");
+          query<HTMLButtonElement>("#next", host).disabled = true;
+        }
+        await tick();
+        expect(region.hidden).toBe(false);
+        expect(document.activeElement).toBe(region);
+
+        const destination = query(selector, host);
+        const onFocus = vi.fn(() => region.hidden);
+        destination.addEventListener("focus", onFocus);
+        cover.release(region);
+        expect(onFocus).toHaveReturnedWith(false);
+        expect(region.hidden).toBe(true);
+        expect(document.activeElement).toBe(destination);
+      },
+    );
 
     it("shows the region while nothing matches and hides it once an option does", async () => {
       // Which side the region is on is a pure function of the empty state, so it
@@ -2000,6 +2116,8 @@ const option = (id: string, name = "Alice Smith") =>
 describe("ComboboxController remote association", () => {
   const sourceAttribute = "data-stimeo--combobox-source-url-value";
   let application: Application;
+  /** What the server renders inside the form. */
+  let authored: string;
   let form: HTMLFormElement;
   let host: HTMLElement;
   let input: HTMLInputElement;
@@ -2017,8 +2135,7 @@ describe("ComboboxController remote association", () => {
     requests.length = 0;
     fetchOptions.mockClear();
     vi.stubGlobal("fetch", fetchOptions);
-    document.body.innerHTML = `
-      <form>
+    authored = `
         <div data-controller="stimeo--combobox" data-stimeo--combobox-source-url-value="/assignees?scope=task">
           <input id="query" role="combobox" aria-controls="choices" aria-expanded="false"
                  aria-autocomplete="list" aria-label="Assignee" value="Alice Smith"
@@ -2032,8 +2149,8 @@ describe("ComboboxController remote association", () => {
           <p id="status" role="status" data-stimeo--combobox-target="status"></p>
           <button type="button" hidden data-stimeo--combobox-target="retry"
                   data-action="click->stimeo--combobox#retry">Retry</button>
-        </div>
-      </form>`;
+        </div>`;
+    document.body.innerHTML = `<form>${authored}</form>`;
     form = document.querySelector("form") as HTMLFormElement;
     host = form.querySelector("[data-controller]") as HTMLElement;
     input = document.querySelector("#query") as HTMLInputElement;
@@ -2069,6 +2186,33 @@ describe("ComboboxController remote association", () => {
   const startSearch = () => vi.advanceTimersByTimeAsync(150);
   const submitted = () => new FormData(form).get("assignee_id");
   const signal = (index: number) => fetchOptions.mock.calls[index]?.[1].signal;
+
+  it.each(["neither", "input", "field"] as const)(
+    "requires both fields to commit a clicked remote result when %s is removed",
+    async (removed) => {
+      const changes = vi.fn();
+      const selected = vi.fn();
+      field.addEventListener("change", changes);
+      host.addEventListener("stimeo--combobox:selected", selected);
+      input.focus();
+      await startSearch();
+      await answer(0, option("57", "Someone Else"));
+      if (removed !== "neither") {
+        ({ input, field })[removed].remove();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      const result = query("#assignee-57", list);
+      expect(list.hidden).toBe(false);
+      expect(result.hidden).toBe(false);
+      result.click();
+
+      const accepted = removed === "neither";
+      expect(input.value).toBe(accepted ? "Someone Else" : "Alice Smith");
+      expect(field.value).toBe(accepted ? "57" : "42");
+      expect(changes).toHaveBeenCalledTimes(accepted ? 1 : 0);
+      expect(selected).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    },
+  );
 
   it("keeps the saved pair when a result omits its ID and commits a same-name ID through the field", async () => {
     const changes = vi.fn();
@@ -2197,7 +2341,7 @@ describe("ComboboxController remote association", () => {
     expect(submitted()).toBe("42");
   });
 
-  it("uses a newly declared source while open and repaints after a retained list morph", async () => {
+  it("uses a newly declared source while open", async () => {
     input.focus();
     await startSearch();
     input.parentElement?.setAttribute("data-stimeo--combobox-source-url-value", "/other");
@@ -2208,14 +2352,125 @@ describe("ComboboxController remote association", () => {
     await answer(0, option("42", "Old source"));
     await answer(1, option("57", "New source"));
     expect(list.textContent).toBe("New source");
-
-    list.replaceChildren();
-    list.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
-    await vi.advanceTimersByTimeAsync(0);
-    await startSearch();
-    await answer(2, option("62", "After morph"));
-    expect(list.textContent).toBe("After morph");
     expect(submitted()).toBe("42");
+  });
+
+  describe("across a Turbo morph", () => {
+    /** Morphs the form into what the server renders for it, which has no results in the list. */
+    const refresh = async (label = "Alice Smith", id = "42", query = "query") => {
+      const rendered = document.createElement("form");
+      rendered.innerHTML = authored
+        .replace('id="query"', `id="${query}"`)
+        .replace('value="Alice Smith"', `value="${label}"`)
+        .replace('value="42"', `value="${id}"`);
+      morphElement(form, rendered);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const active = () => input.getAttribute("aria-activedescendant");
+    const results = option("57") + option("58", "Alice Jones");
+
+    it("keeps the results, the active option and the query without another request", async () => {
+      input.focus();
+      type("ali");
+      expect(submitted()).toBe("");
+      await startSearch();
+      await answer(0, results);
+      pressKey(input, "ArrowDown");
+      pressKey(input, "ArrowDown");
+      const shown = [...list.children];
+      expect([active(), status.textContent]).toEqual(["assignee-58", "2 found."]);
+
+      await refresh();
+      await startSearch();
+      expect([...list.children]).toEqual(shown);
+      expect(list.hidden).toBe(false);
+      expect([active(), status.textContent]).toEqual(["assignee-58", "2 found."]);
+      expect([input.value, submitted()]).toEqual(["ali", ""]);
+      expect(shown.map((each) => each.getAttribute("aria-selected"))).toEqual(["false", "true"]);
+      expect(fetchOptions).toHaveBeenCalledTimes(1);
+
+      pressKey(input, "Enter");
+      expect([input.value, submitted()]).toEqual(["Alice Jones", "58"]);
+      await refresh();
+      expect([input.value, submitted()]).toEqual(["Alice Smith", "42"]);
+      type("Alice Smith");
+      expect(submitted()).toBe("42");
+    });
+
+    it("leaves results alone that the morph leaves alone", async () => {
+      input.focus();
+      await startSearch();
+      await answer(0, results);
+      const replace = vi.spyOn(list, "replaceChildren");
+      host.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(replace).not.toHaveBeenCalled();
+      expect(list.childElementCount).toBe(2);
+    });
+
+    it("goes on with the search that is loading", async () => {
+      input.focus();
+      type("ali");
+      await startSearch();
+      await refresh();
+      expect(signal(0)?.aborted).toBe(false);
+      expect(status.textContent).toBe("Searching…");
+      await answer(0, results);
+      expect(list.childElementCount).toBe(2);
+      expect(fetchOptions).toHaveBeenCalledTimes(1);
+    });
+
+    it("searches again where the server renders another choice than the query's", async () => {
+      input.focus();
+      type("ali");
+      await startSearch();
+      await answer(0, results);
+      form.dispatchEvent(new CustomEvent("turbo:submit-start", { bubbles: true }));
+      await refresh("Bob Brown", "72");
+      expect([input.value, submitted(), list.childElementCount]).toEqual(["Bob Brown", "72", 0]);
+      await startSearch();
+      expect(fetchOptions.mock.calls[1]?.[0].searchParams.get("q")).toBe("");
+      type("Bob Brown");
+      expect(submitted()).toBe("72");
+    });
+
+    it("closes and drops the results where the input is another item's", async () => {
+      input.focus();
+      await startSearch();
+      await answer(0, results);
+      pressKey(input, "ArrowDown");
+      await refresh("Bob Brown", "72", "query-2");
+      const next = document.querySelector("#query-2") as HTMLInputElement;
+      expect(next.getAttribute("aria-expanded")).toBe("false");
+      expect([list.hidden, list.childElementCount]).toEqual([true, 0]);
+      pressKey(next, "Enter");
+      expect([next.value, submitted()]).toEqual(["Bob Brown", "72"]);
+      expect(fetchOptions).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it.each([
+    ["is loading", false],
+    ["found its results", true],
+  ])("goes on with a search that %s as the combobox moves within the page", async (_, isReady) => {
+    input.focus();
+    type("ali");
+    await startSearch();
+    const results = option("57") + option("58", "Alice Jones");
+    if (isReady) await answer(0, results);
+    const container = document.createElement("section");
+    host.replaceWith(container);
+    container.append(host);
+    await startSearch();
+    if (!isReady) await answer(0, results);
+
+    expect(signal(0)?.aborted).toBe(false);
+    expect([list.hidden, list.childElementCount, status.textContent]).toEqual([
+      false,
+      2,
+      "2 found.",
+    ]);
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
   });
 
   it("drops a pending search after reset and restores the form's initial pair", async () => {
@@ -2252,13 +2507,11 @@ describe("ComboboxController remote association", () => {
     list.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(0);
     expect(input.getAttribute("aria-expanded")).toBe("true");
-    expect(status.textContent).toBe("Searching…");
+    expect(status.textContent).toBe("1 found.");
     type("New saved name");
     expect(submitted()).toBe("72");
     await startSearch();
-    expect(fetchOptions.mock.calls[1]?.[0].searchParams.get("q")).toBe("");
-    await answer(1, option("57"));
-    expect(submitted()).toBe("72");
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
   });
 
   it("cancels a closed remote request on source removal and retains the new local state", async () => {
@@ -2272,13 +2525,12 @@ describe("ComboboxController remote association", () => {
     expect(list.childElementCount).toBe(0);
 
     status.textContent = "Page-owned status";
-    input.setAttribute("aria-expanded", "true");
     for (const name of ["loading", "results", "empty", "error"]) {
       host.setAttribute(`data-stimeo--combobox-${name}-message-value`, "Authored copy");
     }
     input.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(0);
-    expect(input.getAttribute("aria-expanded")).toBe("true");
+    expect(input.getAttribute("aria-expanded")).toBe("false");
     expect(status.textContent).toBe("Page-owned status");
     expect(fetchOptions).toHaveBeenCalledTimes(1);
   });
@@ -2327,6 +2579,120 @@ describe("ComboboxController remote association", () => {
     expect(submitted()).toBe("62");
     await answer(1, option("57", "Current option"));
     expect(list.textContent).toBe("Current option");
+  });
+
+  describe("with another target beside the one in use", () => {
+    const token = "data-stimeo--combobox-target";
+    /** Every ID the form submits, one for each field in it. */
+    const allSubmitted = () => new FormData(form).getAll("assignee_id");
+    const settles = () => vi.advanceTimersByTimeAsync(0);
+    /** Searches by typing, and moves to the option the answer carries. */
+    const reachOption = async () => {
+      type("alias");
+      await startSearch();
+      await answer(0, option("57"));
+      pressKey(input, "ArrowDown");
+      expect(input.getAttribute("aria-activedescendant")).toBe("assignee-57");
+    };
+    const twin = <T extends HTMLElement>(element: T) => {
+      const copy = element.cloneNode() as T;
+      copy.id = `twin-${element.id}`;
+      return copy;
+    };
+
+    it("submits the new ID through a field that has just been put ahead, and the one behind", async () => {
+      field.after(twin(field));
+      field.value = "42";
+      await settles();
+      await reachOption();
+      const ahead = twin(field);
+      ahead.value = "42";
+
+      field.before(ahead);
+      pressKey(input, "Enter");
+
+      expect(ahead.value).toBe("57");
+      expect(field.value).toBe("57");
+    });
+
+    it("clears the ID in every field it wrote when the label is edited", async () => {
+      await reachOption();
+      pressKey(input, "Enter");
+      const ahead = twin(field);
+      ahead.value = "57";
+      field.before(ahead);
+
+      type("bob");
+
+      expect(allSubmitted()).toEqual(["", ""]);
+    });
+
+    it.each(["field", "input", "list"] as const)(
+      "takes a choice made while the attribute of its %s is away and another one stands first",
+      async (name) => {
+        const held = { field, input, list }[name];
+        const behind = twin(held);
+        held.after(behind);
+        await settles();
+        await reachOption();
+        const commits = vi.fn();
+        const chosen = vi.fn();
+        form.addEventListener("change", commits);
+        host.addEventListener("stimeo--combobox:selected", chosen);
+
+        withoutAttribute(held, token, () => pressKey(input, "Enter"));
+        await settles();
+
+        expect(field.value).toBe("57");
+        expect(input.value).toBe("Alice Smith");
+        expect(list.hidden).toBe(true);
+        expect(commits).toHaveBeenCalledTimes(1);
+        expect(chosen).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(["field", "input"] as const)(
+      "keeps a failed search open to a retry while the attribute of its %s is away",
+      async (name) => {
+        const held = { field, input }[name];
+        const behind = twin(held);
+        held.after(behind);
+        behind.value = name === "input" ? "alias" : "";
+        await settles();
+        input.focus();
+        type("alias");
+        await startSearch();
+        await answer(0, "", 503);
+        const shown: { withdrawn: HTMLElement["hidden"]; retried: number } = {
+          withdrawn: true,
+          retried: 0,
+        };
+
+        withoutAttribute(held, token, () => {
+          pressKey(input, "Tab");
+          shown.withdrawn = retry.hidden;
+          retry.click();
+          shown.retried = fetchOptions.mock.calls.length;
+        });
+
+        expect(shown).toEqual({ withdrawn: false, retried: 2 });
+      },
+    );
+
+    it.each(["field", "input", "list"] as const)(
+      "searches again once another %s has taken the place of the one searched for",
+      async (name) => {
+        const held = { field, input, list }[name];
+        await reachOption();
+        const ahead = twin(held);
+
+        held.before(ahead);
+        await settles();
+        await startSearch();
+
+        expect(fetchOptions).toHaveBeenCalledTimes(2);
+      },
+    );
   });
 
   it("adopts a replacement input's saved label while the field and list stay in place", async () => {
@@ -2437,6 +2803,119 @@ describe("ComboboxController remote association", () => {
     expect(fetchOptions).toHaveBeenCalledTimes(2);
   });
 
+  describe("the retry button with focus", () => {
+    const fail = async () => {
+      input.focus();
+      type("alias");
+      await startSearch();
+      await answer(0, "", 503);
+      pressKey(input, "Tab");
+      retry.focus();
+      expect([retry.hidden, list.hidden]).toEqual([false, true]);
+    };
+    const ask = (address: string) => () => host.setAttribute(sourceAttribute, address);
+
+    it.each([
+      ["another address", ask("/second-source"), () => input],
+      ["no address", () => host.removeAttribute(sourceAttribute), () => input],
+      ["no query field", () => input.remove(), () => host],
+      [
+        "another address and a query field out of use",
+        () => {
+          input.disabled = true;
+          ask("/second-source")();
+        },
+        () => host,
+      ],
+    ])("hands it on before it hides, with %s", async (_, change, destination) => {
+      await fail();
+      const observed: HTMLElement["hidden"][] = [];
+      const next = destination();
+      next.addEventListener("focus", () => observed.push(retry.hidden));
+
+      change();
+      await startSearch();
+
+      expect(observed).toEqual([false]);
+      expect(document.activeElement).toBe(next);
+      expect([retry.hidden, list.hidden]).toEqual([true, true]);
+      expect(fetchOptions).toHaveBeenCalledTimes(1);
+      expect(host.getAttribute("tabindex")).toBe(next === host ? "-1" : null);
+      next.blur();
+      expect(host.hasAttribute("tabindex")).toBe(false);
+    });
+
+    it("hands it on to the query field the page empties, which searches again", async () => {
+      await fail();
+
+      type("");
+      await startSearch();
+
+      expect(document.activeElement).toBe(input);
+      expect([retry.hidden, list.hidden]).toEqual([true, false]);
+      expect(fetchOptions).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps it while the search stays failed", async () => {
+      await fail();
+
+      host.setAttribute("data-stimeo--combobox-error-message-value", "No answer");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(status.textContent).toBe("No answer");
+      expect(retry.hidden).toBe(false);
+      expect(document.activeElement).toBe(retry);
+    });
+
+    it("keeps it as the combobox moves within the page, which says nothing again", async () => {
+      await fail();
+      const said = new MutationObserver(() => {});
+      const wrapper = document.createElement("section");
+      form.append(wrapper);
+
+      wrapper.append(host);
+      retry.focus();
+      said.observe(status, { childList: true });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(retry.hidden).toBe(false);
+      expect(document.activeElement).toBe(retry);
+      expect(said.takeRecords()).toEqual([]);
+      said.disconnect();
+    });
+
+    it("leaves focus the user has elsewhere", async () => {
+      await fail();
+      const elsewhere = document.createElement("button");
+      document.body.append(elsewhere);
+      elsewhere.focus();
+
+      ask("/second-source")();
+      await startSearch();
+
+      expect(retry.hidden).toBe(true);
+      expect(document.activeElement).toBe(elsewhere);
+    });
+  });
+
+  it.each([
+    ["the name chosen before, which has none", "Bob Jones", ""],
+    ["the name it brought back", "Alice Smith", "42"],
+  ])("after a choice, a query and a reset, submits the ID of %s", async (_, name, id) => {
+    input.focus();
+    await startSearch();
+    await answer(0, option("57", "Bob Jones"));
+    list.querySelector("li")?.click();
+    expect(submitted()).toBe("57");
+    type("Bob Jones x");
+    form.reset();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.activeElement).toBe(input);
+    expect([input.value, submitted()]).toEqual(["Alice Smith", "42"]);
+    type(name);
+    expect(submitted()).toBe(id);
+  });
+
   it("preserves a saved pair on unrelated or cancelled resets and adopts a restored pair", async () => {
     const other = document.createElement("form");
     document.body.append(other);
@@ -2458,6 +2937,28 @@ describe("ComboboxController remote association", () => {
     type("Alice Smith");
     expect(submitted()).toBe("42");
   });
+
+  it.each([
+    ["42", "42"],
+    ["", ""],
+    [null, ""],
+  ])(
+    "takes a choice back out of a hidden field on a reset, down to the value %j",
+    async (value, id) => {
+      field.type = "hidden";
+      if (value === null) field.removeAttribute("value");
+      else field.value = value;
+      input.focus();
+      await startSearch();
+      await answer(0, option("57", "Second assignee"));
+      list.querySelector("li")?.click();
+      expect([input.value, submitted()]).toEqual(["Second assignee", "57"]);
+      form.reset();
+      await vi.advanceTimersByTimeAsync(0);
+      expect([input.value, submitted()]).toEqual(["Alice Smith", id]);
+      expect(field.getAttribute("value")).toBe(value);
+    },
+  );
 
   it("reports malformed top-level text and leaves a newer successful request on a late HTTP error", async () => {
     type("invalid fragment");

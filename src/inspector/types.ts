@@ -74,6 +74,12 @@ export interface ControllerManifest {
    */
   readonly actionCompletion: readonly ActionCompletionRule[];
   /**
+   * Actions some element of the scope has to run, because the controller never
+   * runs them itself. See {@link ExpectedActionRule}. A reader without this field
+   * skips the check.
+   */
+  readonly expectedActions?: readonly ExpectedActionRule[];
+  /**
    * Accessibility requirements the *consumer's markup* must satisfy (stage 3):
    * ARIA attributes the controller does **not** set at runtime and therefore
    * relies on the author to provide (e.g. a dialog's `role`/`aria-modal`/name).
@@ -114,6 +120,11 @@ export interface ControllerManifest {
    * can see it.
    */
   readonly compositions: readonly CompositionRule[];
+  /**
+   * Events of this controller that must not run some actions of another one. See
+   * {@link EventConflictRule}. A reader without this field skips the check.
+   */
+  readonly eventConflicts?: readonly EventConflictRule[];
   /**
    * Required companion controllers (stage 3): elements the contract says must
    * *also* declare another controller (e.g. an overflow menu's More
@@ -486,6 +497,32 @@ export interface CompositionRule {
 }
 
 /**
+ * An event of this controller that must not run some actions of another one while the
+ * controller is configured to dispatch it in the middle of a press (stage 3).
+ *
+ * {@link CompositionRule} compares two values on one element. Here the two parts meet
+ * in a `data-action` descriptor, and the descriptor is what gets reported: the parts
+ * may stand on any two elements the event reaches.
+ */
+export interface EventConflictRule {
+  /** Event this controller dispatches, without its identifier. */
+  readonly event: string;
+  /** Actions the event must not run, by the identifier that receives them. */
+  readonly runs: Readonly<Record<string, readonly string[]>>;
+  /** Configuration of this controller in which the event is a conflict. */
+  readonly when: ValueCondition;
+  /**
+   * JSON string-list Value that has to name one of {@link anyOf} as well. A list that is
+   * absent, empty text or malformed counts as naming them: the default list does.
+   */
+  readonly whenListed: { readonly value: string; readonly anyOf: readonly string[] };
+  /** Targets of this controller inside which a receiver is no conflict. */
+  readonly exceptInside: readonly string[];
+  /** Human-readable fix suggestion shown by the CLI (stage 4). */
+  readonly suggestion: string;
+}
+
+/**
  * A required companion controller (stage 3): the {@link target} element must
  * itself declare {@link controller} in its `data-controller`.
  *
@@ -781,6 +818,33 @@ export interface ActionCompletionRule {
 }
 
 /**
+ * An action some element of the scope has to run, whichever element and event that is.
+ *
+ * The controller offers no other way to reach what the action does, so markup in
+ * which nothing runs it holds a feature nobody can use. A script can still call the
+ * method, and nothing in the markup says so: the diagnostic is a warning.
+ *
+ * {@link RequiredActionRule} differs in that it names the element and the event.
+ */
+export interface ExpectedActionRule {
+  /** Public action method that some element of the scope has to run. */
+  readonly action: string;
+  /**
+   * Target the action reveals. A control inside it cannot be the one that runs the
+   * action, so markup the file does not show there leaves the answer unchanged.
+   */
+  readonly reveals?: string;
+  /**
+   * Targets whose own buttons are what the action is for. The rule then applies only
+   * where one of them holds a button, and reports that button. Links and the submit
+   * buttons of a form do not count: they leave the page, and the state with it.
+   */
+  readonly whenButtonIn?: readonly string[];
+  /** Human-readable fix suggestion shown by the CLI (stage 4). */
+  readonly suggestion: string;
+}
+
+/**
  * An action binding that must exist for one configured behavior to be usable.
  *
  * Declaring an action method on the controller only proves the method exists;
@@ -896,6 +960,7 @@ export type StructureRules = Readonly<
       readonly templateRoots?: readonly TemplateRootRule[];
       readonly requiredActions?: readonly RequiredActionRule[];
       readonly actionCompletion?: readonly ActionCompletionRule[];
+      readonly expectedActions?: readonly ExpectedActionRule[];
     }
   >
 >;
@@ -925,6 +990,9 @@ export type ManagedAriaRules = Readonly<Record<string, readonly ManagedAriaRule[
 
 /** Hand-written composition rules (stage 3), merged into the manifest. */
 export type CompositionRules = Readonly<Record<string, readonly CompositionRule[]>>;
+
+/** Hand-written event-conflict rules (stage 3), merged into the manifest. */
+export type EventConflictRules = Readonly<Record<string, readonly EventConflictRule[]>>;
 
 /** Hand-written required-companion rules, merged into the manifest. */
 export type CompanionRules = Readonly<Record<string, readonly CompanionRequirement[]>>;
@@ -960,6 +1028,7 @@ export const DIAGNOSTIC_CODES = [
   "invalid-template-root",
   "missing-required-action",
   "missing-action-completion",
+  "unwired-action",
   "missing-action-event",
   "missing-aria",
   "invalid-aria-value",

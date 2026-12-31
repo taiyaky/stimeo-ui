@@ -476,8 +476,9 @@ describe("PersistController", () => {
     await mount('data-stimeo--persist-key-value="draft"', '<input name="title">');
     expect(root().getAttribute("data-persist-restored")).toBe("true");
 
-    // The marker names this connection cycle; disconnect removes it from the live element.
+    // The marker names this connection cycle; a disconnect no reconnect follows removes it.
     instance().disconnect();
+    await Promise.resolve();
     expect(root().hasAttribute("data-persist-restored")).toBe(false);
   });
 
@@ -660,6 +661,17 @@ describe("PersistController", () => {
     expect(restores).toEqual([{ key: "second" }]);
   });
 
+  it("no longer says that it restored a draft under a key that has none", async () => {
+    writeDraft("first", { title: "first value" });
+    await mount('data-stimeo--persist-key-value="first"', '<input name="title">');
+    expect(root().hasAttribute("data-persist-restored")).toBe(true);
+
+    instance().keyValue = "second";
+    instance().keyValueChanged();
+
+    expect(root().hasAttribute("data-persist-restored")).toBe(false);
+  });
+
   it("writes nothing more under the old key once its flushed edit's debounce elapses", async () => {
     writeDraft("second", { title: "second value" });
     const saves: Array<{ key: string }> = [];
@@ -732,6 +744,24 @@ describe("PersistController", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(input("late").value).toBe("late draft");
     expect(restores).toEqual([{ key: "second" }]);
+  });
+
+  it("keeps what a restore listener writes into a field that came with the new id", async () => {
+    writeDraft("second", { title: "restored", late: "late draft" });
+    await mount('id="first"', '<input name="title">');
+    document.addEventListener(
+      "stimeo--persist:restore",
+      () => {
+        input("late").value = "written by the page";
+      },
+      { signal: listenerAbort.signal },
+    );
+    root().id = "second";
+    root().insertAdjacentHTML("beforeend", '<input name="late">');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(input("title").value).toBe("restored");
+    expect(input("late").value).toBe("written by the page");
   });
 
   it("is disabled without a key or id but can be enabled at runtime", async () => {
@@ -920,6 +950,8 @@ describe("PersistController", () => {
     expect(input("title").value).toBe("restored");
     input("note").value = "current note";
 
+    const restores: Array<{ key: string }> = [];
+    listen("stimeo--persist:restore", restores);
     instance().excludeValue = '["title"]';
     instance().excludeValueChanged();
     await Promise.resolve();
@@ -931,6 +963,7 @@ describe("PersistController", () => {
 
     expect(input("title").value).toBe("restored");
     expect(input("note").value).toBe("current note");
+    expect(restores).toEqual([{ key: "draft" }]);
   });
 
   it("round-trips checkbox true and false without coercion", async () => {

@@ -1,11 +1,17 @@
 <%# The input is the only Tab stop. Arrow keys and buttons change the quantity
     by one within the 0–10 range. Each button is disabled at its limit.
     A step that changes the value emits bubbling input and change events.
-    The surrounding form submits on change after the debounce interval. %>
+    The surrounding form submits on change after the debounce interval.
+    demos--number-input is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/number_input.
+    Save it as app/javascript/controllers/demos/number_input_controller.js.
+    It cancels navigation, shows what the form would have sent, and dispatches
+    turbo:submit-end. %>
+<div data-controller="demos--number-input">
 <form class="number-input-demo__form"
       data-controller="stimeo--auto-submit"
       data-stimeo--auto-submit-debounce-value="400"
-      data-action="change->stimeo--auto-submit#submit">
+      data-action="change->stimeo--auto-submit#submit submit->demos--number-input#show">
 <div class="number-input-demo" data-controller="stimeo--number-input"
      data-stimeo--number-input-min-value="0"
      data-stimeo--number-input-max-value="10"
@@ -24,6 +30,7 @@
          min="0" max="10" step="1" value="1"
          aria-label="<%= t('components.number_input.demo.quantity') %>"
          data-stimeo--number-input-target="input"
+         data-demos--number-input-target="input"
          data-action="change->stimeo--number-input#onInput
                       keydown->stimeo--number-input#onKeydown" />
 
@@ -43,6 +50,6 @@
 <%# The visual readout mirrors the input value and is hidden from assistive technology. %>
 <p class="demo-readout" aria-hidden="true">
   <span><%= t("catalog.readout.field") %></span>
-  <span class="demo-readout__value" data-readout
-        data-empty-text="<%= t("catalog.readout.empty") %>">—</span>
+  <span class="demo-readout__value" data-demos--number-input-target="output">—</span>
 </p>
+</div>

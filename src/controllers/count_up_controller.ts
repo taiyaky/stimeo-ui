@@ -1,8 +1,13 @@
 import { Controller } from "@hotwired/stimulus";
+import { uniqueId } from "../utils/aria_ids";
+import { AttributeLease } from "../utils/attribute_lease";
 import { authoredInteger } from "../utils/authored_integer";
+import { DetachGate } from "../utils/detach_gate";
+import { ListenerSet } from "../utils/listener_set";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { prefersReducedMotion } from "../utils/reduced_motion";
+import { isSameItem } from "../utils/same_item";
 
 /** The animation length used when `duration` falls outside its domain. */
 const DEFAULT_DURATION = 1200;
@@ -14,7 +19,7 @@ const DEFAULT_DURATION = 1200;
  * when visible"). Use `stimeo--countdown` for a time-based countdown.
  *
  * Markup contract (identifier: `stimeo--count-up`):
- *   <span data-controller="stimeo--intersection stimeo--count-up"
+ *   <span id="users" data-controller="stimeo--intersection stimeo--count-up"
  *         data-stimeo--intersection-once-value="true"
  *         data-action="stimeo--intersection:enter->stimeo--count-up#start">1200</span>
  *
@@ -42,6 +47,11 @@ const DEFAULT_DURATION = 1200;
  * doubles as the interrupted-run record `connect()` restores from after a Turbo
  * cache snapshot taken mid-animation. The animation frame is canceled on
  * `disconnect()` (Turbo navigation included) and the authored text restored.
+ *
+ * **A Turbo morph preserves a running or finished count** when the server repeats the number and
+ * the element retains its identity. It needs an authored `id` or `data-value`, with every present
+ * key matching. A changed number appears immediately. A run it interrupts reports that number at
+ * `end`.
  */
 export class CountUpController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -66,6 +76,28 @@ export class CountUpController extends Controller<HTMLElement> {
 
   #frame: number | null = null;
 
+  /** Owns the mark of a finished run. */
+  readonly #done = new AttributeLease<HTMLElement>("data-count-up-done", this);
+
+  /** The listeners of one connection, released together on `disconnect()`. */
+  readonly #listeners = new ListenerSet();
+
+  /** Tells a move within the page, which a run under way outlives, from every other disconnect. */
+  readonly #gate = new DetachGate();
+
+  /**
+   * Puts the ticking number into what a morph renders for the same number, so the morph finds
+   * nothing to change there and the count goes on.
+   */
+  readonly #onBeforeMorph = (event: Event): void => {
+    const { newElement } = (event as CustomEvent<{ newElement?: Element }>).detail;
+    if (this.#frame === null || event.target !== this.element || !newElement) return;
+    const ticker = this.#ownedTicker();
+    const node = this.#numericNode(newElement);
+    if (!ticker || node?.data !== ticker.getAttribute("aria-label")) return;
+    if (isSameItem(this.element, newElement)) node.replaceWith(ticker.cloneNode(true));
+  };
+
   /** The animation length, with a declaration outside its domain read as the default. */
   get #duration(): number {
     return this.#safeDuration;
@@ -77,20 +109,31 @@ export class CountUpController extends Controller<HTMLElement> {
   }
 
   override connect(): void {
-    // Turbo snapshots the page BEFORE the body swap, so a cached page can hold
-    // a mid-animation frame (disconnect()'s settle runs too late for it). The
-    // wrapper this controller owns flags the interrupted run and carries the
-    // authored text in the name it published.
+    this.#gate.cancel();
+    this.#listeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
+    // The element only moved within the page: its run goes on.
+    if (this.#frame !== null) return;
+    // A cached page can contain a frame from an unfinished count.
+    // The ticker's aria-label holds the authored text to restore.
     const ticker = this.#ownedTicker();
     if (ticker === null) return;
     const authored = ticker.getAttribute("aria-label");
     this.#unwrap(ticker, authored);
-    if (authored !== null) this.element.setAttribute("data-count-up-done", "true");
+    if (authored !== null) this.#done.write(this.element, "true");
   }
 
   override disconnect(): void {
-    // Cancel the live run and restore the element's authored text.
+    this.#listeners.dispose();
+    // An element that is out of the page by now can come back on another one, where the run
+    // is over; one that is still here can be on the way to its new place.
+    if (this.element.isConnected) this.#gate.disconnected(this, () => this.#letGo());
+    else this.#letGo();
+  }
+
+  /** Cancels a live run, restoring the element's authored text. */
+  #letGo(): void {
     if (this.#frame !== null) this.#settle();
+    if (this.element.isConnected && DetachGate.isDetached(this)) this.#done.return(this.element);
   }
 
   /**
@@ -109,7 +152,7 @@ export class CountUpController extends Controller<HTMLElement> {
 
     // Reduced motion: no ticking, just the final value (WCAG 2.3.3).
     if (prefersReducedMotion()) {
-      this.element.setAttribute("data-count-up-done", "true");
+      this.#done.write(this.element, "true");
       this.dispatch("end", { detail: { value: target } });
       return;
     }
@@ -130,15 +173,17 @@ export class CountUpController extends Controller<HTMLElement> {
         this.#frame = requestAnimationFrame(step);
       } else {
         this.#settle();
-        this.dispatch("end", { detail: { value: target } });
+        // A morph can have rendered another number meanwhile.
+        const shown = authoredInteger(this.#numericNode()?.data ?? "");
+        this.dispatch("end", { detail: { value: shown ?? target } });
       }
     };
     this.#frame = requestAnimationFrame(step);
   }
 
-  /** The first text node that displays a number, or null when the host has none. */
-  #numericNode(): Text | null {
-    const walker = document.createTreeWalker(this.element, NodeFilter.SHOW_TEXT);
+  /** The first text node in `root` that displays a number, or null when it has none. */
+  #numericNode(root: Element = this.element): Text | null {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node = walker.nextNode() as Text | null;
     while (node !== null && authoredInteger(node.data) === null) {
       node = walker.nextNode() as Text | null;
@@ -157,6 +202,8 @@ export class CountUpController extends Controller<HTMLElement> {
     ticker.setAttribute("data-count-up-label", "true");
     ticker.setAttribute("role", "img");
     ticker.setAttribute("aria-label", authored);
+    // A morph tells the wrapper from the author's own elements by it.
+    ticker.id ||= uniqueId(this.identifier);
     node.replaceWith(ticker);
     ticker.append(node);
     return ticker;
@@ -173,8 +220,9 @@ export class CountUpController extends Controller<HTMLElement> {
     this.#frame = null;
     const ticker = this.#ownedTicker();
     if (ticker !== null) this.#unwrap(ticker, ticker.getAttribute("aria-label"));
-    this.element.setAttribute("data-count-up-done", "true");
+    this.#done.write(this.element, "true");
   }
+
   /** Current `duration` declaration resolved against its numeric contract. */
   get #safeDuration(): number {
     return this.#numbers.read(

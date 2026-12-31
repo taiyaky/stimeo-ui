@@ -14,9 +14,10 @@
  * (`stimeo-ui.<utility>.registry.v<n>`). Copies whose registries have the same shape share
  * one; a release that changes the shape changes the version, so a copy of another release
  * keeps a registry of its own instead of reading entries it does not understand — the two
- * then coordinate within each release only. An entry another copy put in a registry is read
- * through its fields alone, never through `#private` members, which belong to the class of
- * the copy that created it.
+ * then coordinate within each release only. An optional field added to the entries, whose
+ * absence the reader gives a meaning, leaves the shape as it is. An entry another copy put in
+ * a registry is read through its fields alone, never through `#private` members, which belong
+ * to the class of the copy that created it.
  */
 
 /**

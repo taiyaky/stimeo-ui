@@ -3,6 +3,8 @@ import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { ownerIndex } from "../utils/event_owner";
 import { inheritsFieldsetDisabled } from "../utils/focus_candidate";
+import { HeldTargets } from "../utils/held_targets";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { isRtl } from "../utils/logical_scroll";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
@@ -23,9 +25,9 @@ const STATE_ATTRIBUTES = ["disabled", "hidden"];
  * Markup contract (identifier: `stimeo--roving`):
  *   <div data-controller="stimeo--roving"
  *        data-stimeo--roving-orientation-value="horizontal">
- *     <button data-stimeo--roving-target="item">A</button>
- *     <button data-stimeo--roving-target="item">B</button>
- *     <button data-stimeo--roving-target="item">C</button>
+ *     <button id="a" data-stimeo--roving-target="item">A</button>
+ *     <button id="b" data-stimeo--roving-target="item">B</button>
+ *     <button id="c" data-stimeo--roving-target="item">C</button>
  *   </div>
  *
  * Exactly one item is tabbable (`tabindex="0"`); the arrow keys (per
@@ -62,6 +64,10 @@ const STATE_ATTRIBUTES = ["disabled", "hidden"];
  * the controller identifier. Its authored value is then returned unless the page
  * wrote a different value meanwhile. In-scope moves and whole-root detach keep
  * the current stop; ownership records carry the authored value across cache copies.
+ *
+ * **A Turbo morph leaves the Tab stop** while each item retains an authored `id` or `data-value`,
+ * all its present keys match, and the server repeats its `tabindex`. An item it newly renders with
+ * `tabindex="0"` takes the stop. Items with neither identity key take the server's `tabindex`.
  */
 export class RovingController extends Controller<HTMLElement> {
   static override targets = ["item"];
@@ -77,13 +83,30 @@ export class RovingController extends Controller<HTMLElement> {
   declare wrapValue: boolean;
   declare homeEndValue: boolean;
 
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
   readonly #managedItems = new WeakSet<HTMLElement>();
-  readonly #roving = new RovingTabindex(
+  /** The items, each counted until its departure is delivered. */
+  readonly #items = new HeldTargets(
+    this,
+    "item",
     () => this.itemTargets,
+    (item) => {
+      this.#managedItems.delete(item);
+      this.#tabindex.return(item);
+    },
+  );
+  readonly #roving = new RovingTabindex(
+    () => [...this.#items.all],
     (item, value) => this.#writeTabindex(item, value),
   );
-  readonly #reconcile = new MorphRenderWatcher(() => this.#ensureTabStop(true));
+  readonly #reconcile = new MorphRenderWatcher(() => this.#ensureTabStop(true), {
+    acrossMoves: true,
+  });
+  /** Where the focus goes from an item that a morph takes. */
+  readonly #itemFocus = new ItemFocus(() => this.itemTargets, {
+    // Ahead of the focus, whose `focusin` would report the move as the user's.
+    stopAt: (item) => this.#roving.setActive(this.#items.all.indexOf(item)),
+  });
   #connected = false;
   #observer: MutationObserver | null = null;
 
@@ -91,6 +114,7 @@ export class RovingController extends Controller<HTMLElement> {
   readonly #listeners = new ListenerSet();
 
   override connect(): void {
+    this.#items.connect();
     // Establish the single tab stop from the DOM (source of truth): keep an
     // existing tabbable item, else default to the first. Silent — no change event
     // for the initial mount.
@@ -100,11 +124,13 @@ export class RovingController extends Controller<HTMLElement> {
     this.#watchState();
     this.#connected = true;
     this.#reconcile.observe(this.element);
+    this.#itemFocus.observe(this.element);
   }
 
   override disconnect(): void {
     this.#connected = false;
     this.#reconcile.disconnect();
+    this.#itemFocus.disconnect();
     this.#listeners.dispose();
     this.#observer?.disconnect();
     this.#observer = null;
@@ -119,10 +145,7 @@ export class RovingController extends Controller<HTMLElement> {
 
   /** Returns a departed item's tabindex and re-establishes the surviving Tab stop. */
   itemTargetDisconnected(item: HTMLElement): void {
-    if (!this.scope.containsElement(item) || !this.itemTargets.includes(item)) {
-      this.#managedItems.delete(item);
-      this.#tabindex.return(item);
-    }
+    this.#items.depart(item);
     this.#reconcile.schedule();
   }
 
@@ -191,7 +214,7 @@ export class RovingController extends Controller<HTMLElement> {
 
   /** Resolves the item index owning an event target (the item or a descendant). */
   #indexOf(target: EventTarget | null): number {
-    return ownerIndex(this.itemTargets, target);
+    return ownerIndex(this.#items.all, target);
   }
 
   /** Makes `index` the tab stop (optionally focusing it), emitting `change` once. */
@@ -199,7 +222,7 @@ export class RovingController extends Controller<HTMLElement> {
     const previous = this.#roving.activeIndex;
     this.#roving.setActive(index, { focus });
     if (index !== previous) {
-      this.dispatch("change", { detail: { index, item: this.itemTargets[index] } });
+      this.dispatch("change", { detail: { index, item: this.#items.all[index] } });
     }
   }
 
@@ -209,18 +232,25 @@ export class RovingController extends Controller<HTMLElement> {
    * `followFocus` is on for re-establishment only: an item added and focused in
    * the same task has already claimed the stop through `focusin`, and the batch
    * that follows must not hand it back to the first item. `connect()` passes it
-   * off so the authored DOM decides the initial stop. With nothing reachable the
-   * DOM is left as it is — a group inside a collapsed region gets its stop back
-   * when the region opens, instead of losing it for good.
+   * off so the authored DOM decides the initial stop, for which `RovingTabindex` takes the item
+   * the user is on. Next comes the item the server's last morph newly gave the stop to, then the
+   * one that holds it. With nothing reachable the DOM is left as it is — a group inside a
+   * collapsed region gets its stop back when the region opens, instead of losing it for good.
    */
   #ensureTabStop(followFocus: boolean): void {
-    const items = this.itemTargets;
+    const items = this.#items.all;
     const focused = followFocus
       ? items.findIndex((item, i) => item === document.activeElement && this.#reachable(i))
       : -1;
+    const rendered = items.findIndex(
+      (item, i) =>
+        item.getAttribute("tabindex") === "0" &&
+        this.#tabindex.displaced(item) &&
+        this.#reachable(i),
+    );
     const active = this.#roving.activeIndex;
-    const kept = active !== -1 && this.#reachable(active) ? active : -1;
-    const index = focused !== -1 ? focused : kept !== -1 ? kept : this.#firstReachable();
+    const kept = this.#reachable(active) ? active : -1;
+    const index = [focused, rendered, kept].find((place) => place !== -1) ?? this.#firstReachable();
     if (index === -1) return;
     this.#roving.setActive(index);
   }
@@ -235,7 +265,7 @@ export class RovingController extends Controller<HTMLElement> {
    * really is not ours: no reachable item anywhere.
    */
   #step(current: number, delta: number, wrap: RovingWrap): number {
-    const length = this.itemTargets.length;
+    const length = this.#items.all.length;
     let index = current;
     for (let taken = 0; taken < length; taken += 1) {
       const candidate = rovingMove(index, length, delta, wrap);
@@ -248,12 +278,12 @@ export class RovingController extends Controller<HTMLElement> {
 
   /** Index of the first reachable item, or `-1`. */
   #firstReachable(): number {
-    return this.itemTargets.findIndex((_item, i) => this.#reachable(i));
+    return this.#items.all.findIndex((_item, i) => this.#reachable(i));
   }
 
   /** Index of the last reachable item, or `-1`. */
   #lastReachable(): number {
-    for (let i = this.itemTargets.length - 1; i >= 0; i -= 1) {
+    for (let i = this.#items.all.length - 1; i >= 0; i -= 1) {
       if (this.#reachable(i)) return i;
     }
     return -1;
@@ -266,7 +296,7 @@ export class RovingController extends Controller<HTMLElement> {
    * only suppresses activation, which this part does not own.
    */
   #reachable(index: number): boolean {
-    const item = this.itemTargets[index];
+    const item = this.#items.all[index];
     if (!item) return false;
     if (this.#hidden(item)) return false;
     if (!("disabled" in item)) return true;

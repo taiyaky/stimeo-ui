@@ -177,7 +177,7 @@ const rewritten = ({ element, text, nodes, spot }: Composition): boolean => {
 };
 
 /** Whether `element` is the focused element of the document or shadow root it is in. */
-const holdsFocus = (element: EventTarget): boolean =>
+export const holdsFocus = (element: EventTarget): boolean =>
   element instanceof Node &&
   (element.getRootNode() as Partial<DocumentOrShadowRoot>).activeElement === element;
 

@@ -4,11 +4,17 @@ import { DialogController } from "../src/controllers/dialog_controller";
 import { SidebarController } from "../src/controllers/sidebar_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { press as keyboardPress, keyEvent } from "./helpers/keyboard";
-import { expectUpperModalOnTop, openUpperModal, TARGET_SWAPS } from "./helpers/modal_stack";
+import { askToOpen, INNER_DIALOG } from "./helpers/modal_places";
+import {
+  dropInertAndRecords,
+  expectUpperModalOnTop,
+  openUpperModal,
+  TARGET_SWAPS,
+} from "./helpers/modal_stack";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 interface MockMediaQuery {
   readonly media: string;
@@ -166,6 +172,7 @@ describe("SidebarController", () => {
 
   /** What a morph does: put the server's markup back and dispatch `turbo:morph-element`. */
   const morphToServerMarkup = async () => {
+    for (const element of [panel(), backdrop()]) dropInertAndRecords(element);
     panel().setAttribute("data-mode", "inline");
     panel().setAttribute("data-state", "expanded");
     panel().removeAttribute("hidden");
@@ -188,6 +195,8 @@ describe("SidebarController", () => {
     expect(panel().getAttribute("data-state")).toBe("open");
     expect(panel().hidden).toBe(false);
     expect(backdrop().hidden).toBe(false);
+    expect(backdrop().inert).toBe(false);
+    expect(trigger().inert).toBe(true);
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
     expect(document.body.style.overflow).toBe("hidden");
   });
@@ -667,6 +676,27 @@ describe("SidebarController", () => {
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("comes back closed where the page closed it while it was out", async () => {
+    viewportWidth = 600;
+    await start();
+    trigger().click();
+    const [host, held] = [root(), panel()];
+    const takeOut = async (state: string) => {
+      host.remove();
+      await tick();
+      held.setAttribute("data-state", state);
+      document.body.append(host);
+      await tick();
+    };
+
+    await takeOut("open");
+    expect([held.getAttribute("data-state"), held.hidden]).toEqual(["open", false]);
+    await takeOut("closed");
+
+    expect([held.getAttribute("data-state"), held.hidden]).toEqual(["closed", true]);
+    expect(document.body.style.overflow).toBe("");
+  });
+
   it("opens the overlay: reveals, locks scroll, traps focus, inerts background", async () => {
     viewportWidth = 600;
     await start();
@@ -675,10 +705,23 @@ describe("SidebarController", () => {
     expect(panel().getAttribute("data-state")).toBe("open");
     expect(panel().hidden).toBe(false);
     expect(backdrop().hidden).toBe(false);
+    expect(backdrop().inert).toBe(false);
+    expect(trigger().inert).toBe(true);
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
     expect(document.body.style.overflow).toBe("hidden");
     expect(document.activeElement).toBe(document.getElementById("first"));
     expect((document.getElementById("background") as HTMLElement).inert).toBe(true);
+  });
+
+  it("hands focus inside the panel to the trigger as the viewport turns it into an overlay", async () => {
+    await start();
+    document.getElementById("first")?.focus();
+    expect(panel().contains(document.activeElement)).toBe(true);
+
+    changeViewport(false);
+
+    expect(panel().hidden).toBe(true);
+    expect(document.activeElement).toBe(trigger());
   });
 
   it("runs the overlay open and close actions idempotently", async () => {
@@ -856,13 +899,15 @@ describe("SidebarController", () => {
 
     document.dispatchEvent(new Event("turbo:before-cache"));
     expect(panel().hidden).toBe(false);
-    expect(document.body.style.overflow).toBe("hidden");
+    expect(panel().hasAttribute("inert")).toBe(true);
+    expect(backdrop().hasAttribute("inert")).toBe(true);
     dispatchPanelTransition(panel(), "transitionend");
 
     expect(panel().getAttribute("data-state")).toBe("closed");
     expect(panel().hidden).toBe(true);
     expect(backdrop().hidden).toBe(true);
-    expect(document.body.style.overflow).toBe("");
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(backdrop().hasAttribute("inert")).toBe(false);
   });
 
   it("shows an overlay that was open closed on a copy of the page Turbo restores, the inline preference kept", async () => {
@@ -889,19 +934,25 @@ describe("SidebarController", () => {
     expect(panel().getAttribute("data-state")).toBe("collapsed");
   });
 
-  it("restores an open overlay and its modal behavior when the same controller reconnects", async () => {
+  it.each([
+    ["as its element moves", "hidden"],
+    ["after a while", ""],
+  ])("keeps an open overlay and its modal behavior when it reconnects %s", async (_, overflow) => {
     viewportWidth = 600;
     await start();
     trigger().click();
     const instance = controller();
 
     instance.disconnect();
-    expect(document.body.style.overflow).toBe("");
+    if (!overflow) await flushMicrotasks();
+    expect(document.body.style.overflow).toBe(overflow);
     instance.connect();
 
     expect(panel().getAttribute("data-state")).toBe("open");
     expect(panel().hidden).toBe(false);
     expect(backdrop().hidden).toBe(false);
+    expect(backdrop().inert).toBe(false);
+    expect(trigger().inert).toBe(true);
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
     expect(document.body.style.overflow).toBe("hidden");
     expect((document.getElementById("background") as HTMLElement).inert).toBe(true);
@@ -943,7 +994,7 @@ describe("SidebarController", () => {
     expect(localStorage.getItem("stimeo--sidebar:main")).toBe("1");
   });
 
-  it("releases modal side effects through the bounded fallback when no event fires", async () => {
+  it("ends the modal at once and hides the panel through the bounded fallback when no event fires", async () => {
     viewportWidth = 600;
     await start();
     vi.spyOn(window, "getComputedStyle").mockReturnValue(
@@ -954,13 +1005,20 @@ describe("SidebarController", () => {
     trigger().click();
     backdrop().click();
 
-    vi.advanceTimersByTime(299);
-    expect(panel().hidden).toBe(false);
-    expect(document.body.style.overflow).toBe("hidden");
-    vi.advanceTimersByTime(1);
-    expect(panel().hidden).toBe(true);
+    // The modal is over when closing starts: the page is operable and focus is back.
     expect(document.body.style.overflow).toBe("");
     expect((document.getElementById("background") as HTMLElement).inert).toBe(false);
+    expect(document.activeElement).toBe(trigger());
+
+    vi.advanceTimersByTime(299);
+    expect(panel().hidden).toBe(false);
+    expect(panel().hasAttribute("inert")).toBe(true);
+    expect(backdrop().hasAttribute("inert")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(panel().hidden).toBe(true);
+    expect(backdrop().hidden).toBe(true);
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(backdrop().hasAttribute("inert")).toBe(false);
   });
 
   it("settles a cancelled single-property close transition", async () => {
@@ -1003,6 +1061,8 @@ describe("SidebarController", () => {
     backdrop().click();
     trigger().click();
 
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(backdrop().hasAttribute("inert")).toBe(false);
     dispatchPanelTransition(panel(), "transitionend");
     vi.advanceTimersByTime(250);
     expect(panel().getAttribute("data-state")).toBe("open");
@@ -1017,9 +1077,12 @@ describe("SidebarController", () => {
     vi.useFakeTimers();
     trigger().click();
     backdrop().click();
+    expect(panel().hasAttribute("inert")).toBe(true);
     const controller = application.getControllerForElementAndIdentifier(root(), "stimeo--sidebar");
     controller?.disconnect();
 
+    expect(panel().hasAttribute("inert")).toBe(false);
+    expect(backdrop().hasAttribute("inert")).toBe(false);
     vi.advanceTimersByTime(250);
     expect(panel().hidden).toBe(false);
     expect(document.body.style.overflow).toBe("");
@@ -1096,7 +1159,7 @@ describe("SidebarController", () => {
     }
   });
 
-  it("keeps a focus-driven reopening when a closed overlay receives another close request", async () => {
+  it("keeps the overlay open when the focus its closing returns opens it again", async () => {
     viewportWidth = 600;
     await start();
     vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
@@ -1105,23 +1168,22 @@ describe("SidebarController", () => {
     const opener = trigger();
     opener.focus();
     sidebar.open();
-    sidebar.close();
-    expect(trigger().getAttribute("aria-expanded")).toBe("false");
-    expect(document.body.style.overflow).toBe("hidden");
     opener.addEventListener("focus", () => sidebar.open(), { once: true });
-    const previous = panel();
-    const successor = previous.cloneNode(true) as HTMLElement;
-    successor.hidden = true;
-    previous.replaceWith(successor);
     const events = captureStateEvents("stimeo--sidebar");
     try {
       sidebar.close();
-      await vi.advanceTimersByTimeAsync(0);
 
-      expect(events.names()).toEqual(["open"]);
+      expect(events.names()).toEqual(["close", "open"]);
       expect(trigger().getAttribute("aria-expanded")).toBe("true");
-      expect(successor.hidden).toBe(false);
+      expect(panel().getAttribute("data-state")).toBe("open");
+      expect(panel().hidden).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(false);
       expect(document.body.style.overflow).toBe("hidden");
+
+      vi.advanceTimersByTime(250);
+
+      expect(panel().hidden).toBe(false);
+      expect(backdrop().hidden).toBe(false);
     } finally {
       events.stop();
     }
@@ -1237,6 +1299,8 @@ describe("SidebarController", () => {
     expect(replacement.hidden).toBe(false);
     expect(backdrop().getAttribute("data-state")).toBe("open");
     expect(backdrop().hidden).toBe(false);
+    expect(backdrop().inert).toBe(false);
+    expect(trigger().inert).toBe(true);
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
     expect(document.body.style.overflow).toBe("hidden");
     expect(background.inert).toBe(true);
@@ -1305,6 +1369,8 @@ describe("SidebarController", () => {
     expect(replacement.getAttribute("data-state")).toBe("open");
     expect(replacement.hidden).toBe(false);
     expect(backdrop().hidden).toBe(false);
+    expect(backdrop().inert).toBe(false);
+    expect(trigger().inert).toBe(true);
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
     expect(document.body.style.overflow).toBe("hidden");
     expect(document.activeElement).toBe(replacement.querySelector("#first"));
@@ -1382,6 +1448,25 @@ describe("SidebarController", () => {
     },
   );
 
+  it("stays open on the panel a focus listener renders while the overlay moves", async () => {
+    viewportWidth = 600;
+    await start();
+    trigger().focus();
+    controller().open();
+    const next = panel().cloneNode(true) as HTMLElement;
+    const rendered = panel().cloneNode(true) as HTMLElement;
+    rendered.setAttribute("data-state", "closed");
+    rendered.hidden = true;
+    panel().replaceWith(next);
+    // The trap moves focus into the panel that took the place of the current one.
+    next.addEventListener("focusin", () => next.replaceWith(rendered), { once: true });
+    controller().open();
+
+    expect(next.isConnected).toBe(false);
+    expect([rendered.getAttribute("data-state"), rendered.hidden]).toEqual(["open", false]);
+    expect(rendered.contains(document.activeElement)).toBe(true);
+  });
+
   it.each(["settled", "same task"])(
     "keeps the adopted panel shown through its exit when close follows a %s replacement",
     async (timing) => {
@@ -1403,13 +1488,33 @@ describe("SidebarController", () => {
       controller().close();
       expect(frames).toEqual([false]);
       expect(successor.hidden).toBe(false);
-      expect(document.body.style.overflow).toBe("hidden");
-      vi.advanceTimersByTime(250);
-      expect(successor.hidden).toBe(true);
+      expect(successor.hasAttribute("inert")).toBe(true);
       expect(document.body.style.overflow).toBe("");
       expect(document.activeElement).toBe(trigger());
+      vi.advanceTimersByTime(250);
+      expect(successor.hidden).toBe(true);
+      expect(successor.hasAttribute("inert")).toBe(false);
     },
   );
+
+  it("keeps the adopted panel shown through its exit when Escape follows a same task replacement", async () => {
+    viewportWidth = 600;
+    await start();
+    trigger().focus();
+    controller().open();
+    const current = panel();
+    const successor = current.cloneNode(true) as HTMLElement;
+    successor.setAttribute("data-state", "closed");
+    successor.hidden = true;
+    vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+    current.replaceWith(successor);
+
+    keyboardPress(document.body, "Escape");
+
+    expect(successor.hidden).toBe(false);
+    expect(successor.hasAttribute("inert")).toBe(true);
+    expect(document.activeElement).toBe(trigger());
+  });
 
   it("drops the close-transition wait when the closing panel is removed", async () => {
     viewportWidth = 600;
@@ -1645,6 +1750,7 @@ describe("SidebarController", () => {
     trigger().click();
     const controller = application.getControllerForElementAndIdentifier(root(), "stimeo--sidebar");
     controller?.disconnect();
+    await flushMicrotasks();
     expect(document.body.style.overflow).toBe("");
     expect((document.getElementById("background") as HTMLElement).inert).toBe(false);
   });
@@ -1726,6 +1832,7 @@ describe("SidebarController", () => {
       trigger().click();
       const instance = controller();
       instance.disconnect();
+      await flushMicrotasks();
       capture.clear();
 
       for (const call of [() => instance.close(), () => instance.toggle()]) {
@@ -1814,6 +1921,7 @@ describe("SidebarController", () => {
     expect(panel().getAttribute("data-state")).toBe("open");
 
     application.unload("stimeo--sidebar");
+    await flushMicrotasks();
     const state = panel().getAttribute("data-state");
     const mode = panel().getAttribute("data-mode");
     trigger().click();
@@ -2016,6 +2124,35 @@ describe("SidebarController", () => {
       expect(capture.seen).toEqual([]);
     });
 
+    it("preserves a dialog opened by the page inside a closed overlay when asked to close", async () => {
+      viewportWidth = 600;
+      await start();
+      expect(panel().hidden).toBe(true);
+      // The page reveals the panel without opening the sidebar.
+      panel().hidden = false;
+      panel().insertAdjacentHTML("beforeend", INNER_DIALOG);
+      application.register("stimeo--dialog", DialogController);
+      await tick();
+      const dialogEvents = captureStateEvents("stimeo--dialog", ["open", "close"], panel());
+      askToOpen();
+      expect(dialogEvents.names()).toEqual(["open"]);
+      dialogEvents.clear();
+      capture.clear();
+
+      controller().close();
+
+      expect(capture.seen).toEqual([]);
+      expect(dialogEvents.seen).toEqual([]);
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(trigger().getAttribute("aria-expanded")).toBe("false");
+      expect(panel().hidden).toBe(false);
+      expect(byId("modal").hidden).toBe(false);
+      expect(document.activeElement).toBe(byId("ok"));
+      expect(byId("background").inert).toBe(true);
+      expect(document.body.style.overflow).toBe("hidden");
+      dialogEvents.stop();
+    });
+
     it("stays silent when the open overlay is opened again", async () => {
       viewportWidth = 600;
       await start();
@@ -2056,6 +2193,39 @@ describe("SidebarController", () => {
 
       expect(panel().getAttribute("data-state")).toBe("open");
       expect(panel().hidden).toBe(false);
+      // Nor does that close end the modal the handler opened again.
+      expect(document.body.style.overflow).toBe("hidden");
+      expect((document.getElementById("background") as HTMLElement).inert).toBe(true);
+    });
+
+    it("keeps a focus-driven reopening when the close handler swaps the panel and asks to close again", async () => {
+      viewportWidth = 600;
+      await start();
+      const sidebar = controller();
+      trigger().focus();
+      trigger().click();
+      const successor = panel().cloneNode(true) as HTMLElement;
+      root().addEventListener(
+        "stimeo--sidebar:close",
+        () => {
+          panel().replaceWith(successor);
+          sidebar.close();
+        },
+        { once: true },
+      );
+      trigger().addEventListener("focus", () => sidebar.open(), { once: true });
+      const events = captureStateEvents("stimeo--sidebar");
+      try {
+        sidebar.close();
+        await tick();
+
+        expect(events.names()).toEqual(["close", "open"]);
+        expect(successor.getAttribute("data-state")).toBe("open");
+        expect(successor.hidden).toBe(false);
+        expect(document.body.style.overflow).toBe("hidden");
+      } finally {
+        events.stop();
+      }
     });
 
     it("hands no remaining panel the modal once the close handler has disconnected it", async () => {
@@ -2067,6 +2237,7 @@ describe("SidebarController", () => {
       // After the close subscriber disconnects the controller, the rest of close records
       // the closing panel. Removing that panel must leave its successor unadopted.
       instance.close();
+      await flushMicrotasks();
       const leaving = panel();
       const remaining = leaving.cloneNode(true) as HTMLElement;
       for (const node of [
@@ -2180,12 +2351,12 @@ describe("SidebarController", () => {
       await tick();
 
       expect(stateOf(moving)).toEqual(["overlay", "closed", false]);
-      expect(document.body.style.overflow).toBe("hidden");
+      expect(moving.hasAttribute("inert")).toBe(true);
 
       dispatchPanelTransition(moving, "transitionend");
 
       expect(moving.hidden).toBe(true);
-      expect(document.body.style.overflow).toBe("");
+      expect(moving.hasAttribute("inert")).toBe(false);
     });
 
     it("writes nothing on an inline panel that moves within the element", async () => {
@@ -2220,9 +2391,9 @@ describe("SidebarController", () => {
       controller().open();
       const moving = panel();
       const ahead = moving.cloneNode(true) as HTMLElement;
-      for (const node of [ahead, ...Array.from(ahead.querySelectorAll<HTMLElement>("[id]"))]) {
-        node.id = `ahead-${node.id}`;
-      }
+      for (const node of ahead.querySelectorAll("[id]")) node.id = `ahead-${node.id}`;
+      // Nothing but the same content tells that both are the one panel.
+      for (const each of [moving, ahead]) each.removeAttribute("id");
       moving.after(ahead);
       await tick();
       ahead.after(moving);
@@ -2503,6 +2674,19 @@ describe("SidebarController", () => {
       return records;
     };
 
+    it("releases only the first backdrop when it arrives ahead of an open one", async () => {
+      viewportWidth = 600;
+      await start();
+      controller().open();
+      const original = backdrop();
+      const successor = backdropCopy();
+      original.before(successor);
+      await tick();
+
+      expect(original.inert).toBe(true);
+      expect(successor.inert).toBe(false);
+    });
+
     it("shows a backdrop that replaces the current one in one task while the overlay is open", async () => {
       viewportWidth = 600;
       await start();
@@ -2514,6 +2698,42 @@ describe("SidebarController", () => {
       expect(stateOf(successor)).toEqual(["open", false]);
     });
 
+    it("moves focus that fell to the page into the open panel when the backdrop is replaced", async () => {
+      viewportWidth = 600;
+      await start();
+      controller().open();
+      (document.activeElement as HTMLElement).blur();
+      expect(document.activeElement).toBe(document.body);
+      backdrop().replaceWith(backdropCopy());
+      await tick();
+
+      expect(document.activeElement).toBe(panel().querySelector("#first"));
+    });
+
+    it("leaves focus inside the open panel in place when the backdrop is replaced", async () => {
+      viewportWidth = 600;
+      await start();
+      controller().open();
+      const last = panel().querySelector<HTMLElement>("#last");
+      last?.focus();
+      expect(document.activeElement).toBe(last);
+      backdrop().replaceWith(backdropCopy());
+      await tick();
+
+      expect(document.activeElement).toBe(last);
+    });
+
+    it("keeps a modal opened above on top when the backdrop is replaced", async () => {
+      viewportWidth = 600;
+      await start();
+      controller().open();
+      const upper = openUpperModal();
+      backdrop().replaceWith(backdropCopy());
+      await tick();
+
+      expectUpperModalOnTop(upper, panel());
+    });
+
     it("shows the backdrop that stays when the overlay opened while two coexisted", async () => {
       viewportWidth = 600;
       await start();
@@ -2522,9 +2742,11 @@ describe("SidebarController", () => {
       original.after(successor);
       await tick();
       controller().open();
+      expect(successor.inert).toBe(true);
       original.remove();
       await tick();
 
+      expect(successor.inert).toBe(false);
       expect(stateOf(successor)).toEqual(["open", false]);
     });
 
@@ -2554,6 +2776,100 @@ describe("SidebarController", () => {
       dispatchPanelTransition(panel(), "transitionend");
 
       expect(stateOf(successor)).toEqual(["closed", true]);
+    });
+
+    describe("during the close transition", () => {
+      /** Opens the overlay, starts an exit transition that stays pending, and drops focus to the page. */
+      const startClosing = () => {
+        vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+        controller().open();
+        controller().close();
+        (document.activeElement as HTMLElement).blur();
+      };
+
+      it("leaves focus on the page when the backdrop is replaced, and keeps the new one inert until the exit ends", async () => {
+        viewportWidth = 600;
+        await start();
+        startClosing();
+        const successor = backdropCopy();
+        backdrop().replaceWith(successor);
+        await tick();
+
+        expect(document.activeElement).toBe(document.body);
+        expect(stateOf(successor)).toEqual(["closed", false]);
+        expect(successor.hasAttribute("inert")).toBe(true);
+
+        dispatchPanelTransition(panel(), "transitionend");
+
+        expect(document.activeElement).toBe(document.body);
+        expect(stateOf(successor)).toEqual(["closed", true]);
+        expect(successor.hasAttribute("inert")).toBe(false);
+      });
+
+      it("leaves focus on the page when a backdrop arrives ahead of the current one", async () => {
+        viewportWidth = 600;
+        await start();
+        startClosing();
+        backdrop().before(backdropCopy());
+        await tick();
+
+        expect(document.activeElement).toBe(document.body);
+      });
+
+      it("leaves focus on the page when the first of two backdrops leaves", async () => {
+        viewportWidth = 600;
+        await start();
+        const original = backdrop();
+        original.after(backdropCopy());
+        await tick();
+        startClosing();
+        original.remove();
+        await tick();
+
+        expect(document.activeElement).toBe(document.body);
+      });
+
+      it("keeps the backdrop that stays operable for an overlay that reopens", async () => {
+        viewportWidth = 600;
+        await start();
+        const original = backdrop();
+        const successor = backdropCopy();
+        original.after(successor);
+        await tick();
+        startClosing();
+        original.remove();
+        await tick();
+        controller().open();
+
+        expect(successor.inert).toBe(false);
+        expect(stateOf(successor)).toEqual(["open", false]);
+      });
+
+      it("releases only the backdrop that arrived ahead for an overlay that reopens", async () => {
+        viewportWidth = 600;
+        await start();
+        startClosing();
+        const original = backdrop();
+        const successor = backdropCopy();
+        original.before(successor);
+        await tick();
+        controller().open();
+
+        expect(original.inert).toBe(true);
+        expect(successor.inert).toBe(false);
+      });
+
+      it("moves focus that fell to the page into a panel that reopened when the backdrop is replaced", async () => {
+        viewportWidth = 600;
+        await start();
+        startClosing();
+        controller().open();
+        (document.activeElement as HTMLElement).blur();
+        backdrop().replaceWith(backdropCopy());
+        await tick();
+
+        expect(document.activeElement).toBe(panel().querySelector("#first"));
+      });
     });
 
     it("shows a backdrop that arrives after the only one left while the overlay is open", async () => {
@@ -2667,6 +2983,464 @@ describe("SidebarController", () => {
 
       expect(stateOf(moving)).toEqual(["open", false]);
       expect(writes).toEqual([]);
+    });
+  });
+
+  it("puts focus on the panel when the backdrop is pressed, and the click still closes", async () => {
+    viewportWidth = 600;
+    await start();
+    controller().open();
+    const events = captureStateEvents("stimeo--sidebar");
+    const press = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+    backdrop().dispatchEvent(press);
+
+    expect(press.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(panel());
+    expect(panel().getAttribute("tabindex")).toBe("-1");
+    expect(events.names()).toEqual([]);
+
+    backdrop().click();
+
+    expect(events.reasons()).toEqual(["outside"]);
+    expect(panel().hidden).toBe(true);
+    expect(document.activeElement).toBe(trigger());
+    events.stop();
+  });
+
+  describe("the overlay's close transition", () => {
+    const first = () => panel().querySelector("#first") as HTMLElement;
+    /** Opens the overlay and starts an exit transition that stays pending. */
+    const startClosing = () => {
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      controller().open();
+      controller().close();
+    };
+    /** Drops focus from the element that holds it to the page. */
+    const dropFocus = () => (document.activeElement as HTMLElement).blur();
+
+    it("takes no Tab once closing has started", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      const tab = keyEvent("Tab");
+      keyboardPress(trigger(), tab);
+
+      expect(tab.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("takes no press once closing has started", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      const press = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+      backdrop().dispatchEvent(press);
+
+      expect(press.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(trigger());
+      expect(panel().hasAttribute("tabindex")).toBe(false);
+    });
+
+    it("takes back the tabindex kept on a panel that held focus once the exit ends", async () => {
+      viewportWidth = 600;
+      await start();
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      const sidebar = controller();
+      sidebar.open();
+      backdrop().dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, cancelable: true }),
+      );
+      // Nowhere to return focus to: the overlay was opened from the page and has no trigger.
+      trigger().remove();
+      sidebar.close();
+      expect(document.activeElement).toBe(panel());
+      expect(panel().getAttribute("tabindex")).toBe("-1");
+
+      // An inert panel cannot keep focus; the page takes it.
+      dropFocus();
+      dispatchPanelTransition(panel(), "transitionend");
+
+      expect(panel().hidden).toBe(true);
+      expect(panel().hasAttribute("tabindex")).toBe(false);
+    });
+
+    it.each([
+      [
+        "stops being a target",
+        (kept: HTMLElement) => kept.removeAttribute("data-stimeo--sidebar-target"),
+      ],
+      ["is replaced", (kept: HTMLElement, successor: HTMLElement) => kept.replaceWith(successor)],
+    ])(
+      "takes back the tabindex kept on a panel that %s during the exit",
+      async (_change, change) => {
+        viewportWidth = 600;
+        await start();
+        const successor = panel().cloneNode(true) as HTMLElement;
+        vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+        const sidebar = controller();
+        sidebar.open();
+        backdrop().dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, cancelable: true }),
+        );
+        // Nowhere to return focus to: the overlay was opened from the page and has no trigger.
+        trigger().remove();
+        sidebar.close();
+        const kept = panel();
+        expect(document.activeElement).toBe(kept);
+        expect(kept.getAttribute("tabindex")).toBe("-1");
+
+        // An inert panel cannot keep focus; the page takes it.
+        dropFocus();
+        change(kept, successor);
+        await tick();
+
+        expect(kept.hasAttribute("tabindex")).toBe(false);
+      },
+    );
+
+    it("takes no Escape and reports nothing more while the exit is pending", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      const events = captureStateEvents("stimeo--sidebar", ["close", "open", "reconcile"]);
+      const escapeKey = keyEvent("Escape");
+      keyboardPress(document.activeElement as HTMLElement, escapeKey);
+      backdrop().click();
+      controller().close();
+
+      expect(escapeKey.defaultPrevented).toBe(false);
+      expect(events.names()).toEqual([]);
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(panel().hidden).toBe(false);
+      events.stop();
+
+      dispatchPanelTransition(panel(), "transitionend");
+
+      expect(panel().hidden).toBe(true);
+    });
+
+    it("lets the exit finish when a close request arrives while the panel is briefly no target", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      const leaving = panel();
+      const target = leaving.getAttribute("data-stimeo--sidebar-target") as string;
+
+      leaving.removeAttribute("data-stimeo--sidebar-target");
+      controller().close();
+      leaving.setAttribute("data-stimeo--sidebar-target", target);
+      await tick();
+
+      expect(leaving.hasAttribute("inert")).toBe(true);
+      dispatchPanelTransition(leaving, "transitionend");
+      expect(leaving.hidden).toBe(true);
+      expect(leaving.hasAttribute("inert")).toBe(false);
+    });
+
+    it("hands Escape to the modal beneath as soon as closing starts", async () => {
+      viewportWidth = 600;
+      await start();
+      const beneath = openUpperModal();
+      startClosing();
+
+      expect(document.activeElement).toBe(beneath.first);
+      keyboardPress(beneath.first, "Escape");
+
+      expect(beneath.escapes()).toBe(1);
+      expect(panel().hidden).toBe(false);
+    });
+
+    it("moves focus into the panel when a modal above closes with nowhere to return to before the exit starts", async () => {
+      viewportWidth = 600;
+      await start();
+      controller().open();
+      dropFocus();
+      const upper = openUpperModal();
+      keyboardPress(upper.first, "Escape");
+
+      expect(upper.escapes()).toBe(1);
+      expect(document.activeElement).toBe(first());
+    });
+
+    it("hands its way back to a modal opened from it when it closes beneath that modal", async () => {
+      viewportWidth = 600;
+      await start();
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      trigger().focus();
+      controller().open();
+      const upper = openUpperModal();
+      controller().close();
+
+      expect(document.activeElement).toBe(upper.first);
+      expect(upper.operable()).toBe(true);
+
+      keyboardPress(upper.first, "Escape");
+
+      expect(upper.escapes()).toBe(1);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("takes no focus when a modal above closes with nowhere to return to", async () => {
+      viewportWidth = 600;
+      await start();
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      controller().open();
+      dropFocus();
+      const upper = openUpperModal();
+      controller().close();
+      keyboardPress(upper.first, "Escape");
+
+      expect(upper.escapes()).toBe(1);
+      expect(panel().contains(document.activeElement)).toBe(false);
+
+      dispatchPanelTransition(panel(), "transitionend");
+
+      expect(panel().contains(document.activeElement)).toBe(false);
+    });
+
+    it("opens again as any opening does: the inert is given back and focus moves inside", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      expect(panel().hasAttribute("inert")).toBe(true);
+      expect(backdrop().hasAttribute("inert")).toBe(true);
+      dropFocus();
+      controller().open();
+
+      expect(panel().hasAttribute("inert")).toBe(false);
+      expect(backdrop().hasAttribute("inert")).toBe(false);
+      expect(document.activeElement).toBe(first());
+      expect(document.body.style.overflow).toBe("hidden");
+      expect(trigger().closest("[inert]")).not.toBeNull();
+
+      dispatchPanelTransition(panel(), "transitionend");
+
+      expect(panel().hidden).toBe(false);
+    });
+
+    it("returns focus to where the overlay was opened from last, not to where it first opened", async () => {
+      viewportWidth = 600;
+      await start();
+      openAction().focus();
+      startClosing();
+      expect(document.activeElement).toBe(openAction());
+
+      trigger().focus();
+      controller().open();
+      controller().close();
+
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("closes once when a focus listener closes the overlay it reopens", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      dropFocus();
+      const events = captureStateEvents("stimeo--sidebar");
+      panel().addEventListener("focusin", () => controller().close(), { once: true });
+      controller().open();
+
+      expect(events.names()).toEqual(["open", "close"]);
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(panel().hidden).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(true);
+      expect(document.body.style.overflow).toBe("");
+      events.stop();
+
+      dispatchPanelTransition(panel(), "transitionend");
+
+      expect(panel().hidden).toBe(true);
+      expect(document.activeElement).toBe(trigger());
+    });
+
+    it("opens above a modal that was opened over it before it closed", async () => {
+      viewportWidth = 600;
+      await start();
+      vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+      controller().open();
+      const upper = openUpperModal();
+      controller().close();
+      controller().open();
+
+      expect(document.activeElement).toBe(first());
+      expect(upper.operable()).toBe(false);
+
+      keyboardPress(first(), "Escape");
+
+      expect(upper.escapes()).toBe(0);
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(upper.operable()).toBe(true);
+      expect(document.activeElement).toBe(upper.first);
+    });
+
+    it("drops the exit and its inert when the viewport grows to inline", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      changeViewport(true);
+
+      expect(panel().getAttribute("data-mode")).toBe("inline");
+      expect(panel().hidden).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(false);
+      expect(backdrop().hasAttribute("inert")).toBe(false);
+      expect(backdrop().hidden).toBe(true);
+
+      dispatchPanelTransition(panel(), "transitionend");
+
+      expect(panel().hidden).toBe(false);
+    });
+
+    it("writes the leaving state back, inert included, after a morph to the server's markup", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      await morphToServerMarkup();
+
+      expect(panel().getAttribute("data-state")).toBe("closed");
+      expect(panel().hidden).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(true);
+      expect(backdrop().hidden).toBe(false);
+      expect(backdrop().hasAttribute("inert")).toBe(true);
+
+      dispatchPanelTransition(panel(), "transitionend");
+
+      expect(panel().hidden).toBe(true);
+      expect(panel().hasAttribute("inert")).toBe(false);
+      expect(backdrop().hasAttribute("inert")).toBe(false);
+    });
+
+    it("gives a backdrop that stops being a target during the exit its inert back at once", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      const leaving = backdrop();
+      expect(leaving.hasAttribute("inert")).toBe(true);
+
+      leaving.removeAttribute("data-stimeo--sidebar-target");
+      await tick();
+
+      expect(leaving.hasAttribute("inert")).toBe(false);
+      expect(panel().hasAttribute("inert")).toBe(true);
+    });
+
+    describe("beside another modal in the same shell", () => {
+      /** Whether the panel and the backdrop are `inert`, in that order. */
+      const leaving = () => [panel(), backdrop()].map((element) => element.hasAttribute("inert"));
+
+      it("stays inert through the exit when the modal beneath closes first", async () => {
+        viewportWidth = 600;
+        await start();
+        const beneath = openUpperModal(root());
+        startClosing();
+        keyboardPress(beneath.first, "Escape");
+
+        expect(beneath.escapes()).toBe(1);
+        expect(leaving()).toEqual([true, true]);
+
+        dispatchPanelTransition(panel(), "transitionend");
+
+        expect(panel().hidden).toBe(true);
+        expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+      });
+
+      it("stays inert through the exit when a modal opened above it closes first", async () => {
+        viewportWidth = 600;
+        await start();
+        vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+        controller().open();
+        const upper = openUpperModal(root());
+        controller().close();
+        keyboardPress(upper.first, "Escape");
+
+        expect(upper.escapes()).toBe(1);
+        expect(leaving()).toEqual([true, true]);
+
+        dispatchPanelTransition(panel(), "transitionend");
+
+        expect(panel().hidden).toBe(true);
+        expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+      });
+
+      it("leaves no inert behind when a morph lands after the modal beneath has closed", async () => {
+        viewportWidth = 600;
+        await start();
+        const beneath = openUpperModal(root());
+        startClosing();
+        keyboardPress(beneath.first, "Escape");
+        await morphToServerMarkup();
+
+        expect(leaving()).toEqual([true, true]);
+
+        dispatchPanelTransition(panel(), "transitionend");
+
+        expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+        controller().open();
+        expect(document.activeElement).toBe(first());
+      });
+
+      it.each(["beneath", "above"])(
+        "stays inert when a morph reaches the page before the shell first and the modal %s then closes",
+        async (position) => {
+          viewportWidth = 600;
+          await start();
+          vi.spyOn(window, "getComputedStyle").mockReturnValue(transitionStyle());
+          if (position === "above") controller().open();
+          const other = openUpperModal(root());
+          if (position === "beneath") controller().open();
+          controller().close();
+          // Turbo reports the elements it rendered in document order: the traps hear of the
+          // paragraph before the shell, and repair, before the sidebar hears of its own element.
+          document
+            .getElementById("background")
+            ?.dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+          await morphToServerMarkup();
+          expect(leaving()).toEqual([true, true]);
+
+          keyboardPress(other.first, "Escape");
+          expect(other.escapes()).toBe(1);
+          expect(leaving()).toEqual([true, true]);
+
+          dispatchPanelTransition(panel(), "transitionend");
+          expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+        },
+      );
+
+      it.each(["after the exit ends", "while the exit runs"])(
+        "stays background of a modal opened during the exit when the viewport grows %s",
+        async (moment) => {
+          viewportWidth = 600;
+          await start();
+          startClosing();
+          const upper = openUpperModal(root());
+          if (moment === "after the exit ends") dispatchPanelTransition(panel(), "transitionend");
+          changeViewport(true);
+
+          expect(panel().hidden).toBe(false);
+          expect(panel().getAttribute("data-mode")).toBe("inline");
+          expect(panel().hasAttribute("inert")).toBe(true);
+          expect(upper.operable()).toBe(true);
+
+          keyboardPress(upper.first, "Escape");
+
+          expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+        },
+      );
+    });
+
+    it("gives back the inert a copy of the page carries from an exit that was running", async () => {
+      viewportWidth = 600;
+      await start();
+      startClosing();
+      expect(panel().hasAttribute("inert")).toBe(true);
+
+      application = await restoreFromCache(application, (restored) =>
+        restored.register("stimeo--sidebar", SidebarController),
+      );
+
+      expect(panel().hidden).toBe(true);
+      expect(panel().hasAttribute("inert")).toBe(false);
+      expect(backdrop().hasAttribute("inert")).toBe(false);
     });
   });
 });

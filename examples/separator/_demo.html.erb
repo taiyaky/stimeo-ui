@@ -1,7 +1,11 @@
 <%# Separator demo markup. The first separator is decorative; the other two are
     focusable and value-bearing, dispatching change as the arrow keys adjust them.
-    The consumer-owned demo.js and demo.css turn that value into pane sizes and
-    the divider's appearance. %>
+    demos--separator and demo.css turn that value into pane sizes and
+    the divider's appearance. The id on each of the two lets a Turbo morph tell that
+    it is still the same separator, so the size the user set stays.
+    demos--separator is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/separator.
+    Save it as app/javascript/controllers/demos/separator_controller.js. %>
 <div class="separator-demo">
   <p class="separator-demo__text"><%= t("components.separator.demo.intro") %></p>
   <div
@@ -10,7 +14,11 @@
     data-stimeo--separator-orientation-value="horizontal"></div>
   <p class="separator-demo__text"><%= t("components.separator.demo.after") %></p>
 
-  <div class="separator-demo__split">
+  <div class="separator-demo__split" style="--separator-split: 50%;"
+       data-controller="demos--separator"
+       data-action="stimeo--separator:change->demos--separator#resize
+                    stimeo--separator:reconcile->demos--separator#resize
+                    turbo:morph-element->demos--separator#resize">
     <%# The primary pane. Its width follows --separator-split, so the separator's
         Value reports this pane's size: ArrowRight raises the value while moving
         the vertical divider right. %>
@@ -18,11 +26,13 @@
       <%= t("components.separator.demo.left") %>
     </div>
     <div
+      id="separator-demo-vertical"
       class="separator separator--vertical"
       <%# Reuse the primary pane's visible text as the separator's name. %>
       aria-labelledby="separator-demo-primary"
       aria-controls="separator-demo-primary"
       data-controller="stimeo--separator"
+      data-demos--separator-target="separator"
       data-stimeo--separator-orientation-value="vertical"
       data-stimeo--separator-focusable-value="true"
       data-stimeo--separator-min-value="20"
@@ -35,15 +45,21 @@
 
   <p class="separator-demo__text"><%= t("components.separator.demo.after_horizontal") %></p>
 
-  <%# A horizontal separator takes ArrowUp and ArrowDown. demo.js maps the same
+  <%# A horizontal separator takes ArrowUp and ArrowDown. demo.css maps the same
       --separator-split custom property onto the top / bottom pane ratio. %>
-  <div class="separator-demo__split separator-demo__split--stacked">
+  <div class="separator-demo__split separator-demo__split--stacked" style="--separator-split: 50%;"
+       data-controller="demos--separator"
+       data-action="stimeo--separator:change->demos--separator#resize
+                    stimeo--separator:reconcile->demos--separator#resize
+                    turbo:morph-element->demos--separator#resize">
     <div class="separator-demo__pane"><%= t("components.separator.demo.top") %></div>
     <div
+      id="separator-demo-horizontal"
       class="separator separator--horizontal-handle"
       aria-labelledby="separator-demo-primary-stacked"
       aria-controls="separator-demo-primary-stacked"
       data-controller="stimeo--separator"
+      data-demos--separator-target="separator"
       data-stimeo--separator-orientation-value="horizontal"
       data-stimeo--separator-focusable-value="true"
       data-stimeo--separator-min-value="20"

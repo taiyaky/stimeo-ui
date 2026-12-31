@@ -2,9 +2,11 @@
     When both forms are dirty, one Turbo visit dispatches both guard events and opens
     one native confirm using the first eligible form in live DOM order. "Save" calls
     markClean on that form to simulate a successful save. The library owns data-dirty
-    and navigation coordination. The demo styles the visible state. %>
+    and navigation coordination. The demo styles the visible state. The id on each form
+    lets data-dirty stay while a Turbo morph renders the page again. %>
 <div class="dirty-form-demo">
   <form
+    id="dirty-form-demo-first"
     class="dirty-form"
     data-controller="stimeo--dirty-form"
     data-stimeo--dirty-form-message-value="<%= t('components.dirty_form.demo.first_message') %>"
@@ -15,7 +17,8 @@
     </h3>
     <label class="dirty-form__field">
       <span><%= t("components.dirty_form.demo.first_label") %></span>
-      <input type="text" name="title" value="<%= t('components.dirty_form.demo.first_value') %>">
+      <input class="demo-input" type="text" name="title"
+             value="<%= t('components.dirty_form.demo.first_value') %>">
     </label>
     <div class="dirty-form__bar">
       <span class="dirty-form__badge"><%= t("components.dirty_form.demo.unsaved") %></span>
@@ -26,6 +29,7 @@
   </form>
 
   <form
+    id="dirty-form-demo-second"
     class="dirty-form"
     data-controller="stimeo--dirty-form"
     data-stimeo--dirty-form-message-value="<%= t('components.dirty_form.demo.second_message') %>"
@@ -36,7 +40,8 @@
     </h3>
     <label class="dirty-form__field">
       <span><%= t("components.dirty_form.demo.second_label") %></span>
-      <input type="text" name="summary" value="<%= t('components.dirty_form.demo.second_value') %>">
+      <input class="demo-input" type="text" name="summary"
+             value="<%= t('components.dirty_form.demo.second_value') %>">
     </label>
     <div class="dirty-form__bar">
       <span class="dirty-form__badge"><%= t("components.dirty_form.demo.unsaved") %></span>

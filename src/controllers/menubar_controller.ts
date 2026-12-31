@@ -4,14 +4,17 @@ import { isAriaDisabled } from "../utils/aria_disabled";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { ClickVerdicts } from "../utils/click_verdicts";
+import { DetachGate } from "../utils/detach_gate";
 import { claimsWhileFocusWithin, EscapeLayer } from "../utils/escape_layer";
 import { ownerOf, ownersOf } from "../utils/event_owner";
 import { ListenerSet } from "../utils/listener_set";
 import { isRtl } from "../utils/logical_scroll";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
 import { RovingTabindex } from "../utils/roving_tabindex";
 import { SafeTimeout } from "../utils/safe_timeout";
 import type { StateReason } from "../utils/state_reason";
+import { SurfaceLease } from "../utils/surface_lease";
 import { targetSelector } from "../utils/target_selector";
 import { findTypeaheadMatch, isTypeaheadKey, Typeahead } from "../utils/typeahead";
 
@@ -127,6 +130,14 @@ const STATE_ATTRIBUTES = ["disabled", "hidden"];
  * Escape-stack membership are re-derived whenever a top/menu target is added or
  * removed, and whenever `disabled`/`hidden` changes under the menubar.
  *
+ * A Turbo morph preserves the open menu and its focus while the menu retains its identity and the
+ * server repeats its `hidden` declaration. The menu's `id` also links it to its top item through
+ * `aria-controls`. Keeping a top item's Tab stop requires a matching authored `id` or
+ * `data-value`. For both targets every key present must match. A new server declaration of
+ * `hidden` or a different Tab stop applies silently. Focus in a menu that closes returns to the
+ * top item. State survives moves within the page and `data-turbo-permanent` transfers. Other
+ * connections start closed.
+ *
  * The top items' `tabindex` and `aria-expanded`, and the menus' `hidden`, are
  * borrowed while the elements are targets. Losing a target role or the controller
  * identifier returns the authored value unless the page wrote a different value
@@ -140,7 +151,7 @@ const STATE_ATTRIBUTES = ["disabled", "hidden"];
  * Both are informational, so neither is cancelable. Moving along the menubar
  * with a menu open reports the outgoing `close` before the incoming `open`. A
  * call that leaves a menu where it already was, the normalization in
- * {@link connect}, the reconciliation that follows target churn, and
+ * {@link connect}, the reconciliation that follows target churn or a morph, and
  * {@link disconnect} are all silent.
  */
 export class MenubarController extends Controller<HTMLElement> {
@@ -152,9 +163,9 @@ export class MenubarController extends Controller<HTMLElement> {
   declare readonly menuTargets: HTMLElement[];
   declare readonly itemTargets: HTMLButtonElement[];
 
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
-  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this.identifier);
-  readonly #menuHidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
+  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this);
+  readonly #menuHidden = new SurfaceLease(this, (menu) => retreatFocus(menu, null));
   readonly #managedTops = new WeakSet<HTMLElement>();
 
   /** Roving tabindex across the top-level menuitems (one Tab stop). */
@@ -168,8 +179,6 @@ export class MenubarController extends Controller<HTMLElement> {
 
   /** Escape-stack membership while a menu is open; the shared resolver dismisses via it. */
   readonly #escapeLayer = new EscapeLayer();
-  /** Whether {@link #escapeLayer} is currently on the stack (see {@link #syncEscapeLayer}). */
-  #layerActive = false;
 
   /** Watches `disabled`/`hidden` under the menubar; `null` while disconnected. */
   #observer: MutationObserver | null = null;
@@ -216,9 +225,12 @@ export class MenubarController extends Controller<HTMLElement> {
 
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
+  /** Tells an element that moves, whose state goes on, from one that leaves. */
+  readonly #gate = new DetachGate();
 
   /**
-   * Establishes the closed baseline and the single tab stop: keep an existing tab
+   * Establishes the closed baseline, with focus moved out of a menu the page shows, unless the
+   * element only moved, and the single tab stop: keep an existing tab
    * stop when it is still navigable (so a Turbo cache restore preserves the user's
    * position), else fall back to the first navigable top item.
    *
@@ -228,9 +240,17 @@ export class MenubarController extends Controller<HTMLElement> {
    * close the menu.
    */
   override connect(): void {
+    const moved = this.#gate.pending;
+    this.#gate.cancel();
+    this.#connected = true;
     this.#morph.observe(this.element);
-    this.#closeAllMenus("api");
+    if (!moved) {
+      for (const top of this.topTargets) this.#vacate(this.#menuFor(top), top);
+      this.#closeAllMenus("api");
+    }
     this.#reconcile();
+    // A listener of a modal closed by either can turn the controller off.
+    if (!this.#connected) return;
     this.#listeners.add(this.element, "click", this.#onClickCapture, { capture: true });
     this.#listeners.add(this.element, "focusin", this.#onFocusIn);
     this.#listeners.add(this.element, "focusout", this.#onFocusOut);
@@ -244,25 +264,28 @@ export class MenubarController extends Controller<HTMLElement> {
         attributeFilter: STATE_ATTRIBUTES,
       });
     }
-    this.#connected = true;
     this.#reporting = true;
   }
 
-  /** Removes the listeners, stack membership, and any pending timer (typeahead / Tab close). */
+  /**
+   * Removes the listeners, and the stack membership and any pending timer (typeahead / Tab
+   * close) once the element turns out not to be moving.
+   */
   override disconnect(): void {
     this.#morph.disconnect();
     this.#connected = false;
     this.#reporting = false;
-    this.#escapeLayer.deactivate();
-    this.#layerActive = false;
     this.#listeners.dispose();
-    this.#focused = null;
     this.#observer?.disconnect();
     this.#observer = null;
-    // The typeahead owns its own timer registry, so `#timers.clearAll()` does not
-    // reach its pending reset — drop it explicitly or it outlives the element.
-    this.#typeahead.reset();
-    this.#timers.clearAll();
+    this.#gate.disconnected(this, () => {
+      this.#escapeLayer.deactivate();
+      this.#focused = null;
+      // The typeahead owns its own timer registry, so `#timers.clearAll()` does not
+      // reach its pending reset — drop it explicitly or it outlives the element.
+      this.#typeahead.reset();
+      this.#timers.clearAll();
+    });
   }
 
   /**
@@ -441,7 +464,7 @@ export class MenubarController extends Controller<HTMLElement> {
         this.#closeMenusSoon();
         break;
       default:
-        if (isTypeaheadKey(event)) {
+        if (this.#connected && isTypeaheadKey(event)) {
           event.preventDefault();
           this.#typeaheadTo(items, index, event.key);
         }
@@ -554,15 +577,12 @@ export class MenubarController extends Controller<HTMLElement> {
     if (!was) this.#report("open", opener, menu, reason);
     // A subscriber may close it again from the handler above. The layer and the
     // focus move below belong to a menu that is open; against a hidden one they
-    // strand the Escape layer and put focus where nothing is visible.
-    if (!this.#isExpanded(opener)) return;
-    this.#escapeLayer.activate(document, {
-      onDismiss: () => this.#dismissOpenMenu(),
-      claims: claimsWhileFocusWithin(this.element),
-    });
+    // strand the Escape layer and put focus where nothing is visible. Nor does a menu
+    // shown by a controller that is off take them: no Escape would end it.
+    if (!this.#connected || !this.#isExpanded(opener)) return;
     // Opening always re-registers, which puts this layer back on top of the
     // stack — the menubar is the innermost thing the user just interacted with.
-    this.#layerActive = true;
+    this.#joinEscapeStack();
     this.#roving.setActive(this.topTargets.indexOf(opener));
     const items = this.#itemsIn(menu);
     if (moveFocus && (reason !== "api" || this.element.contains(document.activeElement))) {
@@ -579,6 +599,7 @@ export class MenubarController extends Controller<HTMLElement> {
     if (!top) return;
     const menu = this.#menuFor(top);
     if (!menu) return;
+    if (!silent) dismissWithin([menu]);
     const was = this.#isExpanded(top);
     this.#menuHidden.write(menu, "");
     this.#expanded.write(top, "false");
@@ -617,7 +638,7 @@ export class MenubarController extends Controller<HTMLElement> {
    * document head and lose the user's place in the Tab order.
    */
   #closeMenusSoon(): void {
-    if (!this.#isAnyOpen) return;
+    if (!this.#connected || !this.#isAnyOpen) return;
     this.#timers.clearAll();
     this.#timers.set(() => this.#closeAllMenus("focus"), 0);
   }
@@ -694,12 +715,12 @@ export class MenubarController extends Controller<HTMLElement> {
    * being hidden itself, a menu can stay visible after its owning top was removed,
    * an open pair can appear from a morph with no layer registered for it, and the
    * Tab stop can end up on a now-inert top, on a runtime-added one, or on none at
-   * all. The only state carried between calls is the tracked focus record and which
-   * side of the Escape stack this layer is on (which the stack itself does not expose),
-   * so the outcome is the same whichever mutation arrived and calling it more often
-   * than needed is free.
+   * all. The only state carried between calls is the tracked focus record and whether
+   * the layer is on the Escape stack, so the outcome is the same whichever mutation
+   * arrived and calling it more often than needed is free.
    */
   #reconcile(): void {
+    this.#followMorph();
     for (const top of this.topTargets) {
       // A top is expanded only while its own menu resolves *and* is visible.
       // Both halves matter: the menu target can be removed outright, and a Turbo
@@ -720,11 +741,47 @@ export class MenubarController extends Controller<HTMLElement> {
       if (menu.hidden) continue;
       // A menu with no expanded owner can never be closed by the user again.
       const owner = this.#topFor(menu);
-      if (!owner || !this.#isExpanded(owner)) this.#menuHidden.write(menu, "");
+      if (owner && this.#isExpanded(owner)) continue;
+      if (owner && this.#isNavigable(owner)) this.#vacate(menu, owner);
+      else dismissWithin([menu]);
+      this.#menuHidden.write(menu, "");
     }
     this.#ensureTabStop();
     this.#rescueFocus();
     this.#syncEscapeLayer();
+  }
+
+  /**
+   * Brings the top items in line with the menus a morph left: the one the server has just opened,
+   * else the one open so far. The menu says which, as its `id` tells the pair even where the top
+   * item has none.
+   */
+  #followMorph(): void {
+    const isRendered = (menu: HTMLElement): boolean => this.#menuHidden.displaced(menu);
+    const opened = this.menuTargets.find((menu) => isRendered(menu) && !menu.hidden);
+    for (const top of this.topTargets) {
+      const own = this.#menuFor(top);
+      if (!own) continue;
+      const isKept = this.#menuHidden.written(own) === null || this.#isExpanded(top);
+      const isOpen = opened ? own === opened : !own.hidden && isKept;
+      // One that is not the open menu is closed with those no expanded top item owns, which
+      // moves focus out of it first.
+      if (isRendered(own)) this.#menuHidden.write(own, null);
+      // A menu that has just come is held as it is, so that the next morph shows in it.
+      if (this.#menuHidden.written(own) === undefined) {
+        this.#menuHidden.write(own, own.getAttribute("hidden"));
+      }
+      if (this.#expanded.displaced(top) || this.#isExpanded(top) !== isOpen) {
+        this.#expanded.write(top, String(isOpen));
+      }
+    }
+  }
+
+  /** Moves focus out of `menu`, and closes the modals open in it, before it is hidden. */
+  #vacate(menu: HTMLElement | null, top: HTMLButtonElement): void {
+    if (!menu) return;
+    dismissWithin([menu]);
+    if (menu.contains(document.activeElement)) this.#focusTop(top);
   }
 
   /**
@@ -778,23 +835,25 @@ export class MenubarController extends Controller<HTMLElement> {
    * truth. Without it the popup is visible but `Escape` does nothing, since no
    * layer is registered to claim the press.
    *
-   * `#layerActive` exists because re-activating an already-active layer moves it
-   * to the top of the stack, which would reshuffle nested layers on every
-   * unrelated mutation. Registering only on the false→true edge keeps activation
-   * ordered by when each layer actually opened.
+   * A layer that is on the stack already is left alone: re-activating it moves it
+   * to the top, which would reshuffle nested layers on every unrelated mutation.
+   * Registering only on the false→true edge keeps activation ordered by when each
+   * layer actually opened.
    */
   #syncEscapeLayer(): void {
     const open = this.#isAnyOpen;
-    if (open === this.#layerActive) return;
-    if (open) {
-      this.#escapeLayer.activate(document, {
-        onDismiss: () => this.#dismissOpenMenu(),
-        claims: claimsWhileFocusWithin(this.element),
-      });
-    } else {
-      this.#escapeLayer.deactivate();
-    }
-    this.#layerActive = open;
+    if (open === this.#escapeLayer.isActive) return;
+    if (open) this.#joinEscapeStack();
+    else this.#escapeLayer.deactivate();
+  }
+
+  /** Puts the layer on top of the Escape stack. */
+  #joinEscapeStack(): void {
+    this.#escapeLayer.activate(document, {
+      onDismiss: () => this.#dismissOpenMenu(),
+      claims: claimsWhileFocusWithin(this.element),
+      regions: () => [this.element],
+    });
   }
 
   /**
@@ -803,10 +862,18 @@ export class MenubarController extends Controller<HTMLElement> {
    * explicitly removed from the Tab sequence, so a top that arrived tabbable
    * cannot leave two stops behind. No Tab stop at all (`-1`) happens only when
    * every top is inert, and is recovered from as soon as one becomes navigable.
+   * A morph that moves the server's Tab stop to another of the tops decides it, unless
+   * focus is in the menubar, which leaves by the stop it came to.
    */
   #ensureTabStop(): void {
-    const active = this.#roving.activeIndex;
-    const activeTop = active === -1 ? undefined : this.topTargets[active];
+    const tops = this.topTargets;
+    const isStop = (top: HTMLElement) => top.tabIndex === 0 && !this.#tabindex.isOther(top);
+    const held = tops.findIndex((top) => isStop(top) && this.#tabindex.written(top) === "0");
+    const moved = tops.findIndex((top) => isStop(top) && this.#tabindex.displaced(top));
+    const isKept = held !== -1 && (moved === -1 || this.element.contains(document.activeElement));
+    const known = isKept ? held : moved;
+    const active = known === -1 ? this.#roving.activeIndex : known;
+    const activeTop = tops[active];
     if (activeTop && this.#isNavigable(activeTop)) {
       this.#roving.setActive(active);
       return;

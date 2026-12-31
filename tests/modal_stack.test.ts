@@ -135,9 +135,7 @@ describe("modal stack", () => {
       byId("edit-delete").focus();
       const answer = turboConfirm("Delete this item?");
       const successor = byId("edit-dialog").cloneNode(true) as HTMLElement;
-      for (const node of [successor, ...Array.from(successor.querySelectorAll("[id]"))]) {
-        node.id = `next-${node.id}`;
-      }
+      for (const node of successor.querySelectorAll("[id]")) node.id = `next-${node.id}`;
       successor.hidden = true;
       await swap(byId("edit-dialog"), successor);
 
@@ -145,19 +143,39 @@ describe("modal stack", () => {
       expect(document.activeElement).toBe(byId("confirm-cancel"));
       expect(pressKey(document.activeElement as HTMLElement, "Tab").defaultPrevented).toBe(true);
       expect(document.activeElement).toBe(byId("confirm-ok"));
-      expect(inert("next-edit-dialog")).toBe(true);
+      expect(inert("edit-dialog")).toBe(true);
 
       pressKey(document.activeElement as HTMLElement, "Escape");
       await expect(answer).resolves.toBe(false);
       expect(document.activeElement).toBe(byId("next-edit-name"));
       expect(successor.hidden).toBe(false);
-      expect(inert("next-edit-dialog")).toBe(false);
+      expect(inert("edit-dialog")).toBe(false);
       expect(inert("edit-trigger")).toBe(true);
       typeKey(document, "Escape");
       expect(successor.hidden).toBe(true);
       expect(document.activeElement).toBe(byId("edit-trigger"));
     },
   );
+
+  it("keeps a confirm on top while another dialog closes the one it was asked from", async () => {
+    openDialog();
+    byId("edit-delete").focus();
+    const answer = turboConfirm("Delete this item?");
+    const successor = byId("edit-dialog").cloneNode(true) as HTMLElement;
+    successor.id = "other-dialog";
+    byId("edit-dialog").replaceWith(successor);
+    await tick();
+
+    expect(successor.hidden).toBe(true);
+    expect(inert("confirm-dialog")).toBe(false);
+    expect(document.activeElement).toBe(byId("confirm-cancel"));
+    expect(inert("edit-trigger")).toBe(true);
+
+    pressKey(document.activeElement as HTMLElement, "Escape");
+    await expect(answer).resolves.toBe(false);
+    expect(inert("edit-trigger")).toBe(false);
+    expect(document.body.style.overflow).toBe("");
+  });
 
   it("keeps the command palette opened over a dialog operable, and the dialog after it", () => {
     openDialog();

@@ -3,7 +3,9 @@ import { announce } from "../utils/announce";
 import { ensureId } from "../utils/aria_ids";
 import { AttributeLease } from "../utils/attribute_lease";
 import { ownerIndex } from "../utils/event_owner";
-import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
+import { HeldTarget } from "../utils/held_target";
+import { ListenerSet } from "../utils/listener_set";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 
 /** Stimulus action params understood by {@link FormFieldController.setError}. */
 interface SetErrorParams {
@@ -68,6 +70,8 @@ const OBSERVED_ATTRIBUTES = ["hidden", "id"];
  *   emitting validation events or announcements.
  * - {@link setError} / {@link clearError} drive the invalid state at runtime and
  *   dispatch `stimeo--form-field:validate`.
+ * - Follows a Turbo morph: the associations stay, and an error from {@link setError} goes with the
+ *   value it was about, as the server's value comes back.
  */
 export class FormFieldController extends Controller<HTMLElement> {
   static override targets = ["control", "description", "error"];
@@ -77,11 +81,9 @@ export class FormFieldController extends Controller<HTMLElement> {
   static actions = ["clearError", "setError"] as const;
   static events = ["validate"] as const;
 
-  declare readonly controlTarget: HTMLElement;
-  declare readonly hasControlTarget: boolean;
+  declare readonly controlTargets: HTMLElement[];
   declare readonly descriptionTargets: HTMLElement[];
   declare readonly errorTargets: HTMLElement[];
-  declare readonly hasErrorTarget: boolean;
   /** Whether an explicit {@link setError} call moves focus to the current control. */
   declare focusOnErrorValue: boolean;
 
@@ -91,24 +93,43 @@ export class FormFieldController extends Controller<HTMLElement> {
   }
 
   /** Collapses one target/morph batch into one silent ARIA reconciliation. */
-  readonly #reconcile = new MicrotaskCoalescer(() => this.#reconcileDom());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#settle());
   /**
    * The control's ARIA is the field's own state, so each lease is a base lease: a value another
    * owner leases on the control (a character counter's `aria-invalid`) stays on top of it.
    */
-  readonly #ariaDescribedBy = new AttributeLease<HTMLElement>("aria-describedby", this.identifier, {
+  readonly #ariaDescribedBy = new AttributeLease<HTMLElement>("aria-describedby", this, {
     base: true,
   });
-  readonly #ariaErrorMessage = new AttributeLease<HTMLElement>(
-    "aria-errormessage",
-    this.identifier,
-    { base: true },
-  );
-  readonly #ariaInvalid = new AttributeLease<HTMLElement>("aria-invalid", this.identifier, {
+  readonly #ariaErrorMessage = new AttributeLease<HTMLElement>("aria-errormessage", this, {
     base: true,
   });
-  readonly #errorVisibility = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  /**
+   * @stimeoFollowsServer An error is about the value it was set for. A morph of the control brings
+   *   the server's value, and the state it leaves tells that the error goes with the former one.
+   */
+  readonly #ariaInvalid = new AttributeLease<HTMLElement>("aria-invalid", this, {
+    base: true,
+    afterMorph: "server",
+  });
+  /**
+   * @stimeoFollowsServer A region the morph rendered holds the server's text, which shows or not
+   *   as the server says.
+   */
+  readonly #errorVisibility = new AttributeLease<HTMLElement>("hidden", this, {
+    afterMorph: "server",
+  });
+  /** Every error region seen as a target whose departure has not been noticed. */
   readonly #knownErrors = new Set<HTMLElement>();
+  /** The region that shows the message an action supplied, and that message. */
+  #shownBy: { readonly error: HTMLElement; readonly message: string } | null = null;
+  /** The control the field describes. */
+  readonly #controls = new HeldTarget(
+    this,
+    "control",
+    () => this.controlTargets,
+    (control) => this.#releaseControl(control),
+  );
   /** Watches retained target ids, error visibility, and error content. */
   readonly #observer = new MutationObserver((records) => {
     this.#returnDepartedErrors();
@@ -117,6 +138,10 @@ export class FormFieldController extends Controller<HTMLElement> {
     }
   });
 
+  /** What a morph has rendered since the last pass; an error region of it shows the server's word. */
+  readonly #rendered = new Set<EventTarget | null>();
+  readonly #listeners = new ListenerSet();
+
   #activeControl: HTMLElement | null = null;
   #baseDescribedBy: string[] = [];
   #explicitInvalid = false;
@@ -124,8 +149,12 @@ export class FormFieldController extends Controller<HTMLElement> {
 
   /** Wires the initial graph and starts retained-target reconciliation. */
   override connect(): void {
-    this.#reconcile.activate();
+    this.#reconcile.observe(this.element);
+    this.#listeners.add(this.element, "turbo:morph-element", ({ target }) => {
+      this.#rendered.add(target);
+    });
     this.#returnDepartedErrors();
+    this.#controls.connect();
 
     const retained = this.#activeControl;
     if (retained) {
@@ -157,13 +186,22 @@ export class FormFieldController extends Controller<HTMLElement> {
 
   /** Releases observation and keeps the detached field's state available for reconnection. */
   override disconnect(): void {
-    this.#reconcile.cancel();
+    this.#reconcile.disconnect();
+    this.#listeners.dispose();
+    this.#rendered.clear();
     this.#observer.disconnect();
+    // A morph that moves the field has rendered it by now, as `#settle` says of one in place.
+    if (!this.element.hasAttribute(this.#invalidAttribute)) this.#explicitInvalid = false;
     const retained = this.scope.containsElement(this.element);
     if (!retained) this.element.removeAttribute(this.#invalidAttribute);
     if (this.#activeControl && (this.element.isConnected || !retained)) {
       this.#releaseControl(this.#activeControl);
     }
+  }
+
+  /** The control the field describes: the first target, or the last one while none resolves. */
+  get control(): HTMLElement | null {
+    return this.#controls.resolve();
   }
 
   /** Reconciles a control inserted or replaced at runtime. */
@@ -172,7 +210,8 @@ export class FormFieldController extends Controller<HTMLElement> {
   }
 
   /** Schedules restoration of authored ARIA when a control leaves this field. */
-  controlTargetDisconnected(): void {
+  controlTargetDisconnected(control: HTMLElement): void {
+    this.#controls.depart(control);
     this.#reconcile.schedule();
   }
 
@@ -214,10 +253,8 @@ export class FormFieldController extends Controller<HTMLElement> {
    */
   setError(arg?: string | ActionEvent, options: FormFieldSetErrorOptions = {}): void {
     const message = this.#resolveMessage(arg);
-    if (message !== null && this.hasErrorTarget) {
-      this.errorTargets[0]?.replaceChildren(document.createTextNode(message));
-    }
-    for (const error of this.errorTargets) {
+    if (message !== null) this.#placeMessage(message);
+    for (const error of this.#errors) {
       this.#writeErrorVisibility(error, (error.textContent ?? "").trim() === "");
     }
 
@@ -241,7 +278,7 @@ export class FormFieldController extends Controller<HTMLElement> {
    * while success wording remains an explicit consumer announcement.
    */
   clearError(): void {
-    for (const error of this.errorTargets) {
+    for (const error of this.#errors) {
       error.replaceChildren();
       this.#writeErrorVisibility(error, true);
     }
@@ -249,6 +286,35 @@ export class FormFieldController extends Controller<HTMLElement> {
     this.#reconcileDom();
     const detail: FormFieldValidateDetail = { valid: true, message: "" };
     this.dispatch("validate", { detail });
+  }
+
+  /**
+   * Brings the field in line with one batch of changes. An error that an action set is about the
+   * value it was set for: a morph that rendered the field or its control brought the server's
+   * value with it, and the error goes too, unless the server shows one.
+   */
+  #settle(): void {
+    const control = this.#activeControl;
+    const isRendered = control
+      ? this.#ariaInvalid.displaced(control)
+      : !this.element.hasAttribute(this.#invalidAttribute);
+    if (isRendered && this.#explicitInvalid) this.#withdrawError();
+    this.#rendered.clear();
+    this.#reconcileDom();
+  }
+
+  /**
+   * Takes back what {@link setError} showed: its message, and the visibility of a region that the
+   * same morph has not rendered.
+   */
+  #withdrawError(): void {
+    this.#explicitInvalid = false;
+    for (const error of this.#errors) {
+      if (this.#rendered.has(error)) continue;
+      const { error: region, message } = this.#shownBy ?? {};
+      if (region === error && error.textContent === message) error.replaceChildren();
+      this.#errorVisibility.return(error);
+    }
   }
 
   /**
@@ -278,6 +344,28 @@ export class FormFieldController extends Controller<HTMLElement> {
     this.#ariaDescribedBy.write(control, describedBy.length > 0 ? describedBy.join(" ") : null);
   }
 
+  /**
+   * The error regions in document order: the targets that resolve, and each one seen before
+   * whose departure has not been noticed, since a token can leave and come back unreported.
+   */
+  get #errors(): HTMLElement[] {
+    return this.#orderedElements([...this.errorTargets, ...this.#knownErrors]);
+  }
+
+  /**
+   * Shows `message` in the first error region, and empties the one an earlier message was in,
+   * so the field never shows two messages of its own.
+   */
+  #placeMessage(message: string): void {
+    const error = this.errorTargets[0] ?? this.#errors[0];
+    const previous = this.#shownBy;
+    if (previous && previous.error !== error && previous.error.textContent === previous.message) {
+      previous.error.replaceChildren();
+    }
+    this.#shownBy = error ? { error, message } : null;
+    error?.replaceChildren(document.createTextNode(message));
+  }
+
   /** Applies the explicit action's visibility over the page's latest error declaration. */
   #writeErrorVisibility(error: HTMLElement, hidden: boolean): void {
     this.#knownErrors.add(error);
@@ -304,14 +392,14 @@ export class FormFieldController extends Controller<HTMLElement> {
     for (const description of this.descriptionTargets) {
       ensureId(description, "stimeo--form-field-desc");
     }
-    for (const error of this.errorTargets) {
+    for (const error of this.#errors) {
       ensureId(error, "stimeo--form-field-error");
     }
   }
 
   /** Switches ARIA ownership when the singular current control target changes. */
   #adoptCurrentControl(): void {
-    const next = this.hasControlTarget ? this.controlTarget : null;
+    const next = this.#controls.resolve();
     if (next === this.#activeControl) return;
     this.#activeControl && this.#releaseControl(this.#activeControl);
     this.#activeControl = next;
@@ -331,9 +419,7 @@ export class FormFieldController extends Controller<HTMLElement> {
 
   /** Error targets currently visible and non-empty, in document order. */
   #shownErrors(): HTMLElement[] {
-    return this.#orderedElements(
-      this.errorTargets.filter((error) => !error.hidden && (error.textContent ?? "").trim() !== ""),
-    );
+    return this.#errors.filter((error) => !error.hidden && (error.textContent ?? "").trim() !== "");
   }
 
   /** Text of the first shown error, for validation detail and announcement. */
@@ -355,7 +441,7 @@ export class FormFieldController extends Controller<HTMLElement> {
   #externalDescribedByTokens(control: HTMLElement): string[] {
     const owned = new Set([
       ...this.descriptionTargets.map((description) => description.id),
-      ...this.errorTargets.map((error) => error.id),
+      ...this.#errors.map((error) => error.id),
     ]);
     const existing = control.getAttribute("aria-describedby") ?? "";
     return this.#uniqueTokens(

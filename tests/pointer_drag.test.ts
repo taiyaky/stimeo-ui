@@ -270,6 +270,26 @@ describe("PointerDragController", () => {
       expect(events.cancel).toEqual([{ pointerType: "mouse" }]);
     });
 
+    it.each(["pointer", "keyboard"])(
+      "consumes the repeats of a held Escape without cancelling a %s session",
+      async (session) => {
+        const events = await mount(defaultFixture);
+        if (session === "pointer") {
+          pointerDown(100, 100);
+          pointerMove(110, 100);
+        } else {
+          key(" ");
+        }
+        expect(press(handle(), "Escape", { repeat: true }).defaultPrevented).toBe(true);
+        expect(events.cancel).toEqual([]);
+
+        key("Escape");
+        expect(events.cancel).toHaveLength(1);
+        // With no session the handle owns no Escape, held or not.
+        expect(press(handle(), "Escape", { repeat: true }).defaultPrevented).toBe(false);
+      },
+    );
+
     it("ignores non-primary buttons and events outside the handle", async () => {
       const events = await mount(defaultFixture);
       handle().dispatchEvent(
@@ -2410,6 +2430,52 @@ describe("PointerDragController", () => {
         expect(events.end).toHaveLength(2);
       });
     }
+
+    /** A morph that takes `attributes` off the root and puts it under another parent. */
+    const morphElsewhere = async (...attributes: string[]) => {
+      const element = root();
+      const held = handle();
+      const destination = document.body.appendChild(document.createElement("section"));
+      for (const attribute of attributes) element.removeAttribute(attribute);
+      held.removeAttribute("data-grabbed");
+      element.style.removeProperty("translate");
+      element.dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      destination.append(element);
+      held.focus();
+      await tick();
+    };
+
+    it("repairs a keyboard grab once the morph has moved its element", async () => {
+      const events = await mount(followMarkup);
+      key(" ");
+      key("ArrowRight");
+      await morphElsewhere("data-grabbed");
+      expect(root().dataset.grabbed).toBe("true");
+      expect(handle().dataset.grabbed).toBe("true");
+      expect(root().style.translate).toBe("10px 0px");
+
+      key(" ");
+      expect(root().hasAttribute("data-grabbed")).toBe(false);
+      expect(handle().hasAttribute("data-grabbed")).toBe(false);
+      expect(events.start).toHaveLength(1);
+      expect(events.end).toHaveLength(1);
+      expect(events.cancel).toHaveLength(0);
+    });
+
+    it("repairs a pointer drag once the morph has moved its element", async () => {
+      const events = await mount(followMarkup);
+      pointerDown(100, 100, 71);
+      pointerMove(112, 108, 71);
+      await morphElsewhere("data-dragging");
+      expect(root().dataset.dragging).toBe("true");
+      expect(root().style.translate).toBe("12px 8px");
+
+      pointerUp(71);
+      expect(root().hasAttribute("data-dragging")).toBe(false);
+      expect(events.start).toHaveLength(1);
+      expect(events.end).toHaveLength(1);
+      expect(events.cancel).toHaveLength(0);
+    });
 
     it("adopts a reconnected idle element's translate before later morphs", async () => {
       const events = await mount(followMarkup);

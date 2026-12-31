@@ -1,7 +1,9 @@
 import { Controller } from "@hotwired/stimulus";
+import { DetachGate } from "../utils/detach_gate";
 import { FrameCoalescer } from "../utils/frame_coalescer";
 import { LayoutObserver } from "../utils/layout_observer";
 import { ListenerSet } from "../utils/listener_set";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { StylePropertyLease } from "../utils/style_property_lease";
 
 /** Name of the CSS custom property exposing the reading progress (0..1). */
@@ -46,23 +48,35 @@ const PROGRESS_PROPERTY = "--stimeo--reading-progress";
  * indicator — mark the bar `aria-hidden`; a *semantic* progress belongs to
  * `stimeo--progress`). The article's own box is watched as well as the
  * viewport, so content that settles late (images, fonts) re-measures instead of
- * leaving a stale span. Scroll and layout work is rAF-throttled; the listeners,
- * the observers, any pending frame and both leased declarations are released on
- * `disconnect()`.
+ * leaving a stale span. Scroll and layout work is rAF-throttled. A Turbo morph preserves progress
+ * on an article with a matching authored `id` or `data-value`. All present keys must match. The
+ * controller reapplies progress silently if the morph overwrites it.
+ * An article that moves within the page reports only a progress that differs.
+ * The listeners, the observers, any pending frame and both leased declarations
+ * are released on `disconnect()`.
  */
 export class ReadingProgressController extends Controller<HTMLElement> {
   static events = ["change", "complete"] as const;
 
   /** Owns both faces of the published property so teardown can hand them back. */
-  readonly #lease = new StylePropertyLease(PROGRESS_PROPERTY, this.identifier);
+  readonly #lease = new StylePropertyLease(PROGRESS_PROPERTY, this);
   /** The article's own box and the viewport: either changes the span. */
   readonly #layout = new LayoutObserver(() => this.#onScroll());
   /** Coalesces scroll bursts, and the connect baseline, into one frame. */
   readonly #frames = new FrameCoalescer();
+  /**
+   * Writes the last progress on the article again after a morph replaced it. The root is left
+   * alone: a morph renders the body, and the root may show what a later writer put there.
+   */
+  readonly #morphRender = new MorphRenderWatcher(() => {
+    if (this.#progress !== -1) this.#lease.write(this.element, String(this.#progress));
+  });
   /** Last published progress, so `change`/`complete` fire only on movement. */
   #progress = -1;
   /** False until the connect frame has run: `complete` needs real reading. */
   #baselined = false;
+  /** Tells an article that moves, whose progress stands, from one that leaves. */
+  readonly #gate = new DetachGate();
 
   readonly #onScroll = (): void => this.#frames.schedule(() => this.#measure());
 
@@ -70,7 +84,8 @@ export class ReadingProgressController extends Controller<HTMLElement> {
   readonly #listeners = new ListenerSet();
 
   override connect(): void {
-    this.#progress = -1;
+    if (this.#gate.pending) this.#publish();
+    this.#gate.cancel();
     this.#baselined = false;
     // Capture phase: element scrolls do not bubble, but they ARE observable at
     // the window in capture — so an article inside an overflow container still
@@ -78,7 +93,6 @@ export class ReadingProgressController extends Controller<HTMLElement> {
     this.#listeners.add(window, "scroll", this.#onScroll, { passive: true, capture: true });
     this.#layout.observe(this.element);
     this.#layout.observeViewport();
-    this.#measure();
     // The page's scroll position is restored *after* the controller connects,
     // so that jump arrives as a move the reader never made. Everything up to
     // the end of this frame is still the baseline — a restored scroll coalesces
@@ -87,14 +101,29 @@ export class ReadingProgressController extends Controller<HTMLElement> {
       this.#measure();
       this.#baselined = true;
     });
+    this.#morphRender.observe(this.element);
+    // Last, since a listener of its report can turn the controller off.
+    this.#measure();
   }
 
   override disconnect(): void {
     this.#listeners.dispose();
     this.#layout.disconnect();
     this.#frames.cancel();
+    this.#morphRender.disconnect();
     this.#lease.return(this.element);
     this.#lease.return(document.documentElement);
+    this.#gate.disconnected(this, () => {
+      this.#progress = -1;
+    });
+  }
+
+  /** Writes the progress on the article and on the root. */
+  #publish(): void {
+    if (this.#progress === -1) return;
+    const value = String(this.#progress);
+    this.#lease.write(this.element, value);
+    this.#lease.write(document.documentElement, value);
   }
 
   /** Computes and publishes the progress; emits on movement only. */
@@ -115,9 +144,7 @@ export class ReadingProgressController extends Controller<HTMLElement> {
 
     const previous = this.#progress;
     this.#progress = progress;
-    const value = String(progress);
-    this.#lease.write(this.element, value);
-    this.#lease.write(document.documentElement, value);
+    this.#publish();
     this.dispatch("change", { detail: { progress } });
     if (progress === 1 && previous !== -1 && this.#baselined) this.dispatch("complete");
   }

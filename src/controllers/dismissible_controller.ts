@@ -1,13 +1,11 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
-import {
-  canTakeFocus,
-  isRenderedForFocus,
-  isTabStop,
-  isUncheckedRadioInCheckedGroup,
-  tabStopsWithin,
-} from "../utils/focus_candidate";
+import { removeDismissed, words } from "../utils/dismissed_items";
+import { holdsEscapeLayer } from "../utils/escape_layer";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { retreatFocus, whileLeaving } from "../utils/retreat_focus";
 
 /**
  * Headless "dismissible" behavior for banners, notices, and inline alerts.
@@ -15,7 +13,7 @@ import { ListenerSet } from "../utils/listener_set";
  * Markup contract (identifier: `stimeo--dismissible`):
  *   <div data-controller="stimeo--dismissible"
  *        data-stimeo--dismissible-mode-value="remove">
- *     <div data-stimeo--dismissible-target="root" role="status">
+ *     <div id="saved-notice" data-stimeo--dismissible-target="root" role="status">
  *       <p>Saved.</p>
  *       <button type="button" aria-label="Close"
  *               data-action="click->stimeo--dismissible#dismiss">×</button>
@@ -45,6 +43,11 @@ import { ListenerSet } from "../utils/listener_set";
  * and `hidden` back, including after a dismissal and on a restored copy. Later page
  * writes stay. Moving a root within its scope or detaching its whole host keeps the
  * current state for the next connection.
+ *
+ * A Turbo morph preserves a dismissal when the root has the same words and retains an authored
+ * `id` or `data-value`. Every present key must match. A non-GET form submission lets the notice
+ * appear again. In `hide` mode a change to the server's `hidden` attribute also resets the
+ * dismissal.
  */
 export class DismissibleController extends Controller<HTMLElement> {
   static override targets = ["root", "fallback"];
@@ -55,46 +58,78 @@ export class DismissibleController extends Controller<HTMLElement> {
   static actions = ["dismiss"] as const;
   static events = ["dismiss"] as const;
 
-  declare readonly rootTarget: HTMLElement;
   declare readonly rootTargets: HTMLElement[];
-  declare readonly fallbackTarget: HTMLElement;
-  declare readonly hasRootTarget: boolean;
-  declare readonly hasFallbackTarget: boolean;
+  declare readonly fallbackTargets: HTMLElement[];
 
   declare modeValue: string;
   declare closeOnEscapeValue: boolean;
 
   /** Owns each root's state writes, returning its authored value when it leaves the scope. */
-  readonly #state = new AttributeLease<HTMLElement>("data-state", this.identifier);
+  readonly #state = new AttributeLease<HTMLElement>("data-state", this);
   /** Owns the hidden attribute a hide dismissal lends to its root. */
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this);
+  /** The root a dismissal takes away, and the earlier ones still held. */
+  readonly #roots = new HeldTarget(
+    this,
+    "root",
+    () => this.rootTargets,
+    (root) => this.#returnRoot(root),
+  );
+  /** The element focus goes to from a dismissed root. */
+  readonly #fallbacks = new HeldTarget(this, "fallback", () => this.fallbackTargets);
   /** Whether `connect()` has run for this connection; target callbacks arrive outside it too. */
   #connected = false;
   /** The Escape listener, held while connected with `closeOnEscape` on. */
   readonly #escapeListeners = new ListenerSet();
+  /** The words of the root hidden last; `null` once it is a new notice, and before. */
+  #dismissed: string | null = null;
+  /** Whether a form was sent since then, whose answer can have the same words. */
+  #isSent = false;
+  /** Whether the server has rendered the root again since that form. */
+  #isAnswered = false;
+  /** Holds the listeners that tell of a form and of its answer, from connect to disconnect. */
+  readonly #listeners = new ListenerSet();
+  /**
+   * Settles once on what a morph brought, one that moves the element included. A move alone, and
+   * a `data-turbo-permanent` element carried to the next page, render nothing.
+   */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle(), { acrossMoves: true });
 
   override connect(): void {
-    this.#establishOpen(this.#root);
+    this.#roots.connect();
+    this.#fallbacks.connect();
+    const root = this.#root;
+    // Both reads take over what a copy of the page Turbo restores carries.
+    const state = this.#state.written(root);
+    if (this.#hidden.written(root) === "" && state === "closing") this.#dismissed ??= words(root);
+    this.#establishOpen(root);
     this.#syncEscapeListener();
+    this.#listeners.add(document, "turbo:submit-end", this.#onSubmitEnd);
+    this.#listeners.add(this.element, "turbo:morph-element", this.#onMorph);
+    this.#morphs.observe(this.element);
     this.#connected = true;
   }
 
   override disconnect(): void {
     this.#connected = false;
     this.#escapeListeners.dispose();
+    this.#listeners.dispose();
+    this.#morphs.disconnect();
     if (this.element.isConnected && !this.scope.containsElement(this.element)) {
       this.#returnRoot(this.element);
     }
   }
 
   /**
-   * Writes the `open` default onto a root that arrives after connect, and gives the
-   * controller element, the root while there was none, its own `data-state` back.
+   * Takes hold of a root that arrives, writes the `open` default onto one that is the first
+   * after connect, and gives the controller element, the root while there was none, its own
+   * `data-state` back.
    */
   rootTargetConnected(root: HTMLElement): void {
+    const first = this.#roots.resolve();
     if (!this.#connected) return;
     if (!this.rootTargets.includes(this.element)) this.#returnRoot(this.element);
-    this.#establishOpen(root);
+    if (root === first) this.#establishOpen(root);
   }
 
   /**
@@ -103,10 +138,20 @@ export class DismissibleController extends Controller<HTMLElement> {
    * while connected, writes the `open` default onto the root left.
    */
   rootTargetDisconnected(root: HTMLElement): void {
-    if ((root.isConnected || this.element.isConnected) && !this.rootTargets.includes(root)) {
-      this.#returnRoot(root);
-    }
-    if (this.#connected && this.hasRootTarget) this.#establishOpen(this.rootTarget);
+    this.#roots.depart(root);
+    if (!this.#connected) return;
+    const first = this.#roots.resolve();
+    if (first) this.#establishOpen(first);
+  }
+
+  /** Takes hold of the element focus goes to from a dismissed root when it arrives. */
+  fallbackTargetConnected(): void {
+    this.#fallbacks.resolve();
+  }
+
+  /** Lets go of a fallback that no longer resolves as the target. */
+  fallbackTargetDisconnected(fallback: HTMLElement): void {
+    this.#fallbacks.depart(fallback);
   }
 
   /** Keeps the Escape listener aligned with a live `closeOnEscape` Value. */
@@ -119,7 +164,10 @@ export class DismissibleController extends Controller<HTMLElement> {
     this.#performDismiss();
   }
 
-  /** Dismisses on Escape when `closeOnEscape` is set and focus is inside. */
+  /**
+   * Dismisses on Escape when `closeOnEscape` is set and focus is inside. The repeats of a
+   * held key are consumed and dismiss nothing.
+   */
   readonly #onKeydown = (event: KeyboardEvent): void => {
     // A press during IME composition cancels the conversion (e.g. in a text
     // field inside this element), never the element itself.
@@ -127,8 +175,10 @@ export class DismissibleController extends Controller<HTMLElement> {
     if (!this.closeOnEscapeValue) return;
     const active = document.activeElement;
     if (!active || !this.element.contains(active)) return;
+    // A layer open inside is what this press closes.
+    if (holdsEscapeLayer(this.element)) return;
     event.preventDefault();
-    this.#performDismiss();
+    if (!event.repeat) this.#performDismiss();
   };
 
   /** Releases the Escape listener, and holds it again while `closeOnEscape` is on. */
@@ -137,6 +187,35 @@ export class DismissibleController extends Controller<HTMLElement> {
     if (this.closeOnEscapeValue) {
       this.#escapeListeners.add(this.element, "keydown", this.#onKeydown);
     }
+  }
+
+  /** Notes a form sent other than with `GET`, which Turbo reports before it renders the answer. */
+  readonly #onSubmitEnd = (event: Event): void => {
+    const { detail } = event as CustomEvent<{ formSubmission?: { isSafe: boolean } } | null>;
+    if (!detail?.formSubmission?.isSafe) this.#isSent = true;
+  };
+
+  /** Notes that the server rendered the root again, rather than something in it or beside it. */
+  readonly #onMorph = ({ target }: Event): void => {
+    if (target === this.#root) this.#isAnswered = this.#isSent;
+  };
+
+  /**
+   * Shows a hidden root again, silently, where the server now renders another notice or another
+   * `hidden` on it, and gives one without a state the `open` default.
+   */
+  #settle(): void {
+    const root = this.#root;
+    const isNew =
+      this.#isAnswered ||
+      this.#hidden.displaced(root) ||
+      this.#hidden.isOther(root) ||
+      words(root) !== this.#dismissed;
+    if (this.#dismissed !== null && isNew) {
+      this.#dismissed = null;
+      this.#returnRoot(root);
+    }
+    this.#establishOpen(root);
   }
 
   /** Writes `data-state="open"` onto `root` when it carries no `data-state`. */
@@ -152,7 +231,7 @@ export class DismissibleController extends Controller<HTMLElement> {
 
   /** The element to dismiss: the explicit `root` target, or the host element. */
   get #root(): HTMLElement {
-    return this.hasRootTarget ? this.rootTarget : this.element;
+    return this.#roots.resolve() ?? this.element;
   }
 
   /** @stimeoRuntimeOnly `mode` decides how this one dismissal takes the element away. */
@@ -160,78 +239,21 @@ export class DismissibleController extends Controller<HTMLElement> {
     const root = this.#root;
     const mode = this.modeValue === "hide" ? "hide" : "remove";
 
-    this.#retreatFocus(root);
+    const shown = root.isConnected && !root.hidden;
+    retreatFocus(root, this.#fallbacks.resolve());
+    // A listener of a modal closed there, or of the focus move, can dismiss it itself.
+    if (shown && (!root.isConnected || root.hidden)) return;
     this.#state.write(root, "closing");
     // Dispatch before removal so a listener on the (about-to-leave) element still
     // runs; `dispatch` fires synchronously on `this.element`.
-    this.dispatch("dismiss", { detail: { mode } });
+    whileLeaving([root], () => this.dispatch("dismiss", { detail: { mode } }));
 
     if (mode === "hide") {
+      this.#dismissed = words(root);
+      this.#isSent = this.#isAnswered = false;
       this.#hidden.write(root, "");
     } else {
-      root.remove();
+      removeDismissed(root);
     }
-  }
-
-  /**
-   * Moves focus out of `root` *before* it is removed, but only when focus is
-   * actually inside it — otherwise the user's place elsewhere is left undisturbed.
-   */
-  #retreatFocus(root: HTMLElement): void {
-    const active = document.activeElement;
-    if (!(active instanceof HTMLElement) || !root.contains(active)) return;
-
-    for (const candidate of this.#focusFallbacks(root)) {
-      candidate.focus();
-      if (document.activeElement === candidate) return;
-    }
-    document.body.focus();
-    const remaining = document.activeElement;
-    if (remaining instanceof HTMLElement && root.contains(remaining)) remaining.blur();
-  }
-
-  /** Yields available focus fallbacks in precedence order, stopping after focus succeeds. */
-  *#focusFallbacks(root: HTMLElement): Generator<HTMLElement> {
-    const explicitFallback = this.hasFallbackTarget ? this.fallbackTarget : null;
-    if (
-      explicitFallback &&
-      !root.contains(explicitFallback) &&
-      this.#isExplicitFocusAvailable(explicitFallback)
-    ) {
-      yield explicitFallback;
-    }
-
-    const candidates = tabStopsWithin(document).filter(
-      (element) => !isUncheckedRadioInCheckedGroup(element),
-    );
-    for (const element of candidates) {
-      if (
-        element === explicitFallback ||
-        root.contains(element) ||
-        !(root.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)
-      ) {
-        continue;
-      }
-      yield element;
-    }
-
-    for (let index = candidates.length - 1; index >= 0; index -= 1) {
-      const element = candidates[index];
-      if (!element) continue;
-      if (
-        element === explicitFallback ||
-        root.contains(element) ||
-        !(root.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_PRECEDING)
-      ) {
-        continue;
-      }
-      yield element;
-    }
-  }
-
-  /** Whether an explicit fallback can receive programmatic focus right now. */
-  #isExplicitFocusAvailable(element: HTMLElement): boolean {
-    const programmaticallyFocusable = element.hasAttribute("tabindex") || isTabStop(element);
-    return programmaticallyFocusable && canTakeFocus(element) && isRenderedForFocus(element);
   }
 }

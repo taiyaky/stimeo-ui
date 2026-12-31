@@ -7,9 +7,9 @@ import { tick } from "./timing";
  * A singular target that stopped being the first, on the live page and on a page Turbo
  * restores from its cache.
  *
- * A component writes its state onto the first of its singular targets and leaves a former
- * first as it is until that element stops being a target, when it gives the element back what
- * the author wrote. A page Turbo restores is a copy of the live page, so the former first
+ * A component writes its state onto the first of its singular targets, and a former first
+ * carries what the component wrote until that element stops being a target, when it gets back
+ * what the author wrote. A page Turbo restores is a copy of the live page, so the former first
  * arrives carrying the value the component wrote and the record of the author's value, and
  * the connection that adopts the copy never wrote that element. Each case authors the target
  * with a value the component replaces on connect, puts a fresh copy of it ahead, and then drops

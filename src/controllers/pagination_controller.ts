@@ -1,7 +1,10 @@
 import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { AttributeLease } from "../utils/attribute_lease";
-import { canTakeFocus } from "../utils/focus_candidate";
+import { isHandedOver } from "../utils/element_morphs";
+import { canTakeFocus, deepActiveElement, flatTreeContains } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
+import { ItemFocus } from "../utils/item_focus";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
@@ -65,6 +68,8 @@ import { targetSelector } from "../utils/target_selector";
  *   JS-driven updates re-render. The clamp is for display only: the Values keep
  *   what the page declared, so a `page` beyond the current `total` is shown as soon
  *   as a later `total` reaches it, and only a navigation writes `page`.
+ * - A Turbo morph preserves the current page if the server repeats its `page` declaration and the
+ *   element retains an authored `id` or `data-value`. All present keys must match.
  * - Runtime Value changes and page/boundary buttons swapped in at runtime
  *   re-render once per batch, so a consumer-regenerated button list stays in
  *   sync. Re-rendering never dispatches `change`: it is not a user navigation.
@@ -108,32 +113,59 @@ export class PaginationController extends Controller<HTMLElement> {
   }
 
   declare readonly pageTargets: HTMLElement[];
-  declare readonly prevTarget: HTMLButtonElement;
   declare readonly prevTargets: HTMLButtonElement[];
-  declare readonly nextTarget: HTMLButtonElement;
   declare readonly nextTargets: HTMLButtonElement[];
-  declare readonly hasPrevTarget: boolean;
-  declare readonly hasNextTarget: boolean;
   declare pageValue: number;
   declare totalValue: number;
 
   /** The `tabindex` this instance lends the root for the focus fallback. */
   readonly #tabindex = new TabindexLoan("-1", this.identifier);
-  readonly #current = new AttributeLease<HTMLElement>("aria-current", this.identifier);
+  readonly #current = new AttributeLease<HTMLElement>("aria-current", this);
+  /** The Value a navigation moves, given back only with the identifier: a cached page restores it. */
+  readonly #pageAttribute = new AttributeLease(`data-${this.identifier}-page-value`, this);
+
+  /**
+   * The buttons that step the page, and the earlier ones still held. One that stops being a
+   * target gets back the boundary `disabled` this controller set.
+   */
+  readonly #prevs = new HeldTarget(
+    this,
+    "prev",
+    () => this.prevTargets,
+    (button) => this.#release(button, false),
+  );
+  readonly #nexts = new HeldTarget(
+    this,
+    "next",
+    () => this.nextTargets,
+    (button) => this.#release(button, false),
+  );
 
   /**
    * Collapses the Value and target callbacks of one mutation into one pass, and
    * refuses the ones Stimulus delivers before `connect()`, which renders itself.
    */
-  readonly #repaint = new MorphRenderWatcher(() => this.#reconcilePage());
+  readonly #repaint = new MorphRenderWatcher(() => this.#reconcilePage(), { acrossMoves: true });
+  /** Where the focus goes from a page button that a morph takes. */
+  readonly #pageFocus = new ItemFocus(() => this.pageTargets);
 
   /** The page shown last, which the next move of the current page is measured from. */
   #shown = 1;
 
-  /** Renders the initial state from the clamped `page` and `total`. */
+  /**
+   * Renders the initial state from the clamped `page` and `total`. As a morph moves the
+   * pagination, that is left to the pass it resumes.
+   */
   override connect(): void {
+    this.#prevs.connect();
+    this.#nexts.connect();
     this.#tabindex.reclaim(this.element);
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    this.#pageFocus.observe(this.element);
+    // A page from the cache comes with the Value moved, which this instance answers for from now on.
+    this.#pageAttribute.adopt(this.element, { ifChanged: true });
+    if (isResuming) return;
     this.#shown = this.#page;
     this.#render();
   }
@@ -141,7 +173,9 @@ export class PaginationController extends Controller<HTMLElement> {
   /** Drops a pending pass and reverts the one attribute added outside the state hooks. */
   override disconnect(): void {
     this.#repaint.disconnect();
+    this.#pageFocus.disconnect();
     this.#tabindex.returnAll();
+    if (!this.scope.containsElement(this.element)) this.#pageAttribute.returnAll();
   }
 
   /** Re-renders when application code (or a Turbo morph) changes `page` at runtime. */
@@ -174,7 +208,7 @@ export class PaginationController extends Controller<HTMLElement> {
    * controller set, and brings the one that stays to the current boundary state.
    */
   prevTargetDisconnected(button: HTMLButtonElement): void {
-    this.#releaseDeparted(button, this.prevTargets);
+    this.#prevs.depart(button);
     this.#repaint.schedule();
   }
 
@@ -188,7 +222,7 @@ export class PaginationController extends Controller<HTMLElement> {
    * controller set, and brings the one that stays to the current boundary state.
    */
   nextTargetDisconnected(button: HTMLButtonElement): void {
-    this.#releaseDeparted(button, this.nextTargets);
+    this.#nexts.depart(button);
     this.#repaint.schedule();
   }
 
@@ -223,7 +257,7 @@ export class PaginationController extends Controller<HTMLElement> {
     const previous = this.#shown;
     const target = this.#clamp(page);
     if (target === previous && target === this.#page) return;
-    this.pageValue = target;
+    this.#pageAttribute.write(this.element, String(target));
     // Settled before the report, so the pass the Value write starts finds the page
     // already shown, and a listener that navigates on is measured from this page.
     this.#shown = target;
@@ -267,8 +301,8 @@ export class PaginationController extends Controller<HTMLElement> {
       this.#current.write(button, Number(button.dataset.page) === page ? "page" : null);
     }
 
-    const prev = this.hasPrevTarget ? this.prevTarget : null;
-    const next = this.hasNextTarget ? this.nextTarget : null;
+    const prev = this.#prevs.resolve();
+    const next = this.#nexts.resolve();
     const atStart = page <= 1;
     const atEnd = page >= this.#total;
     // Resolve the next button's future state before disabling the previous one.
@@ -276,11 +310,11 @@ export class PaginationController extends Controller<HTMLElement> {
     const nextStaysDisabled = this.#disabledAfter(next, atEnd);
     // Release before disabling, so the hand-off can land on a button this same
     // pass re-enables (focusing a still-`disabled` button is a no-op).
-    this.#release(prev, atStart);
-    this.#release(next, atEnd);
-    this.#disable(prev, atStart, nextStaysDisabled ? null : next);
-    if (!this.#moves.isLatest(token)) return;
-    this.#disable(next, atEnd, prev);
+    this.#prevs.show((button) => this.#release(button, atStart));
+    this.#nexts.show((button) => this.#release(button, atEnd));
+    const afterPrev = nextStaysDisabled ? null : next;
+    this.#prevs.each((button) => this.#disable(button, atStart, afterPrev, token));
+    this.#nexts.each((button) => this.#disable(button, atEnd, prev, token));
   }
 
   /** Whether a boundary button will still be `disabled` once this render applies. */
@@ -292,35 +326,31 @@ export class PaginationController extends Controller<HTMLElement> {
   }
 
   /**
-   * Releases the boundary `disabled` this controller owns on a button that has
-   * stopped being a target. A button still among `targets` has only moved inside
-   * the element, or is torn down along with it, and keeps its marker for the next
-   * connection to read.
+   * Releases the boundary `disabled` this controller owns, once away from it. On a button that went
+   * over to another pagination it is that one's.
    */
-  #releaseDeparted(button: HTMLButtonElement, targets: readonly HTMLButtonElement[]): void {
-    if (!targets.includes(button)) this.#release(button, false);
-  }
-
-  /** Releases the boundary `disabled` this controller owns, once away from it. */
-  #release(button: HTMLButtonElement | null, atBoundary: boolean): void {
-    if (!button || atBoundary || !this.#owns(button)) return;
+  #release(button: HTMLButtonElement, atBoundary: boolean): void {
+    if (atBoundary || !this.#owns(button) || isHandedOver(this, button)) return;
     button.disabled = false;
     button.removeAttribute(this.#boundaryAttribute);
   }
 
   /**
    * Disables a boundary button, first moving focus off it when it is the active
-   * element so disabling never strands focus.
+   * element so disabling never strands focus. The focus can reach a listener that
+   * moves the page on, which leaves the rest to the render of that move.
    */
   #disable(
-    button: HTMLButtonElement | null,
+    button: HTMLButtonElement,
     atBoundary: boolean,
     opposite: HTMLButtonElement | null,
+    token: number,
   ): void {
-    if (!button || !atBoundary) return;
+    if (!atBoundary || !this.#moves.isLatest(token)) return;
     if (button.disabled && !this.#owns(button)) return;
-    const token = this.#moveToken;
-    if (button === document.activeElement) this.#moveFocusAwayFrom(opposite);
+    if (flatTreeContains(button, deepActiveElement(document))) {
+      this.#moveFocusAwayFrom(opposite);
+    }
     if (!this.#moves.isLatest(token)) return;
     button.disabled = true;
     button.setAttribute(this.#boundaryAttribute, "");

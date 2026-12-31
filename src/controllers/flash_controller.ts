@@ -2,13 +2,19 @@ import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { announce } from "../utils/announce";
 import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { removeDismissed } from "../utils/dismissed_items";
 import { ownerOf } from "../utils/event_owner";
+import { ExitCover } from "../utils/exit_cover";
+import { isFocusWithin } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
 import { HoverRecheck } from "../utils/hover_recheck";
 import { KeyedTimers } from "../utils/keyed_timers";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { PausableTimers } from "../utils/pausable_timers";
+import { retreatFocus } from "../utils/retreat_focus";
 import { SafeTimeout } from "../utils/safe_timeout";
 import type { StateReason } from "../utils/state_reason";
 import { targetSelector } from "../utils/target_selector";
@@ -22,6 +28,12 @@ const ASSERTIVE_TYPES = new Set(["alert", "error"]);
  * inserts, resolves a close control's message, and confirms a departed target was one.
  */
 const MESSAGE_PART = "message";
+
+/** Parts of a message that assistive tech does not read, whatever text they hold. */
+const UNREAD_SELECTOR = 'script, style, [hidden], [aria-hidden="true"]';
+
+/** Parts of a message read by their `aria-label`, where they have one, in place of their text. */
+const NAMED_CONTROL_SELECTOR = 'a[href], button, [role="link"], [role="button"]';
 
 /** Suffix of the mark on every message this controller has taken on; see the class remarks. */
 const SHOWN_ATTRIBUTE = "shown";
@@ -39,7 +51,8 @@ const SHOWN_ATTRIBUTE = "shown";
  * Markup contract (identifier: `stimeo--flash`):
  *   <div data-controller="stimeo--flash" data-stimeo--flash-target="region">
  *     <!-- server-rendered or Turbo Stream-inserted -->
- *     <div data-stimeo--flash-target="message" data-flash-type="notice">Saved</div>
+ *     <div id="flash-notice" data-stimeo--flash-target="message"
+ *          data-flash-type="notice">Saved</div>
  *   </div>
  *
  * Each message is mapped by `data-flash-type` to `role="status"` (notice) or
@@ -58,9 +71,13 @@ const SHOWN_ATTRIBUTE = "shown";
  *
  * `dismiss` dispatches `{ element, reason: StateReason }`.
  *
- * `show` dispatches `{ type, message }`, once per message: a reconnection of the same
- * instance — an in-page move, a `data-turbo-permanent` region carried to the next page —
- * takes its messages on again without showing or announcing them a second time.
+ * `show` dispatches `{ type, message }`, once per message. `message` is the notification's
+ * own words on one line, the ones the announcer is handed: the text without the controls
+ * wired to the `dismiss` action and without `hidden`, `aria-hidden="true"`, `script` and
+ * `style` parts. A link or any other button stays among them, by its `aria-label` where it
+ * has one. A reconnection of the same instance — an in-page move, a `data-turbo-permanent`
+ * region carried to the next page — takes its messages on again without showing or
+ * announcing them a second time.
  * `reconcile` dispatches `{ removed: number }` — the messages a page restored from the
  * Turbo cache still carried, which no `dismiss` will report because nobody dismissed them.
  *
@@ -71,7 +88,9 @@ const SHOWN_ATTRIBUTE = "shown";
  * event. Messages inserted *later* (Turbo Stream) are announced by their own freshly
  * inserted `role`, exactly like `stimeo--toast`, so they are not bridged again (no double
  * announcement). Behavior only — no styling; `data-flash-state="leaving"` lets CSS
- * animate removal. Focus is never moved: neither a pause nor the `max`
+ * animate removal. A message that goes, whatever the reason, first hands focus inside it
+ * to the optional `fallback` or a neighboring Tab stop, and is `inert` from then until it
+ * is removed: `Tab`, a press and assistive technology pass over it. Neither a pause nor the `max`
  * cap removes a message the pointer is over or focus is inside, so neither takes away
  * the control under the pointer or holding focus; with `pauseOnHover` off the
  * auto-dismiss still runs out under them. The observation follows a
@@ -80,6 +99,10 @@ const SHOWN_ATTRIBUTE = "shown";
  * auto-dismiss, and any removal already scheduled. The observer, timers,
  * and per-message listeners are torn down on `disconnect()` (Turbo navigation
  * included).
+ *
+ * **A dismissed message stays out of a Turbo morph** when it returns to the same region with the
+ * same words and an unchanged authored `id` or `data-value`. All present keys must match. A
+ * non-GET form submission clears the dismissal.
  *
  * **A restored page does not replay a notification.** Every message taken on carries
  * `data-<identifier>-shown`. A page Turbo restores from its cache is a copy taken while
@@ -99,7 +122,7 @@ export class FlashController extends Controller<HTMLElement> {
     return targetSelector(this.identifier, MESSAGE_PART);
   }
 
-  static override targets = ["region", "message"];
+  static override targets = ["region", "message", "fallback"];
   static override values = {
     duration: { type: Number, default: 5000 },
     pauseOnHover: { type: Boolean, default: true },
@@ -113,14 +136,17 @@ export class FlashController extends Controller<HTMLElement> {
   static actions = ["dismiss"] as const;
   static events = ["show", "dismiss", "reconcile"] as const;
 
-  declare readonly regionTarget: HTMLElement;
+  declare readonly regionTargets: HTMLElement[];
   declare readonly messageTargets: HTMLElement[];
-  declare readonly hasRegionTarget: boolean;
+  declare readonly fallbackTargets: HTMLElement[];
 
   declare durationValue: number;
   declare pauseOnHoverValue: boolean;
   declare maxValue: number;
 
+  /** The region that holds the messages, and where focus goes from one that leaves. */
+  readonly #regions = new HeldTarget(this, "region", () => this.regionTargets);
+  readonly #fallbacks = new HeldTarget(this, "fallback", () => this.fallbackTargets);
   /** Removal timers for the leaving transition; the auto-dismiss ones live below. */
   readonly #timers = new SafeTimeout();
   /**
@@ -135,7 +161,7 @@ export class FlashController extends Controller<HTMLElement> {
   readonly #fixedDismiss = new KeyedTimers<HTMLElement>();
   /** Applies the cap again once the event that released a hold has run its course. */
   readonly #reapply = new MorphRenderWatcher(() => this.#reapplyCap());
-  readonly #role = new AttributeLease<HTMLElement>("role", this.identifier);
+  readonly #role = new AttributeLease<HTMLElement>("role", this);
   readonly #writtenStates = new WeakMap<HTMLElement, "visible" | "leaving">();
   /** Messages the pointer or focus moved into since the cap was last applied again. */
   #spared: HTMLElement[] = [];
@@ -146,6 +172,8 @@ export class FlashController extends Controller<HTMLElement> {
   #observer: MutationObserver | null = null;
   /** Whether the controller is between `connect()` and `disconnect()`. */
   #connected = false;
+  /** Tells a move within the page, which every message outlives as it is, from a detach. */
+  readonly #gate = new DetachGate();
   /** Intake order retained while the same instance reconnects. */
   readonly #arrivals = new Set<HTMLElement>();
   /**
@@ -157,12 +185,13 @@ export class FlashController extends Controller<HTMLElement> {
   /** Messages already processed, in insertion order, to enforce `max` and avoid double work. */
   readonly #order: HTMLElement[] = [];
   /**
-   * Messages between `leaving` and their removal. {@link FlashController.#beginDismiss}
-   * releases the bookkeeping above *before* the transition wait, so for that window the
-   * element is in the DOM but in neither collection — without this set a re-scan would
-   * read it as a brand-new flash and show it a second time.
+   * Messages between `leaving` and their removal: each `inert`, and no destination for focus.
+   * {@link FlashController.#beginDismiss} releases the bookkeeping above *before* the
+   * transition wait, so for that window the element is in the DOM but in neither collection —
+   * this is what keeps a re-scan from reading it as a brand-new flash and showing it a second
+   * time.
    */
-  readonly #leaving = new Set<HTMLElement>();
+  readonly #exit = new ExitCover(this.identifier);
 
   /** The mark above, in the namespace this controller is registered under. */
   get #shownAttribute(): string {
@@ -184,14 +213,29 @@ export class FlashController extends Controller<HTMLElement> {
     this.#resume(message, event.type === "focusout" ? "focus" : "hover", next);
   };
 
+  /**
+   * Takes on the messages the region holds. After a move within the page they are still taken
+   * on, with their timers, holds and exits: only what the way there took off them is written
+   * again, and the holds it may have ended are read.
+   */
   override connect(): void {
+    const moved = this.#gate.pending;
+    this.#gate.cancel();
     this.#connected = true;
+    this.#regions.connect();
+    this.#fallbacks.connect();
     const current = this.messageTargets;
     for (const item of this.#arrivals) {
-      if (!current.includes(item)) this.#returnMessage(item);
+      if (!current.includes(item)) this.#release(item);
     }
     this.#discardInherited();
+    // A listener of what is reported here can turn the controller off.
+    if (!this.#connected) return;
     this.#reapply.observe(this.element);
+    if (moved) {
+      this.#restoreStates();
+      for (const message of this.#order) this.#afterMove(message);
+    }
     // Initial, server-rendered flashes: bridge them to `stimeo--announcer` because an
     // in-place live region present at page load is not announced on its own.
     for (const message of this.messageTargets) {
@@ -201,23 +245,36 @@ export class FlashController extends Controller<HTMLElement> {
       this.#appliedMax = this.#safeMax;
       this.#enforceMax();
     }
-    this.#syncObservation();
+    if (this.#connected) this.#syncObservation();
   }
 
   override disconnect(): void {
     this.#connected = false;
     this.#stopObserving();
+    this.#reapply.disconnect();
+    // An element that is out of the page by now can come back on another one, where its messages
+    // are taken on anew; one that is still here can be on the way to its new place.
+    if (this.element.isConnected) this.#gate.disconnected(this, () => this.#letAllGo());
+    else this.#letAllGo();
+  }
+
+  /** Lets go of every message, as nothing times or dismisses them any more. */
+  #letAllGo(): void {
     this.#timers.clearAll();
     this.#dismiss.clearAll();
     this.#fixedDismiss.clearAll();
-    this.#reapply.disconnect();
     this.#spared = [];
     this.#pointer.dispose();
     for (const message of this.#order) this.#unbindPause(message);
     this.#order.length = 0;
     // The pending finalizes died with the timers above, so a message still marked
     // `leaving` is free to be shown again when the same instance connects again.
-    this.#leaving.clear();
+    this.#exit.releaseAll();
+  }
+
+  /** The region whose subtree this controller manages, or `null` with none. */
+  get #region(): HTMLElement | null {
+    return this.#regions.resolve();
   }
 
   /**
@@ -245,8 +302,19 @@ export class FlashController extends Controller<HTMLElement> {
   }
 
   /** Releases the observation when the `region` element leaves the target set. */
-  regionTargetDisconnected(): void {
+  regionTargetDisconnected(region: HTMLElement): void {
+    this.#regions.depart(region);
     this.#resync();
+  }
+
+  /** Takes hold of the element focus goes to from a dismissed message when it arrives. */
+  fallbackTargetConnected(): void {
+    this.#fallbacks.resolve();
+  }
+
+  /** Lets go of a fallback that no longer resolves as the target, for the one that stays. */
+  fallbackTargetDisconnected(fallback: HTMLElement): void {
+    this.#fallbacks.depart(fallback);
   }
 
   /**
@@ -272,7 +340,7 @@ export class FlashController extends Controller<HTMLElement> {
    * that subtree and nothing else.
    */
   #owns(message: HTMLElement): boolean {
-    return this.hasRegionTarget && this.regionTarget.contains(message);
+    return this.#region?.contains(message) ?? false;
   }
 
   /**
@@ -286,16 +354,21 @@ export class FlashController extends Controller<HTMLElement> {
    * ended a hold, so those are read again while connected.
    */
   messageTargetDisconnected(message: HTMLElement): void {
-    if (this.#owns(message) && this.messageTargets.includes(message)) {
+    if (this.#isCurrentMessage(message)) {
       if (this.#connected) this.#afterMove(message);
       return;
     }
     if (!this.#connected && !message.isConnected) return;
+    this.#release(message);
+  }
+
+  /** Lets go of a message that is no longer one, with its timers, holds, marks and exit. */
+  #release(message: HTMLElement): void {
     this.#returnMessage(message);
-    if (this.#connected) this.#forget(message);
+    this.#forget(message);
     // Ownership is re-checked at both ends of the leaving transition: dropping the
     // claim here is what the pending finalize reads to leave the node alone.
-    this.#leaving.delete(message);
+    this.#exit.release(message);
   }
 
   /** Returns the role and clears the state marks of a message left on the page. */
@@ -330,9 +403,10 @@ export class FlashController extends Controller<HTMLElement> {
    */
   #syncObservation(): void {
     this.#stopObserving();
-    if (!this.hasRegionTarget || typeof MutationObserver === "undefined") return;
+    const region = this.#region;
+    if (!region || typeof MutationObserver === "undefined") return;
     this.#observer = new MutationObserver((mutations) => this.#onMutations(mutations));
-    this.#observer.observe(this.regionTarget, { childList: true, subtree: true });
+    this.#observer.observe(region, { childList: true, subtree: true });
   }
 
   #stopObserving(): void {
@@ -371,8 +445,12 @@ export class FlashController extends Controller<HTMLElement> {
     )
       return;
     const message = (source.origin ?? source.host)?.closest<HTMLElement>(this.#messageSelector);
-    if (message && this.messageTargets.includes(message))
-      this.#beginDismiss(message, source.reason);
+    if (message && this.#isCurrentMessage(message)) this.#beginDismiss(message, source.reason);
+  }
+
+  /** Whether `message` is one of the targets and inside the region. */
+  #isCurrentMessage(message: HTMLElement): boolean {
+    return this.#owns(message) && this.messageTargets.includes(message);
   }
 
   /** Processes messages added after connect (Turbo Stream); their own role announces them. */
@@ -394,12 +472,12 @@ export class FlashController extends Controller<HTMLElement> {
    * to `stimeo--announcer` and meets no cap here, `connect()` holding the stack to it; a later
    * insert announces through its own role and meets the cap as it arrives. Idempotent
    * per message, and a node that has left the region by the time its insertion is
-   * reported is not taken on.
+   * reported is not taken on. A listener of `show` can turn the controller off, which ends
+   * the message in hand and the ones after it.
    */
   #process(message: HTMLElement, atConnect: boolean): void {
-    if (this.#order.includes(message) || this.#leaving.has(message) || !this.#owns(message)) {
-      return;
-    }
+    if (!this.#connected || this.#order.includes(message) || this.#exit.has(message)) return;
+    if (!this.#owns(message)) return;
 
     const type = message.getAttribute("data-flash-type") ?? "";
     const assertive = ASSERTIVE_TYPES.has(type);
@@ -418,13 +496,47 @@ export class FlashController extends Controller<HTMLElement> {
     this.#readHolds(message);
 
     if (!known) {
-      const text = message.textContent?.trim() ?? "";
+      const text = this.#words(message);
       this.dispatch("show", { target: message, detail: { type, message: text } });
+      if (!this.#connected) return;
       if (atConnect) announce(text, { assertive });
     }
 
     this.#startTimer(message);
     if (!atConnect) this.#enforceMax([message]);
+  }
+
+  /**
+   * The words of `message` on one line. One whose only words are on a dismiss control gives
+   * those: being silent about it would be worse.
+   */
+  #words(message: HTMLElement): string {
+    const words = (skipped: (part: Element) => boolean): string =>
+      this.#textWithin(message, skipped).replace(/\s+/g, " ").trim();
+    return words((part) => this.#dismissesOn(part)) || words(() => false);
+  }
+
+  /** The text of the nodes inside `parent`, which itself is never left out. */
+  #textWithin(parent: Element, skipped: (part: Element) => boolean): string {
+    let text = "";
+    for (const node of parent.childNodes) {
+      if (node instanceof Text) text += node.data;
+      if (!(node instanceof Element) || node.matches(UNREAD_SELECTOR) || skipped(node)) continue;
+      const name = node.matches(NAMED_CONTROL_SELECTOR) ? node.getAttribute("aria-label") : null;
+      text += name?.trim() || this.#textWithin(node, skipped);
+    }
+    return text;
+  }
+
+  /** Whether an action of `element` calls this controller's `dismiss`. */
+  #dismissesOn(element: Element): boolean {
+    const method = `${this.identifier}#dismiss`;
+    const descriptors = element.getAttribute("data-action")?.split(/\s+/) ?? [];
+    return descriptors.some((descriptor) => {
+      // `event->identifier#method:options`, where the event and the options are optional.
+      const action = descriptor.replace(/^.*->/, "");
+      return action === method || action.startsWith(`${method}:`);
+    });
   }
 
   /**
@@ -508,18 +620,29 @@ export class FlashController extends Controller<HTMLElement> {
 
   /** Applies the cap again, sparing every message gathered since the last pass. */
   #reapplyCap(): void {
-    for (const message of [...this.#order, ...this.#leaving]) {
-      if (!this.#owns(message)) continue;
-      this.#writeState(message, this.#leaving.has(message) ? "leaving" : "visible");
-      message.setAttribute(this.#shownAttribute, "");
-      if (!message.hasAttribute("role")) {
-        const assertive = ASSERTIVE_TYPES.has(message.getAttribute("data-flash-type") ?? "");
-        this.#role.write(message, assertive ? "alert" : "status");
-      }
-    }
+    this.#restoreStates();
     const spared = this.#spared;
     this.#spared = [];
     this.#enforceMax(spared);
+  }
+
+  /** Writes the marks and the role of every message again where a morph took them. */
+  #restoreStates(): void {
+    this.#exit.repair();
+    for (const message of [...this.#order, ...this.#exit.elements]) {
+      if (!this.#owns(message)) {
+        this.#role.return(message);
+        continue;
+      }
+      this.#writeState(message, this.#exit.has(message) ? "leaving" : "visible");
+      message.setAttribute(this.#shownAttribute, "");
+      const role = message.getAttribute("role");
+      // The role a morph left is that of the type the message had, not one of its author's.
+      const isOurs = this.#role.written(message) === role && this.#role.served(message) === null;
+      if (role !== null && !isOurs) continue;
+      const assertive = ASSERTIVE_TYPES.has(message.getAttribute("data-flash-type") ?? "");
+      this.#role.write(message, assertive ? "alert" : "status");
+    }
   }
 
   /**
@@ -530,7 +653,7 @@ export class FlashController extends Controller<HTMLElement> {
    * movement.
    */
   #afterMove(message: HTMLElement): void {
-    if (!message.contains(document.activeElement)) this.#resume(message, "focus", null);
+    if (!isFocusWithin(message)) this.#resume(message, "focus", null);
     if (this.#dismiss.isHeld(message)) this.#pointer.wait(message);
   }
 
@@ -540,7 +663,7 @@ export class FlashController extends Controller<HTMLElement> {
    * so a hover hold taken on it waits for the next pointer movement to be confirmed.
    */
   #readHolds(message: HTMLElement): void {
-    if (message.contains(document.activeElement)) this.#pause(message, "focus");
+    if (isFocusWithin(message)) this.#pause(message, "focus");
     if (!message.matches(":hover")) return;
     this.#pause(message, "hover");
     this.#pointer.wait(message);
@@ -561,7 +684,11 @@ export class FlashController extends Controller<HTMLElement> {
     this.#pointer.cancel(message);
   }
 
-  /** Marks a message leaving, then removes it after its CSS transition and emits dismiss. */
+  /**
+   * Starts a message's exit: moves focus out of it, marks it leaving, makes it `inert`, then
+   * removes it after its CSS transition and emits dismiss. Whatever takes the message away
+   * comes through here, so none turns `inert` around the focus.
+   */
   #beginDismiss(message: HTMLElement, reason: StateReason): void {
     // One removal, one `dismiss`: a close control fired during the leaving
     // transition, or a repeated request, finds the message already released and
@@ -569,16 +696,22 @@ export class FlashController extends Controller<HTMLElement> {
     // `data-flash-state` also keeps `#enforceMax`'s count honest, since the release
     // below is what shrinks `#order`.
     if (!this.#order.includes(message)) return;
+    retreatFocus(message, this.#fallbacks.resolve());
+    // A focus handler can dismiss the message, take it out of its region, release its target or
+    // turn the controller off, as a listener of the dismissal before this one can.
+    if (!this.#connected || !this.#order.includes(message)) return;
+    if (!this.#isCurrentMessage(message)) return;
     this.#forget(message);
-    this.#leaving.add(message);
 
     this.#writeState(message, "leaving");
+    this.#exit.cover(message);
 
     const finalize = (): void => {
       // The claim taken above is the license to remove: a message that lost the target
       // attribute during the transition belongs to the consumer by the time this runs.
-      if (!this.#leaving.delete(message)) return;
-      message.remove();
+      if (!this.#exit.has(message)) return;
+      removeDismissed(message);
+      this.#exit.release(message);
       // Dismissed: put back later, the node is a new arrival to show again.
       this.#arrivals.delete(message);
       this.dispatch("dismiss", { detail: { element: message, reason } });

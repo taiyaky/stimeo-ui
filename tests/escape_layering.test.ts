@@ -4,14 +4,16 @@ import { ComboboxController } from "../src/controllers/combobox_controller";
 import { DialogController } from "../src/controllers/dialog_controller";
 import { DismissibleController } from "../src/controllers/dismissible_controller";
 import { DropdownController } from "../src/controllers/dropdown_controller";
+import { EditableController } from "../src/controllers/editable_controller";
 import { HoverCardController } from "../src/controllers/hover_card_controller";
 import { MenuController } from "../src/controllers/menu_controller";
 import { PopoverController } from "../src/controllers/popover_controller";
+import { ToastController } from "../src/controllers/toast_controller";
 import { TooltipController } from "../src/controllers/tooltip_controller";
 import { byId } from "./helpers/dom";
 import { press as pressKey, typeKey } from "./helpers/keyboard";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
  * Integration tests for the **layered-Escape contract** shared by every Escape
@@ -342,6 +344,7 @@ describe("Escape layering across controllers", () => {
       "stimeo--tooltip",
     ) as TooltipController;
     tooltip.disconnect();
+    await flushMicrotasks();
 
     const event = pressEscape();
     expect(event.defaultPrevented).toBe(true);
@@ -724,5 +727,166 @@ describe("Escape layering across controllers", () => {
     pressEscape(byId("dd-a-link"));
     expect(byId("dd-a-menu").hidden).toBe(true);
     expect(byId("dd-b-menu").hidden).toBe(false);
+  });
+
+  /**
+   * A held key repeats its keydown wherever focus is by then. Each case holds Escape over
+   * two dismissable levels: the press closes the inner one, its repeats leave the outer one
+   * open and still keep the key from the browser, and the next press closes that one.
+   */
+  describe("a held Escape", () => {
+    const dialog = (id: string, content: string) => `
+      <div data-controller="stimeo--dialog">
+        <button id="${id}-trigger" data-stimeo--dialog-target="trigger"
+                data-action="stimeo--dialog#open">Open</button>
+        <div id="${id}" data-stimeo--dialog-target="dialog" role="dialog"
+             aria-modal="true" aria-label="${id}" hidden>${content}</div>
+      </div>`;
+
+    /** One physical press: the keydown, then the repeats, each from what holds focus. */
+    const hold = (): KeyboardEvent[] => {
+      const from = () => document.activeElement ?? document.body;
+      // Repeats follow the focus the first keydown moved, so nothing is focused for them.
+      return [false, true, true, true].map((repeat) => typeKey(from(), "Escape", { repeat }));
+    };
+
+    const register = (app: Application) => {
+      app.register("stimeo--combobox", ComboboxController);
+      app.register("stimeo--dialog", DialogController);
+      app.register("stimeo--editable", EditableController);
+      app.register("stimeo--menu", MenuController);
+      app.register("stimeo--toast", ToastController);
+    };
+
+    /** Whether each level is still up after a press and after the one that follows it. */
+    const expectOneLevelPerPress = (inner: () => boolean, outer: () => boolean) => {
+      expect([inner(), outer()]).toEqual([true, true]);
+      expect(hold().every((event) => event.defaultPrevented)).toBe(true);
+      expect([inner(), outer()]).toEqual([false, true]);
+      expect(typeKey(document.activeElement ?? document.body, "Escape").defaultPrevented).toBe(
+        true,
+      );
+      expect([inner(), outer()]).toEqual([false, false]);
+    };
+
+    it("closes one of two stacked dialogs", async () => {
+      await start(dialog("outer", dialog("inner", "<button>In</button>")), register);
+      byId("outer-trigger").click();
+      byId("inner-trigger").click();
+
+      expectOneLevelPerPress(
+        () => !byId("inner").hidden,
+        () => !byId("outer").hidden,
+      );
+    });
+
+    it("closes a menu and keeps the dialog around it", async () => {
+      await start(
+        dialog(
+          "outer",
+          `<div data-controller="stimeo--menu">
+             <button id="menu-trigger" aria-haspopup="menu" aria-expanded="false"
+                     aria-controls="menu" data-stimeo--menu-target="trigger"
+                     data-action="click->stimeo--menu#toggle keydown->stimeo--menu#onTriggerKeydown">
+               Menu</button>
+             <div id="menu" role="menu" data-stimeo--menu-target="menu" hidden>
+               <button role="menuitem" tabindex="-1" data-stimeo--menu-target="item">One</button>
+             </div>
+           </div>`,
+        ),
+        register,
+      );
+      byId("outer-trigger").click();
+      byId("menu-trigger").click();
+
+      expectOneLevelPerPress(
+        () => !byId("menu").hidden,
+        () => !byId("outer").hidden,
+      );
+    });
+
+    it("closes a combobox list and keeps the dialog around it", async () => {
+      await start(
+        dialog(
+          "outer",
+          `<div data-controller="stimeo--combobox">
+             <input id="field" role="combobox" aria-expanded="false" aria-autocomplete="list"
+                    aria-controls="options" aria-label="Fruit"
+                    data-stimeo--combobox-target="input"
+                    data-action="keydown->stimeo--combobox#onKeydown" />
+             <ul id="options" role="listbox" data-stimeo--combobox-target="list" hidden>
+               <li role="option" id="apple" data-value="apple"
+                   data-stimeo--combobox-target="option">Apple</li>
+             </ul>
+           </div>`,
+        ),
+        register,
+      );
+      byId("outer-trigger").click();
+      pressKey(byId("field"), "ArrowDown");
+
+      expectOneLevelPerPress(
+        () => !byId("options").hidden,
+        () => !byId("outer").hidden,
+      );
+    });
+
+    it("cancels an edit and keeps the dialog around it", async () => {
+      await start(
+        dialog(
+          "outer",
+          `<div id="editor" data-controller="stimeo--editable">
+             <button id="display" data-stimeo--editable-target="display"
+                     data-action="click->stimeo--editable#edit">Title</button>
+             <input aria-label="Title" hidden data-stimeo--editable-target="input"
+                    data-action="keydown->stimeo--editable#onKeydown" />
+           </div>`,
+        ),
+        register,
+      );
+      byId("outer-trigger").click();
+      byId("display").click();
+
+      expectOneLevelPerPress(
+        () => byId("editor").dataset.mode === "editing",
+        () => !byId("outer").hidden,
+      );
+    });
+
+    it("dismisses one toast of a stack, though focus moves on to the next", async () => {
+      await start(
+        `<div data-controller="stimeo--toast" data-stimeo--toast-duration-value="0">
+           <button id="show" data-action="stimeo--toast#show"
+                   data-stimeo--toast-message-param="Saved">Show</button>
+           <ol id="toasts" data-stimeo--toast-target="list"></ol>
+           <template data-stimeo--toast-target="template">
+             <li data-stimeo--toast-target="item" tabindex="0">
+               <span role="status" data-toast-slot="message"></span>
+             </li>
+           </template>
+         </div>`,
+        register,
+      );
+      byId("show").click();
+      byId("show").click();
+      const [first, second] = Array.from(byId("toasts").children) as HTMLElement[];
+      first?.focus();
+
+      expectOneLevelPerPress(
+        () => first?.isConnected === true,
+        () => second?.isConnected === true,
+      );
+    });
+
+    it("leaves a dialog open that opened while the key was already down", async () => {
+      await start(dialog("outer", '<button id="inside">In</button>'), register);
+      byId("outer-trigger").click();
+
+      // The dialog was not there for the press itself, so it meets the repeats alone.
+      expect(pressKey(byId("inside"), "Escape", { repeat: true }).defaultPrevented).toBe(true);
+      expect(byId("outer").hidden).toBe(false);
+      pressKey(byId("inside"), "Escape");
+      expect(byId("outer").hidden).toBe(true);
+    });
   });
 });

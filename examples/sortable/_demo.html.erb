@@ -2,13 +2,27 @@
     signal (with its keyboard alternative), roving keeps the handles one Tab stop,
     and sortable interprets the signal: it live-reorders the DOM, hands each step
     to the page's shared announcer (wording from the announce-* values), and
-    dispatches reorder on a drop that changed the position. demo.js mirrors that
-    reorder event into the "saved" line — the pattern a real app uses to POST the
-    new position — and echoes what the announcer heard into a muted line. %>
-<div class="sortable-demo">
+    dispatches reorder on a drop that changed the position.
+    The id of each row lets sortable keep the new order when a Turbo morph renders
+    the page again before the server knows of the move.
+    demos--sortable is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/sortable.
+    Save it as app/javascript/controllers/demos/sortable_controller.js.
+    It mirrors that reorder event into the "saved" line — the pattern a real app uses to
+    POST the new position — and echoes what the announcer heard into a muted line. %>
+<div class="sortable-demo"
+     data-controller="demos--sortable"
+     data-action="stimeo--sortable:reorder->demos--sortable#showSaved
+                  stimeo--announcer:announce@window->demos--sortable#showHeard"
+     data-demos--sortable-saved-template-value=
+       "<%= t("components.sortable.demo.saved_template") %>">
   <p class="sortable-demo__hint"><%= t("components.sortable.demo.hint") %></p>
-  <% announce = t("components.sortable.demo.announce") %>
-  <div data-controller="stimeo--sortable"
+  <% announce = %i[grabbed moved dropped canceled].index_with do |event|
+       t("components.sortable.demo.announce.#{event}")
+     end %>
+  <div id="sortable-demo"
+       data-controller="stimeo--sortable"
+       data-demos--sortable-target="sortable"
        data-stimeo--sortable-announce-grabbed-text-value="<%= announce[:grabbed] %>"
        data-stimeo--sortable-announce-moved-text-value="<%= announce[:moved] %>"
        data-stimeo--sortable-announce-dropped-text-value="<%= announce[:dropped] %>"
@@ -17,8 +31,9 @@
         data-controller="stimeo--roving"
         data-stimeo--roving-orientation-value="vertical"
         aria-label="<%= t('components.sortable.demo.list_label') %>">
-      <% t("components.sortable.demo.items").each do |label| %>
-        <li class="sortable-demo__item" data-stimeo--sortable-target="item"
+      <% t("components.sortable.demo.items").each_with_index do |label, index| %>
+        <li id="sortable-demo-item-<%= index %>"
+            class="sortable-demo__item" data-stimeo--sortable-target="item"
             data-stimeo--sortable-name="<%= label %>"
             data-controller="stimeo--pointer-drag"
             data-stimeo--pointer-drag-axis-value="y">
@@ -38,7 +53,6 @@
       <% end %>
     </ul>
   </div>
-  <p class="sortable-demo__status" data-sortable-heard aria-hidden="true"></p>
-  <p class="sortable-demo__saved" data-sortable-saved aria-live="polite"
-     data-saved-template="<%= t("components.sortable.demo.saved_template") %>"></p>
+  <p class="sortable-demo__status" data-demos--sortable-target="heard" aria-hidden="true"></p>
+  <p class="sortable-demo__saved" data-demos--sortable-target="saved" aria-live="polite"></p>
 </div>

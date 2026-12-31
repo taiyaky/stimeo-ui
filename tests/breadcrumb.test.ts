@@ -1,7 +1,8 @@
 import { Application } from "@hotwired/stimulus";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { BreadcrumbController } from "../src/controllers/breadcrumb_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
@@ -70,41 +71,6 @@ const buildMarkup = ({
 };
 
 const markup = buildMarkup();
-
-/** Minimal controllable ResizeObserver double that records observed elements. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  /** Every element passed to `observe`, in call order. */
-  readonly observeCalls: Element[] = [];
-  disconnected = false;
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-
-  observe(element: Element): void {
-    this.observed.add(element);
-    this.observeCalls.push(element);
-  }
-
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-
-  disconnect(): void {
-    this.observed.clear();
-    this.disconnected = true;
-  }
-
-  /** Test helper: simulate a notification for an element still being observed. */
-  trigger(element?: Element): void {
-    if (element && !this.observed.has(element)) return;
-    this.#callback([], this);
-  }
-}
 
 describe("BreadcrumbController", () => {
   let application: Application;
@@ -341,78 +307,38 @@ describe("BreadcrumbController", () => {
       expect(document.activeElement).toBe(trigger());
     });
 
-    it("keeps a focused ellipsis visible until it loses focus", async () => {
+    it("hands the focus of an ellipsis that goes to the first item that takes its place", async () => {
       await start(markup, { scrollWidth: 500, clientWidth: 100 });
       trigger().focus();
-      expect(document.activeElement).toBe(trigger());
 
-      resizeTo(80, 500); // fits again — the ellipsis would normally hide
+      resizeTo(80, 500); // fits again
 
-      expect(ellipsis().hidden).toBe(false);
-      expect(document.activeElement).toBe(trigger());
+      expect(ellipsis().hidden).toBe(true);
       expect(hiddenStates()).toEqual([false, false]);
-
-      trigger().blur();
-
-      expect(ellipsis().hidden).toBe(true);
+      expect(document.activeElement).toBe(collapsibles()[0]?.querySelector("a"));
     });
 
-    it("releases the deferred hide listener on disconnect", async () => {
+    it("leaves focus outside an ellipsis that goes where it is", async () => {
       await start(markup, { scrollWidth: 500, clientWidth: 100 });
+      const home = list().querySelector("a") as HTMLAnchorElement;
+      home.focus();
+
+      resizeTo(80, 500);
+
+      expect(ellipsis().hidden).toBe(true);
+      expect(document.activeElement).toBe(home);
+    });
+
+    it("hands focus on out of the trail when the items shown hold no control", async () => {
+      await start(markup, { scrollWidth: 500, clientWidth: 100 });
+      for (const item of collapsibles()) item.textContent = "Section";
       trigger().focus();
+
       resizeTo(80, 500);
-      expect(ellipsis().hidden).toBe(false);
-
-      const controller = application.getControllerForElementAndIdentifier(
-        root(),
-        "stimeo--breadcrumb",
-      );
-      controller?.disconnect();
-      trigger().blur();
-
-      expect(ellipsis().hidden).toBe(false); // no post-disconnect mutation
-    });
-
-    /** Focuses the trigger and lets the trail fit, so hiding the ellipsis waits for its blur. */
-    const deferEllipsisHide = async () => {
-      await start(markup, { scrollWidth: 500, clientWidth: 100 });
-      const button = trigger();
-      const added = vi.spyOn(button, "addEventListener");
-      const removed = vi.spyOn(button, "removeEventListener");
-      button.focus();
-      resizeTo(80, 500);
-      expect(ellipsis().hidden).toBe(false);
-      const onBlur = added.mock.calls.find(([type]) => type === "blur")?.[1];
-      expect(onBlur).toBeDefined();
-      return { button, onBlur, removed };
-    };
-
-    it("stops waiting for the ellipsis blur once the trail overflows again", async () => {
-      const { onBlur, removed } = await deferEllipsisHide();
-
-      resizeTo(500, 100);
-
-      expect(ellipsis().hidden).toBe(false);
-      expect(removed).toHaveBeenCalledWith("blur", onBlur);
-    });
-
-    it("hides the ellipsis and stops waiting when the focused trigger is removed", async () => {
-      const { button, onBlur, removed } = await deferEllipsisHide();
-
-      button.remove();
-      await tick();
 
       expect(ellipsis().hidden).toBe(true);
-      expect(removed).toHaveBeenCalledWith("blur", onBlur);
-    });
-
-    it("stops waiting for blur when the ellipsis loses its marker", async () => {
-      const { onBlur, removed } = await deferEllipsisHide();
-
-      ellipsis().removeAttribute("data-stimeo--breadcrumb-target");
-      await tick();
-
-      expect(removed).toHaveBeenCalledWith("blur", onBlur);
+      expect(list().contains(document.activeElement)).toBe(true);
+      expect(ellipsis().contains(document.activeElement)).toBe(false);
     });
   });
 
@@ -459,6 +385,20 @@ describe("BreadcrumbController", () => {
 
       expect(hiddenStates()).toEqual([true, true]);
     });
+  });
+
+  it("measures no list that stopped being one while the controller was away", async () => {
+    await start(markup, { scrollWidth: 500, clientWidth: 100 });
+    const trail = root();
+    const former = list();
+    trail.remove();
+    await tick();
+    former.removeAttribute("data-stimeo--breadcrumb-target");
+    document.body.append(trail);
+    await tick();
+
+    const hidden = trail.querySelectorAll("[data-stimeo--breadcrumb-target='collapsible'][hidden]");
+    expect(hidden).toHaveLength(0);
   });
 
   describe("edge cases", () => {
@@ -556,6 +496,7 @@ describe("BreadcrumbController", () => {
       async (toggleWhileMissing) => {
         await start(markup, { scrollWidth: 500, clientWidth: 100 });
         const disclosure = trigger();
+        disclosure.id = "show-path";
         const replacement = disclosure.cloneNode(true) as HTMLElement;
         disclosure.click();
         const controller = application.getControllerForElementAndIdentifier(

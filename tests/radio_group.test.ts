@@ -2,11 +2,13 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RadioGroupController } from "../src/controllers/radio_group_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { byId } from "./helpers/dom";
 import { press as pressKey, typeKey } from "./helpers/keyboard";
 import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
@@ -209,7 +211,27 @@ describe("RadioGroupController", () => {
     },
   );
 
-  it("releases a radio that left while its retained group was disconnected", () => {
+  it.each([null, "7"])(
+    "returns the tabindex %s the page wrote while the group was away, once the radio stands down",
+    async (value) => {
+      const candidate = radios()[1] as HTMLElement;
+      candidate.click();
+      const group = root();
+      group.remove();
+      await tick();
+      if (value === null) candidate.removeAttribute("tabindex");
+      else candidate.setAttribute("tabindex", value);
+      document.body.append(group);
+      await tick();
+      expect(tabindexes()).toEqual([-1, 0, -1]);
+
+      candidate.setAttribute("contenteditable", "true");
+      await tick();
+      expect(candidate.getAttribute("tabindex")).toBe(value);
+    },
+  );
+
+  it("releases a radio that left while its retained group was disconnected", async () => {
     const candidate = radios()[1] as HTMLElement;
     const authored = candidate.getAttribute("tabindex");
     candidate.click();
@@ -222,6 +244,7 @@ describe("RadioGroupController", () => {
     controller.context.disconnect();
     candidate.remove();
     controller.context.connect();
+    await tick();
 
     expect(candidate.getAttribute("tabindex")).toBe(authored);
     expect(radios().filter((radio) => radio.tabIndex === 0)).toHaveLength(1);
@@ -1157,6 +1180,44 @@ describe("RadioGroupController", () => {
 
     expect(document.activeElement).toBe(outside);
     expect(tabindexes()).toEqual([0, -1]);
+  });
+
+  it.each([
+    ["recovers the focus that stayed on a radio", true],
+    ["does not take back the focus that a radio lost", false],
+  ])("%s as the group moved within the page", async (_, isKept) => {
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    const [, focused, next] = radios();
+    focused?.focus();
+    const group = root();
+    group.remove();
+    outside.before(group);
+    (isKept ? focused : outside)?.focus();
+    await tick();
+
+    focused?.remove();
+    await tick();
+
+    expect(document.activeElement).toBe(isKept ? next : outside);
+  });
+
+  it("does not take back the focus a radio had before the group left the page", async () => {
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    const [, focused] = radios();
+    focused?.focus();
+    const group = root();
+    group.remove();
+    await tick();
+    outside.before(group);
+    outside.focus();
+    await tick();
+
+    focused?.remove();
+    await tick();
+
+    expect(document.activeElement).toBe(outside);
   });
 
   it("tracks the newest focused radio across queued focusout work", async () => {
@@ -2388,4 +2449,26 @@ describe("RadioGroupController attribute leases", () => {
     expect(first.getAttribute("tabindex")).toBe("0");
     expect(first.getAttributeNames().filter((name) => name.endsWith("-lease"))).toEqual([]);
   });
+});
+
+/** What RadioGroupController writes, or reads, while the token of one of its targets is briefly away. */
+describe("RadioGroupController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "radio-group",
+      RadioGroupController,
+      (part) => `
+    <div ${part("radio", "a")} role="radio" aria-checked="false" data-value="a">A</div>
+    <div ${part("radio", "b")} role="radio" aria-checked="false" data-value="b">B</div>
+    <input ${part("field")} type="hidden">`,
+      'role="radiogroup" aria-label="Plan"',
+      {
+        field: gap.mirrored(
+          ".value",
+          (controller) => void controller.select?.(byId("a")),
+          (controller) => void controller.select?.(byId("b")),
+        ),
+      },
+    ),
+  ]);
 });

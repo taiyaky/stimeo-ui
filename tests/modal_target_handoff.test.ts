@@ -130,18 +130,18 @@ for (const kind of ["dialog", "alert-dialog"] as const) {
     }
 
     if (kind === "dialog") {
-      it("returns the departed dialog before a same-task close is reported", () => {
+      it("hides the replaced dialog before a same-task close is reported", () => {
         instance().open();
         const departed = surface();
-        const returned: boolean[] = [];
+        const hidden: boolean[] = [];
         host().addEventListener(`${identifier}:close`, () =>
-          returned.push(departed.hasAttribute("hidden")),
+          hidden.push(departed.hasAttribute("hidden")),
         );
         departed.replaceWith(replacement());
 
         close();
 
-        expect(returned).toEqual([true]);
+        expect(hidden).toEqual([true]);
       });
     } else {
       for (const decision of ["confirm", "cancel"]) {
@@ -159,7 +159,7 @@ for (const kind of ["dialog", "alert-dialog"] as const) {
           expect(visibility).toEqual([false]);
         });
       }
-      it("returns a dialog replaced inside its confirm subscriber before the action returns", () => {
+      it("hides a dialog replaced inside its confirm subscriber before the action returns", () => {
         instance().open();
         const departed = surface();
         const next = replacement();
@@ -179,8 +179,9 @@ for (const kind of ["dialog", "alert-dialog"] as const) {
       opener().focus();
       instance().open();
       const former = surface();
-      former.id = "former";
       const next = replacement();
+      // Nothing but the same content tells that both stand for one item.
+      for (const dialog of [former, next]) dialog.removeAttribute("id");
       events.clear();
 
       former.before(next);
@@ -199,8 +200,9 @@ for (const kind of ["dialog", "alert-dialog"] as const) {
       await mount(true, false);
       instance().open();
       const former = surface();
-      former.id = "former";
       const next = replacement();
+      // Nothing but the same content tells that both stand for one item.
+      for (const dialog of [former, next]) dialog.removeAttribute("id");
 
       former.before(next);
       await tick();
@@ -281,6 +283,18 @@ for (const kind of ["dialog", "alert-dialog"] as const) {
       expect(events.seen).toEqual([]);
     });
 
+    it("opens a dialog that arrived on a page connected without one", async () => {
+      disconnectAndStopApplication(application);
+      await mount(false);
+      host().append(replacement());
+      await tick();
+
+      instance().open();
+
+      expect(surface().hidden).toBe(false);
+      expect(document.body.style.overflow).toBe("hidden");
+    });
+
     if (kind === "dialog") {
       it("takes no modal resources after an open subscriber unloads its controller", () => {
         const controller = instance();
@@ -305,9 +319,68 @@ for (const kind of ["dialog", "alert-dialog"] as const) {
 
         instance().open();
 
+        expect(events.names()).toEqual(["open"]);
         expect(surface().hidden).toBe(true);
         expect(document.body.style.overflow).toBe("");
         expect(query("#background").inert).toBe(false);
+      });
+
+      for (const successor of ["a new element", "a sibling already on the page"]) {
+        it(`moves the held trap onto ${successor} its close subscriber opens`, () => {
+          const next = replacement();
+          next.id = "next";
+          next.removeAttribute(`data-${identifier}-target`);
+          if (successor !== "a new element") host().append(next);
+          opener().focus();
+          instance().open();
+          host().addEventListener(
+            `${identifier}:close`,
+            () => {
+              next.setAttribute(`data-${identifier}-target`, "dialog");
+              if (successor === "a new element") surface().replaceWith(next);
+              else surface().removeAttribute(`data-${identifier}-target`);
+              instance().open();
+            },
+            { once: true },
+          );
+          events.clear();
+
+          close();
+
+          // The nested `open` reaches the document before the `close` it answers does.
+          expect(events.names()).toEqual(["open", "close"]);
+          expect(next.hidden).toBe(false);
+          expect(next.closest("[inert]")).toBeNull();
+          expect(query("#background").inert).toBe(true);
+          expect(document.activeElement).toBe(query("#next #first"));
+          expect(document.body.style.overflow).toBe("hidden");
+
+          close();
+
+          expect(next.hidden).toBe(true);
+          expect(query("#background").inert).toBe(false);
+          expect(document.activeElement).toBe(opener());
+          expect(document.body.style.overflow).toBe("");
+        });
+      }
+
+      it("reports a close with focus, the background and the scroll lock still held", () => {
+        opener().focus();
+        instance().open();
+        const read: unknown[] = [];
+        host().addEventListener(`${identifier}:close`, () =>
+          read.push(
+            surface().hidden,
+            document.activeElement === preferred(),
+            query("#background").inert,
+            document.body.style.overflow,
+          ),
+        );
+
+        close();
+
+        expect(read).toEqual([true, true, true, "hidden"]);
+        expect(document.activeElement).toBe(opener());
       });
 
       it("continues an open on the dialog its subscriber replaces", () => {

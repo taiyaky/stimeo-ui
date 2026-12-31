@@ -3,6 +3,7 @@ import { announce, fillTemplate } from "../utils/announce";
 import { AttributeLease } from "../utils/attribute_lease";
 import { setAttributeIfChanged } from "../utils/attribute_write";
 import { CompositionTracker } from "../utils/composition_tracker";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
@@ -29,7 +30,8 @@ type CharacterCounterDetail = Pick<CharacterCountReading, "length" | "remaining"
  * Markup contract (identifier: `stimeo--character-counter`):
  *   <div data-controller="stimeo--character-counter"
  *        data-stimeo--character-counter-max-value="140"
- *        data-stimeo--character-counter-announce-text-value="{remaining} characters remaining">
+ *        data-stimeo--character-counter-announce-text-value="Characters remaining: {remaining}"
+ *        data-stimeo--character-counter-announce-over-text-value="Characters over the limit: {overBy}">
  *     <textarea data-stimeo--character-counter-target="input"
  *               aria-describedby="cc"></textarea>
  *     <span id="cc" data-stimeo--character-counter-target="output"></span>
@@ -38,13 +40,14 @@ type CharacterCounterDetail = Pick<CharacterCountReading, "length" | "remaining"
  * Watches the field's UTF-16 code-unit length, writes the remaining/used count
  * into `output`, and toggles the `data-near-limit` / `data-over-limit` state
  * hooks. While over the limit it temporarily leases `aria-invalid="true"` on
- * the field and, on recovery or teardown, gives the field back the value beneath
- * it: the consumer's authored value, or the latest value of a `stimeo--form-field`
- * whose control is the same field. The lease records the authored value on the
- * field, so the connection that adopts a copy of the page Turbo restores from its
- * cache gives it back once the field is within the limit — a password field comes
- * back empty. Nothing is undone on `turbo:before-cache`, which Turbo also
- * dispatches on pages that stay: an over-limit field stays invalid there.
+ * the field, also after a Turbo morph that renders another value. On recovery or
+ * teardown it gives the field back the value beneath it: the consumer's authored
+ * value, or the latest value of a `stimeo--form-field` whose control is the same
+ * field. The lease records the authored value on the field, so the connection that
+ * adopts a copy of the page Turbo restores from its cache gives it back once the
+ * field is within the limit — a password field comes back empty. Nothing is undone
+ * on `turbo:before-cache`, which Turbo also dispatches on pages that stay: an
+ * over-limit field stays invalid there.
  * The field is the first `input` target, or — when the controller is attached
  * straight onto an `<input>`/`<textarea>` — the controller element itself.
  *
@@ -58,9 +61,10 @@ type CharacterCounterDetail = Pick<CharacterCountReading, "length" | "remaining"
  * over }`; `remaining` is `null` when `max` is disabled. IME intermediate input
  * is ignored, and `compositionend` commits the confirmed value exactly once.
  *
- * Assistive notification is opt-in and i18n-neutral. `announceText` accepts
- * `{count}`, `{length}`, `{remaining}`, `{max}`, and `{over}` placeholders and
- * sends the settled message to the page's shared `stimeo--announcer` after a
+ * Assistive notification is opt-in and i18n-neutral. A nonblank `announceOverText`
+ * replaces `announceText` while over the limit. Both accept `{count}`, `{length}`,
+ * `{remaining}`, `{max}`, `{over}` (true/false), and `{overBy}` (excess, otherwise zero).
+ * The page's shared `stimeo--announcer` receives the settled message after a
  * short debounce. The visible `output` is not itself required to be a live
  * region. Initial reflection and Turbo restoration never dispatch or announce.
  * Runtime target/Value reconciliation dispatches
@@ -85,6 +89,7 @@ export class CharacterCounterController extends Controller<HTMLElement> {
     warnAt: { type: Number, default: 0 },
     mode: { type: String, default: "remaining" },
     announceText: { type: String, default: "" },
+    announceOverText: { type: String, default: "" },
   };
 
   static valueConstraints = {
@@ -93,26 +98,24 @@ export class CharacterCounterController extends Controller<HTMLElement> {
   } satisfies NumberValueConstraints<typeof CharacterCounterController.values>;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly inputTarget: CharacterCounterField;
   declare readonly inputTargets: CharacterCounterField[];
-  declare readonly outputTarget: HTMLElement;
-  declare readonly hasInputTarget: boolean;
-  declare readonly hasOutputTarget: boolean;
+  declare readonly outputTargets: HTMLElement[];
 
   declare maxValue: number;
   declare warnAtValue: number;
   declare modeValue: string;
   declare announceTextValue: string;
+  declare announceOverTextValue: string;
 
   /** Delay (ms) before one settled count is sent to the shared announcer. */
   static readonly #announceDelay = 200;
 
   readonly #timeouts = new SafeTimeout();
-  readonly #ariaInvalid = new AttributeLease<CharacterCounterField>(
-    "aria-invalid",
-    this.identifier,
-  );
-  readonly #repaint = new MorphRenderWatcher(() => this.#reconcile(true));
+  /** The field that is counted, and the display that shows the count. */
+  readonly #inputs = new HeldTarget(this, "input", () => this.inputTargets);
+  readonly #outputs = new HeldTarget(this, "output", () => this.outputTargets);
+  readonly #ariaInvalid = new AttributeLease<CharacterCounterField>("aria-invalid", this);
+  readonly #repaint = new MorphRenderWatcher(() => this.#reconcile(true), { acrossMoves: true });
   /**
    * Commits a confirmed composition. One that ends without `compositionend`
    * confirmed nothing: a reconciliation it held reads what the field holds; with none
@@ -180,12 +183,16 @@ export class CharacterCounterController extends Controller<HTMLElement> {
   /**
    * Reflects the current DOM state and opens the mutation-reconciliation window. A
    * field that moved here with its conversion has nothing new to read; the pass waits
-   * for the conversion only if the declarations changed with the move.
+   * for the conversion only if the declarations changed with the move. As a morph moves
+   * the element, the count is left to the pass it resumes, which reports it.
    */
   override connect(): void {
+    this.#inputs.connect();
+    this.#outputs.connect();
     this.#observeFields();
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
-    this.#reconcile(false);
+    if (!isResuming) this.#reconcile(false);
   }
 
   /** Releases listeners, timers, borrowed ARIA, and controller-owned state hooks. */
@@ -194,7 +201,6 @@ export class CharacterCounterController extends Controller<HTMLElement> {
     this.#bindField(null);
     this.#composition.disconnect();
     this.#clearStateHooks();
-    this.#lastDetail = null;
   }
 
   /**
@@ -215,6 +221,7 @@ export class CharacterCounterController extends Controller<HTMLElement> {
    * the field that is first now, and waits only for a conversion in that field.
    */
   inputTargetDisconnected(element: CharacterCounterField): void {
+    this.#inputs.depart(element);
     this.#composition.unobserve(element);
     if (element === this.#boundField) this.#composition.observe(element);
     this.#repaint.schedule();
@@ -226,7 +233,8 @@ export class CharacterCounterController extends Controller<HTMLElement> {
   }
 
   /** Reconciles the optional display target set after a removal or replacement. */
-  outputTargetDisconnected(): void {
+  outputTargetDisconnected(output: HTMLElement): void {
+    this.#outputs.depart(output);
     this.#repaint.schedule();
   }
 
@@ -442,9 +450,13 @@ export class CharacterCounterController extends Controller<HTMLElement> {
     this.#composition.observe(field);
   }
 
-  /** Leases invalid state on an over-limit edge or missing output, preserving authored values. */
+  /**
+   * Leases invalid state on an over-limit edge, and again once a morph or a removal took it off.
+   * A value the page writes over it stays.
+   */
   #reflectInvalid(field: CharacterCounterField, over: boolean): void {
-    if (this.#reflectedOver === over && (!over || field.hasAttribute("aria-invalid"))) return;
+    const isGone = !field.hasAttribute("aria-invalid") || this.#ariaInvalid.displaced(field);
+    if (this.#reflectedOver === over && !(over && isGone)) return;
     this.#reflectedOver = over;
     if (over) this.#ariaInvalid.write(field, "true");
     else this.#ariaInvalid.return(field);
@@ -468,19 +480,24 @@ export class CharacterCounterController extends Controller<HTMLElement> {
    * is worded when it is spoken, so a template the consumer changes meanwhile rewords
    * it; a template empty now schedules nothing.
    *
-   * @stimeoRuntimeOnly `announceText` words the one announcement this call schedules;
-   *   the count is painted by the marked renderer.
+   * @stimeoRuntimeOnly `announceText` and `announceOverText` word the pending announcement.
    */
   #scheduleAnnouncement(reading: CharacterCountReading): void {
     this.#cancelAnnouncement();
-    const message = (): string =>
-      fillTemplate(this.announceTextValue, {
+    const message = (): string => {
+      const template =
+        reading.over && this.announceOverTextValue.trim()
+          ? this.announceOverTextValue
+          : this.announceTextValue;
+      return fillTemplate(template, {
         count: reading.text,
         length: reading.length,
         remaining: reading.remaining ?? "",
         max: reading.max,
         over: String(reading.over),
+        overBy: reading.over ? reading.length - reading.max : 0,
       });
+    };
     if (message().trim().length === 0) return;
 
     this.#announceId = this.#timeouts.set(() => {
@@ -497,8 +514,9 @@ export class CharacterCounterController extends Controller<HTMLElement> {
 
   /** Writes the optional display only when its text actually changed. */
   #writeOutput(text: string): void {
-    if (!this.hasOutputTarget || this.outputTarget.textContent === text) return;
-    this.outputTarget.textContent = text;
+    this.#outputs.show((output) => {
+      if (output.textContent !== text) output.textContent = text;
+    });
   }
 
   /** Reflects a presence-style state hook without redundant attribute writes. */
@@ -534,7 +552,8 @@ export class CharacterCounterController extends Controller<HTMLElement> {
 
   /** The watched field: the first target, or a directly controlled form field. */
   get #field(): CharacterCounterField | null {
-    if (this.hasInputTarget) return this.inputTarget;
+    const input = this.#inputs.resolve();
+    if (input) return input;
     const element: HTMLElement = this.element;
     if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)
       return element;

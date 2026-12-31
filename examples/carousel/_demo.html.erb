@@ -1,76 +1,91 @@
 <%# Autoplay starts off. The play toggle controls rotation. Hovering over
     the carousel, focusing within it or hiding the tab suspends rotation.
     The controller delegates clicks and picker key events, keeps inactive slides
-    hidden and inert, and updates aria-selected and tabindex on the picker tabs. %>
-<section
-  class="carousel"
-  data-controller="stimeo--carousel"
-  aria-roledescription="carousel"
-  aria-label="<%= t("components.carousel.demo.label") %>"
-  data-stimeo--carousel-autoplay-value="false"
-  data-stimeo--carousel-interval-value="2500"
-  data-stimeo--carousel-loop-value="true">
-  <div class="carousel__bar">
-    <button
-      type="button"
-      class="carousel__play"
-      aria-label="<%= t("components.carousel.demo.autoplay") %>"
-      data-stimeo--carousel-target="playToggle">
-      <%# The icons follow aria-pressed. The pressed toggle shows ❚❚ even while hover
-          or focus suspends rotation. The unpressed toggle shows ▶. The aria-label
-          gives the button the same accessible name in both states. %>
-      <span aria-hidden="true" data-stimeo--carousel-target="offLabel">▶</span>
-      <span aria-hidden="true" hidden data-stimeo--carousel-target="onLabel">❚❚</span>
-    </button>
-    <%# The viewport is the live region. This text shows the slide status. %>
-    <p
-      class="carousel__status"
-      data-carousel-status
-      data-template="<%= t("components.carousel.demo.status_template") %>"
-      data-playing-suffix="<%= t("components.carousel.demo.status_playing") %>"></p>
-  </div>
-
-  <div class="carousel__viewport" data-stimeo--carousel-target="viewport">
-    <% t("components.carousel.demo.slides").each_with_index do |slide, i| %>
-      <div
-        id="carousel-slide-<%= i + 1 %>"
-        class="carousel__slide"
-        role="tabpanel"
-        aria-roledescription="slide"
-        aria-label="<%= "#{i + 1} of #{t('components.carousel.demo.slides').size}" %>"
-        aria-labelledby="carousel-dot-<%= i + 1 %>"
-        data-stimeo--carousel-target="slide"
-        <%= "hidden inert" if i.positive? %>>
-        <h3 class="carousel__title"><%= slide[:title] %></h3>
-        <p><%= slide[:body] %></p>
-      </div>
-    <% end %>
-  </div>
-
-  <div class="carousel__nav">
-    <button type="button" class="carousel__arrow"
-      aria-label="<%= t("components.carousel.demo.prev") %>"
-      data-stimeo--carousel-target="prev">‹</button>
-    <button type="button" class="carousel__arrow"
-      aria-label="<%= t("components.carousel.demo.next") %>"
-      data-stimeo--carousel-target="next">›</button>
-  </div>
-
-  <div class="carousel__dots" role="tablist" data-stimeo--carousel-target="pickerList"
-    aria-label="<%= t("components.carousel.demo.tablist") %>">
-    <% t("components.carousel.demo.slides").each_with_index do |slide, i| %>
+    hidden and inert, and updates aria-selected and tabindex on the picker tabs.
+    The ids of the carousel, its slides and its picker tabs keep the slide and the
+    rotation the visitor chose when a Turbo morph renders the page again.
+    demos--carousel is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/carousel.
+    Save it as app/javascript/controllers/demos/carousel_controller.js. %>
+<div data-controller="demos--carousel"
+     data-action="stimeo--carousel:change->demos--carousel#showStatus
+                  stimeo--carousel:reconcile->demos--carousel#showStatus
+                  stimeo--carousel:play->demos--carousel#showStatus
+                  stimeo--carousel:pause->demos--carousel#showStatus"
+     data-demos--carousel-position-value="<%= t("components.carousel.demo.status_template") %>"
+     data-demos--carousel-playing-value="<%= t("components.carousel.demo.status_playing") %>">
+  <section
+    id="carousel-demo"
+    class="carousel"
+    data-controller="stimeo--carousel"
+    data-demos--carousel-target="carousel"
+    aria-roledescription="carousel"
+    aria-label="<%= t("components.carousel.demo.label") %>"
+    data-stimeo--carousel-autoplay-value="false"
+    data-stimeo--carousel-interval-value="2500"
+    data-stimeo--carousel-loop-value="true">
+    <div class="carousel__bar">
       <button
-        id="carousel-dot-<%= i + 1 %>"
-        class="carousel__dot"
-        role="tab"
-        aria-selected="<%= i.zero? %>"
-        aria-controls="carousel-slide-<%= i + 1 %>"
-        aria-label="<%= slide[:title] %>"
-        tabindex="<%= i.zero? ? 0 : -1 %>"
-        data-stimeo--carousel-target="picker"></button>
-    <% end %>
-  </div>
-</section>
+        type="button"
+        class="carousel__play"
+        aria-label="<%= t("components.carousel.demo.autoplay") %>"
+        data-stimeo--carousel-target="playToggle">
+        <%# The icons follow aria-pressed. The pressed toggle shows ❚❚ even while hover
+            or focus suspends rotation. The unpressed toggle shows ▶. The aria-label
+            gives the button the same accessible name in both states. %>
+        <span aria-hidden="true" data-stimeo--carousel-target="offLabel">▶</span>
+        <span aria-hidden="true" hidden data-stimeo--carousel-target="onLabel">❚❚</span>
+      </button>
+      <%# The viewport is the live region. This text shows the slide status. %>
+      <p
+        class="carousel__status"
+        data-demos--carousel-target="status"
+        data-action="turbo:morph-element->demos--carousel#showStatus"></p>
+    </div>
 
-<%# The note describes when autoplay pauses. %>
-<p class="carousel__hint"><%= t("components.carousel.demo.hint") %></p>
+    <div class="carousel__viewport" data-stimeo--carousel-target="viewport">
+      <% t("components.carousel.demo.slides").each_with_index do |slide, i| %>
+        <div
+          id="carousel-slide-<%= i + 1 %>"
+          class="carousel__slide"
+          role="tabpanel"
+          aria-roledescription="slide"
+          aria-label="<%= "#{i + 1} of #{t('components.carousel.demo.slides').size}" %>"
+          aria-labelledby="carousel-dot-<%= i + 1 %>"
+          data-stimeo--carousel-target="slide"
+          data-demos--carousel-target="slide"
+          <%= "hidden inert" if i.positive? %>>
+          <h3 class="carousel__title"><%= slide[:title] %></h3>
+          <p><%= slide[:body] %></p>
+        </div>
+      <% end %>
+    </div>
+
+    <div class="carousel__nav">
+      <button type="button" class="carousel__arrow"
+        aria-label="<%= t("components.carousel.demo.prev") %>"
+        data-stimeo--carousel-target="prev">‹</button>
+      <button type="button" class="carousel__arrow"
+        aria-label="<%= t("components.carousel.demo.next") %>"
+        data-stimeo--carousel-target="next">›</button>
+    </div>
+
+    <div class="carousel__dots" role="tablist" data-stimeo--carousel-target="pickerList"
+      aria-label="<%= t("components.carousel.demo.tablist") %>">
+      <% t("components.carousel.demo.slides").each_with_index do |slide, i| %>
+        <button
+          id="carousel-dot-<%= i + 1 %>"
+          class="carousel__dot"
+          role="tab"
+          aria-selected="<%= i.zero? %>"
+          aria-controls="carousel-slide-<%= i + 1 %>"
+          aria-label="<%= slide[:title] %>"
+          tabindex="<%= i.zero? ? 0 : -1 %>"
+          data-stimeo--carousel-target="picker"></button>
+      <% end %>
+    </div>
+  </section>
+
+  <%# The note describes when autoplay pauses. %>
+  <p class="carousel__hint"><%= t("components.carousel.demo.hint") %></p>
+</div>

@@ -2,11 +2,17 @@
     The controller intercepts the danger button (request action), shows the accessible
     alert dialog with the message, and only continues the form submit when confirmed.
     The dialog reuses the shared FocusTrap (trap, restore, Escape=cancel).
-    demo.js cancels form submission and displays the outcome from the resolve event. %>
-<div class="confirm-demo" data-controller="stimeo--confirm"
+    The dialog method keeps the submission in the browser, as this demo has no server.
+    demos--confirm is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/confirm.
+    Save it as app/javascript/controllers/demos/confirm_controller.js. %>
+<div class="confirm-demo" data-controller="stimeo--confirm demos--confirm"
+     data-action="stimeo--confirm:resolve->demos--confirm#showResult"
+     data-demos--confirm-confirmed-value="<%= t("components.confirm.demo.confirmed") %>"
+     data-demos--confirm-cancelled-value="<%= t("components.confirm.demo.cancelled") %>"
      data-stimeo--confirm-confirm-label-value="<%= t("components.confirm.demo.confirm_label") %>"
      data-stimeo--confirm-cancel-label-value="<%= t("components.confirm.demo.cancel_label") %>">
-  <form class="confirm-demo__form" action="#" method="post" data-confirm-demo="form">
+  <form class="confirm-demo__form" method="dialog">
     <button type="submit" class="demo-trigger demo-trigger--danger"
             data-action="click->stimeo--confirm#request"
             data-stimeo--confirm-message-param="<%= t("components.confirm.demo.message") %>">
@@ -14,11 +20,10 @@
     </button>
   </form>
 
-  <p class="confirm-demo__result" data-confirm-demo="result" role="status" aria-live="polite"
-     data-confirmed="<%= t("components.confirm.demo.confirmed") %>"
-     data-cancelled="<%= t("components.confirm.demo.cancelled") %>"></p>
+  <p class="confirm-demo__result" role="status" aria-live="polite"
+     data-demos--confirm-target="result"></p>
 
-  <div class="confirm-demo__backdrop" data-stimeo--confirm-target="dialog"
+  <div id="confirm-dialog" class="confirm-demo__backdrop" data-stimeo--confirm-target="dialog"
        role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
        aria-describedby="confirm-message" hidden>
     <div class="confirm-demo__dialog">

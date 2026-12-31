@@ -3,11 +3,17 @@ import { isAriaDisabled } from "../utils/aria_disabled";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { ClickVerdicts } from "../utils/click_verdicts";
+import { DetachGate } from "../utils/detach_gate";
+import { isHandedOver } from "../utils/element_morphs";
 import { claimsWhileFocusWithin, EscapeLayer } from "../utils/escape_layer";
 import { ownerOf, ownersOf } from "../utils/event_owner";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
 import { SafeTimeout } from "../utils/safe_timeout";
 import { type StateReason, stateReasonFor } from "../utils/state_reason";
+import { SurfaceLease } from "../utils/surface_lease";
 
 /**
  * Headless, accessible menu button behavior.
@@ -67,12 +73,18 @@ import { type StateReason, stateReasonFor } from "../utils/state_reason";
  *   left it. Actions reconcile the first menu before acting; the open state and
  *   Escape dismissal remain available during an absence. Departing targets get
  *   their authored attributes back.
+ * - A Turbo morph leaves an identified menu open, and focus in it, while the server renders the
+ *   `hidden` it rendered before. A morph that brings another `hidden` decides the state, silently.
+ *   Focus inside a menu it closes moves to the trigger. A menu with no authored `id` or
+ *   `data-value` starts closed after each morph. Otherwise state stays only while every present
+ *   identity key matches. The state stays with an element that moves within the page or is carried
+ *   to the next one (`data-turbo-permanent`). Any other connection starts closed.
  * - Each move of the open state is reported: `stimeo--menu:open` and
  *   `stimeo--menu:close` dispatch `{ reason: StateReason }`, after the state
  *   attributes are written. Both are informational, so neither is cancelable. A
  *   call that leaves the state where it already was, the normalization in
- *   {@link connect}, a trigger or a menu that takes over, and {@link disconnect}
- *   are all silent.
+ *   {@link connect}, a trigger or a menu that takes over, a state a morph brought,
+ *   and {@link disconnect} are all silent.
  *
  * Roving focus skips `hidden` and natively `disabled` items. An item that carries
  * `aria-disabled="true"`, or sits inside an element that does, remains discoverable by
@@ -99,24 +111,36 @@ export class MenuController extends Controller<HTMLElement> {
   ] as const;
   static events = ["close", "open"] as const;
 
-  declare readonly triggerTarget: HTMLButtonElement;
   declare readonly triggerTargets: HTMLButtonElement[];
-  declare readonly menuTarget: HTMLElement;
   declare readonly menuTargets: HTMLElement[];
   declare readonly itemTargets: HTMLButtonElement[];
-  declare readonly hasTriggerTarget: boolean;
-  declare readonly hasMenuTarget: boolean;
 
   readonly #timers = new SafeTimeout();
 
   /** Escape-stack membership while open; the shared resolver dismisses via it. */
   readonly #escapeLayer = new EscapeLayer();
   /** Borrows `hidden` on the menu, to give back when an element stops being the menu. */
-  readonly #menuHidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #hidden = new SurfaceLease(this, (menu) => retreatFocus(menu, this.#triggers.current));
   /** Borrows `aria-expanded` on the trigger, for the same return. */
-  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this.identifier);
-  /** The menu the open state was last applied to. */
-  #menu: HTMLElement | null = null;
+  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this);
+  /** The menu that shows the open state, and the earlier ones not given back yet. */
+  readonly #menus = new HeldTarget(
+    this,
+    "menu",
+    () => this.menuTargets,
+    (menu) => {
+      // Its own `hidden` can hide a departing menu, so the state is read first.
+      if (menu === this.#menus.current) this.#openState = this.#isOpen;
+      this.#hidden.return(menu);
+    },
+  );
+  /** The trigger that shows the open state, and the earlier ones not given back yet. */
+  readonly #triggers = new HeldTarget(
+    this,
+    "trigger",
+    () => this.triggerTargets,
+    (trigger) => this.#expanded.return(trigger),
+  );
   /** The open state kept while no menu is available. */
   #openState = false;
 
@@ -141,26 +165,52 @@ export class MenuController extends Controller<HTMLElement> {
 
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
+  /** Tells an element that moves, whose state goes on, from one that leaves. */
+  readonly #gate = new DetachGate();
+  /** Settles once on what a morph brought. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle());
 
-  /** Starts closed and registers activation / outside-click listeners. */
+  /**
+   * Starts closed, with focus moved out of a menu the page shows, or as it was where the element
+   * only moved, and registers activation / outside-click listeners.
+   */
   override connect(): void {
-    this.#menu = this.hasMenuTarget ? this.menuTarget : null;
-    this.#close("api");
+    const moved = this.#gate.pending;
+    const menu = this.#menus.current;
+    this.#gate.cancel();
+    this.#menus.connect();
+    this.#triggers.connect();
+    this.#connected = true;
+    if (moved) {
+      if (this.#menus.current !== menu) this.#carry(this.#openState);
+      this.#settle();
+    } else {
+      this.#vacate();
+      this.#close("api");
+    }
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
+    this.#morphs.observe(this.element);
     this.#listeners.add(this.element, "click", this.#onItemClickCapture, { capture: true });
     this.#listeners.add(this.element, "click", this.#onDelegatedItemClick);
     this.#listeners.add(this.element, "keydown", this.#onDelegatedItemKeydown);
     this.#listeners.add(document, "click", this.#onOutsideClick, { capture: true });
-    this.#connected = true;
     this.#reporting = true;
   }
 
-  /** Releases the listeners, stack membership, and any pending Tab-close task. */
+  /**
+   * Releases the listeners, and the stack membership and any pending Tab-close task once the
+   * element turns out not to be moving.
+   */
   override disconnect(): void {
     this.#connected = false;
     this.#reporting = false;
-    this.#timers.clearAll();
-    this.#escapeLayer.deactivate();
     this.#listeners.dispose();
+    this.#morphs.disconnect();
+    this.#gate.disconnected(this, () => {
+      this.#timers.clearAll();
+      this.#escapeLayer.deactivate();
+    });
   }
 
   /** Brings a trigger that arrives after connect to the open state. */
@@ -174,7 +224,7 @@ export class MenuController extends Controller<HTMLElement> {
    * brings the trigger that stays to the open state.
    */
   triggerTargetDisconnected(trigger: HTMLButtonElement): void {
-    if (!this.triggerTargets.includes(trigger)) this.#expanded.return(trigger);
+    this.#triggers.depart(trigger);
     if (this.#connected) this.#reflectTrigger();
   }
 
@@ -184,14 +234,14 @@ export class MenuController extends Controller<HTMLElement> {
   }
 
   /**
-   * Applies the open state to the menu left, then gives a menu that no longer resolves as the
-   * target its own `hidden` back — after `disconnect()` too, since dropping the identifier
-   * leaves the element on the page. The open state is read off the departing menu first,
-   * while it still carries it.
+   * Gives a menu that no longer resolves as the target its own `hidden` back — after
+   * `disconnect()` too, since dropping the identifier leaves the element on the page — and
+   * applies the open state to the menu left. The open state is read off the departing menu
+   * first, while it still carries it.
    */
   menuTargetDisconnected(menu: HTMLElement): void {
+    this.#menus.depart(menu);
     this.#adoptMenu();
-    if (!this.menuTargets.includes(menu)) this.#menuHidden.return(menu);
   }
 
   /** Toggles the menu open/closed. Bound via `data-action` (click). */
@@ -221,26 +271,61 @@ export class MenuController extends Controller<HTMLElement> {
     this.#timers.clearAll();
     this.#adoptMenu();
     const was = this.#isOpen;
+    // Whatever left it open, the state is now the current menu's, or the next one's to come.
+    this.#menus.renew();
     this.#openState = true;
-    this.#escapeLayer.activate(document, {
-      onDismiss: () => this.#closeAndRestore("escape"),
-      claims: claimsWhileFocusWithin(this.element),
-    });
-    if (this.#menu) this.#menuHidden.write(this.#menu, null);
-    this.#reflectTrigger();
+    this.#syncEscapeLayer();
+    this.#reflect();
     if (!was && this.#reporting) this.dispatch("open", { detail: { reason }, cancelable: false });
   }
 
   /** Closes the menu, reflects the collapsed state, and reports a move. */
   #close(reason: StateReason): void {
     this.#adoptMenu();
+    dismissWithin([this.#menus.current]);
     const was = this.#isOpen;
     this.#timers.clearAll();
-    this.#escapeLayer.deactivate();
     this.#openState = false;
-    if (this.#menu) this.#menuHidden.write(this.#menu, "");
-    this.#reflectTrigger();
+    this.#syncEscapeLayer();
+    this.#reflect();
     if (was && this.#reporting) this.dispatch("close", { detail: { reason }, cancelable: false });
+  }
+
+  /** Holds a place on the Escape stack exactly while open. */
+  #syncEscapeLayer(): void {
+    // A menu shown after the controller was turned off holds nothing: no Escape would end it.
+    if (!this.#openState || !this.#connected) {
+      this.#escapeLayer.deactivate();
+      return;
+    }
+    this.#escapeLayer.activate(document, {
+      onDismiss: () => this.#closeAndRestore("escape"),
+      claims: claimsWhileFocusWithin(this.element),
+      regions: () => [this.element],
+    });
+  }
+
+  /** Closes the modals open inside the current menu and moves focus out, before it is hidden. */
+  #vacate(): void {
+    const menu = this.#menus.current;
+    if (menu) retreatFocus(menu, this.#triggers.current);
+  }
+
+  /**
+   * Shows the state again after a morph or a move. Another `hidden` of the server's on the menu
+   * is the state from then on, taken over silently. A menu that has become another item's in
+   * place starts closed, whatever the server renders.
+   */
+  #settle(): void {
+    this.#adoptMenu();
+    const menu = this.#menus.current;
+    const isOther = menu !== null && this.#hidden.isOther(menu);
+    if (!menu || !(isOther || this.#hidden.displaced(menu))) return;
+    this.#openState = !menu.hidden && !isOther;
+    // A listener of a modal closed there can open the menu again.
+    if (!this.#openState) this.#vacate();
+    this.#syncEscapeLayer();
+    this.#reflect();
   }
 
   /**
@@ -249,18 +334,35 @@ export class MenuController extends Controller<HTMLElement> {
    */
   #adoptMenu(): void {
     if (!this.#connected) return;
-    const menu = this.hasMenuTarget ? this.menuTarget : null;
-    const previous = this.#menu;
-    if (previous) this.#openState = !previous.hidden;
-    this.#menu = menu;
+    this.#openState = this.#isOpen;
+    if (this.#menus.take() || this.#menus.isOther) this.#carry(this.#openState);
+    else {
+      if (!this.#openState) this.#escapeLayer.deactivate();
+      this.#reflectTrigger();
+    }
+  }
+
+  /** Shows `open` on the menu that has just become current, or starts another item's closed. */
+  #carry(open: boolean): void {
+    this.#openState = open && !this.#menus.isOther;
+    // A closed state is no item's: the menu has started over, and does so once.
+    if (!this.#openState) this.#menus.renew();
+    dismissWithin([...this.#menus.earlier, this.#openState ? null : this.#menus.current]);
     if (!this.#openState) this.#escapeLayer.deactivate();
-    if (menu && menu !== previous) this.#menuHidden.write(menu, this.#openState ? null : "");
+    this.#reflect();
+  }
+
+  /** Writes the open state onto the current menu and the trigger, and hides an earlier menu. */
+  #reflect(): void {
+    this.#menus.each((menu, isCurrent) =>
+      this.#hidden.write(menu, isCurrent && this.#openState ? null : ""),
+    );
     this.#reflectTrigger();
   }
 
-  /** Writes the open state onto the trigger that is first. */
+  /** Writes the open state onto the trigger that is first, and onto earlier ones. */
   #reflectTrigger(): void {
-    if (this.hasTriggerTarget) this.#expanded.write(this.triggerTarget, String(this.#isOpen));
+    this.#triggers.show((trigger) => this.#expanded.write(trigger, String(this.#isOpen)));
   }
 
   /**
@@ -332,7 +434,7 @@ export class MenuController extends Controller<HTMLElement> {
         // this is the one branch both handlers can run: rescheduling the same
         // one-shot close is idempotent.
         this.#timers.clearAll();
-        this.#timers.set(() => this.#close("focus"), 0);
+        if (this.#connected) this.#timers.set(() => this.#close("focus"), 0);
         break;
       default:
         break;
@@ -395,7 +497,7 @@ export class MenuController extends Controller<HTMLElement> {
   /** Closes and returns focus to the trigger (Escape / item-activation path). */
   #closeAndRestore(reason: StateReason): void {
     this.#close(reason);
-    if (this.hasTriggerTarget) this.triggerTarget.focus();
+    this.#triggers.current?.focus();
   }
 
   /** Closes the menu when a click lands outside the controller's element. */
@@ -471,9 +573,9 @@ export class MenuController extends Controller<HTMLElement> {
   /** Moves focus to the first navigable item (no-op if none). */
   #focusFirst(): void {
     // A subscriber may close the menu from the `open` handler; focusing then puts
-    // the caret on an item nobody can see.
+    // the caret on an item nobody can see. It may turn the controller off as well.
     this.#adoptMenu();
-    if (!this.#menu || !this.#isOpen) return;
+    if (!this.#connected || !this.#menus.current || !this.#isOpen) return;
     this.#navigableItems[0]?.focus();
   }
 
@@ -481,7 +583,7 @@ export class MenuController extends Controller<HTMLElement> {
   #focusLast(): void {
     // See {@link MenuController.#focusFirst}.
     this.#adoptMenu();
-    if (!this.#menu || !this.#isOpen) return;
+    if (!this.#connected || !this.#menus.current || !this.#isOpen) return;
     const items = this.#navigableItems;
     items[items.length - 1]?.focus();
   }
@@ -510,8 +612,15 @@ export class MenuController extends Controller<HTMLElement> {
     return !this.#isNavigable(item) || isAriaDisabled(item);
   }
 
-  /** Whether the menu is currently visible. */
+  /**
+   * The current menu's visibility, or the open state while there is none, while another
+   * component of the kind has it, and while a morph has put a `hidden` of the server's there
+   * that {@link #settle} has yet to answer.
+   */
   get #isOpen(): boolean {
-    return this.#menu ? !this.#menu.hidden : this.#openState;
+    const menu = this.#menus.current;
+    return menu && !this.#hidden.displaced(menu) && !isHandedOver(this, menu)
+      ? !menu.hidden
+      : this.#openState;
   }
 }

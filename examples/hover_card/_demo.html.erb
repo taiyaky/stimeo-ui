@@ -2,42 +2,58 @@
     Hover/focus on the link opens a rich supplementary card after a delay. The card
     has no role="dialog" (it's purely supplementary), and its contents are assumed to
     be reachable from the trigger's target too. The open/close delay, the hoverable
-    bridge, and Escape-to-dismiss are the library's. %>
-<span class="hover-card" data-controller="stimeo--hover-card">
-  <a
-    class="hover-card__trigger"
-    href="#jane"
-    data-stimeo--hover-card-target="trigger"
-    aria-expanded="false"
-    aria-controls="hover-card-panel"
-    data-action="
-      mouseenter->stimeo--hover-card#open
-      mouseleave->stimeo--hover-card#close
-      focusin->stimeo--hover-card#open
-      focusout->stimeo--hover-card#close">
-    <%= t("components.hover_card.demo.trigger") %>
-  </a>
+    bridge, and Escape-to-dismiss are the library's. demo.css places the card, and
+    demos--hover-card keeps the open one inside the viewport.
+    demos--hover-card and demos--event-readout are controllers of the demos, not part
+    of stimeo-ui. The source of both files is in the JS tab at
+    https://stimeo-labs.com/components/hover_card.
+    Save them as app/javascript/controllers/demos/hover_card_controller.js and
+    app/javascript/controllers/demos/event_readout_controller.js. %>
+<div data-controller="demos--event-readout"
+     data-action="stimeo--hover-card:open->demos--event-readout#show
+                  stimeo--hover-card:close->demos--event-readout#show">
+  <span class="hover-card" data-controller="stimeo--hover-card demos--hover-card"
+        data-action="stimeo--hover-card:open->demos--hover-card#place
+                     stimeo--hover-card:close->demos--hover-card#place">
+    <a
+      class="hover-card__trigger"
+      href="#jane"
+      data-stimeo--hover-card-target="trigger"
+      data-demos--hover-card-target="trigger"
+      aria-expanded="false"
+      aria-controls="hover-card-panel"
+      data-action="
+        mouseenter->stimeo--hover-card#open
+        mouseleave->stimeo--hover-card#close
+        focusin->stimeo--hover-card#open
+        focusout->stimeo--hover-card#close">
+      <%= t("components.hover_card.demo.trigger") %>
+    </a>
 
-  <%# The card has no role="dialog" (supplementary display, not an interrupting dialog). %>
-  <div
-    class="hover-card__panel"
-    id="hover-card-panel"
-    data-stimeo--hover-card-target="card"
-    data-action="
-      mouseenter->stimeo--hover-card#open
-      mouseleave->stimeo--hover-card#close
-      focusin->stimeo--hover-card#open
-      focusout->stimeo--hover-card#close"
-    hidden>
-    <p class="hover-card__name"><%= t("components.hover_card.demo.name") %></p>
-    <p class="hover-card__role"><%= t("components.hover_card.demo.role") %></p>
-    <a class="hover-card__link" href="#follow"><%= t("components.hover_card.demo.follow") %></a>
-  </div>
-</span>
+    <%# The card has no role="dialog" (supplementary display, not an interrupting dialog). %>
+    <div
+      class="hover-card__panel"
+      id="hover-card-panel"
+      data-stimeo--hover-card-target="card"
+      data-demos--hover-card-target="card"
+      data-action="
+        mouseenter->stimeo--hover-card#open
+        mouseleave->stimeo--hover-card#close
+        focusin->stimeo--hover-card#open
+        focusout->stimeo--hover-card#close
+        turbo:morph-element->demos--hover-card#place"
+      hidden>
+      <p class="hover-card__name"><%= t("components.hover_card.demo.name") %></p>
+      <p class="hover-card__role"><%= t("components.hover_card.demo.role") %></p>
+      <a class="hover-card__link" href="#follow"><%= t("components.hover_card.demo.follow") %></a>
+    </div>
+  </span>
 
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout>—</span>
-</p>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--event-readout-target="output"
+          data-action="turbo:morph-element->demos--event-readout#keepText">—</span>
+  </p>
+</div>

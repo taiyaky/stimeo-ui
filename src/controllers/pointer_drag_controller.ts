@@ -1,5 +1,6 @@
 import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
+import { AttributeLease } from "../utils/attribute_lease";
 import { DetachGate } from "../utils/detach_gate";
 import { ownerOf } from "../utils/event_owner";
 import { closestInFlatTree, flatTreeContains } from "../utils/focus_candidate";
@@ -9,13 +10,8 @@ import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { OwnedPointerSession, type OwnedPointerSessionEnd } from "../utils/owned_pointer_session";
+import { StylePropertyLease } from "../utils/style_property_lease";
 import { TabindexLoan } from "../utils/tabindex_loan";
-import { TransientHooks } from "../utils/transient_hooks";
-
-/** The drag hook a connection may find written by an earlier, now-gone one. */
-const TRANSIENT_DRAG = new TransientHooks({ attributes: ["data-dragging"] });
-/** The grab hook, dropped under its own condition, so its own declaration. */
-const TRANSIENT_GRAB = new TransientHooks({ attributes: ["data-grabbed"] });
 
 /**
  * Elements whose own default action owns a key press. The browser never signals
@@ -60,9 +56,10 @@ interface KeyboardSession {
  * alternative-input technique (WCAG 2.1.1 / 2.5.7 Dragging Movements).
  *
  * Markup contract (identifier: `stimeo--pointer-drag`):
- *   <li data-controller="stimeo--pointer-drag"
+ *   <li id="card-a" data-controller="stimeo--pointer-drag"
  *       data-stimeo--pointer-drag-axis-value="y">
- *     <button data-stimeo--pointer-drag-target="handle" aria-label="Reorder">⠿</button>
+ *     <button id="card-a-handle" aria-label="Reorder"
+ *             data-stimeo--pointer-drag-target="handle">⠿</button>
  *   </li>
  *
  * The `handle` target is optional — without one, the controller element itself
@@ -109,6 +106,12 @@ interface KeyboardSession {
  * (the full lifecycle contract lives on `disconnect()`); `connect()` clears
  * stale hooks a Turbo cache restore may have preserved (a drag cannot survive
  * a navigation).
+ *
+ * **A Turbo morph leaves the element where the user put it**, and a gesture in flight, given an
+ * authored `id` or `data-value` on the element and its handle, with every present key matching,
+ * until the server renders another `translate` than before. A gesture in flight outlasts that too.
+ * An element with neither key follows the server's position. When the identifier leaves the
+ * element, the `translate` goes back to the one its author wrote.
  */
 export class PointerDragController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -143,8 +146,16 @@ export class PointerDragController extends Controller<HTMLElement> {
   /** Keyboard handles retain their borrowed tab stop while holding focus. */
   readonly #tabindex = new TabindexLoan("0", this.identifier, { preserveFocus: true });
 
+  /** The session hooks: the drag's on the element, the grab's on the element and its handle. */
+  readonly #dragging = new AttributeLease<HTMLElement>("data-dragging", this);
+  readonly #grabbed = new AttributeLease<HTMLElement>("data-grabbed", this);
+  /** The follow offset, committed or in flight. */
+  readonly #offset = new StylePropertyLease("translate", this);
+
   #pointer: PointerSession | null = null;
   #keyboard: KeyboardSession | null = null;
+  /** The handles Stimulus has reported and not taken back, an attribute away for now included. */
+  readonly #reported = new Set<HTMLElement>();
   /** Whether this controller currently owns its connection resources. */
   #connected = false;
   /** The session whose focus departure is waiting for synchronous focus restoration. */
@@ -167,10 +178,13 @@ export class PointerDragController extends Controller<HTMLElement> {
   /** Decides whether a mid-session disconnect() is an in-page move or a detach. */
   readonly #gate = new DetachGate();
 
-  readonly #morphRender = new MorphRenderWatcher(() => {
-    for (const handle of this.#handles()) this.#prepareHandle(handle);
-    this.#reflectSession();
-  });
+  readonly #morphRender = new MorphRenderWatcher(
+    () => {
+      for (const handle of this.#handles()) this.#prepareHandle(handle);
+      this.#reflectSession();
+    },
+    { acrossMoves: true },
+  );
 
   override connect(): void {
     this.#connected = true;
@@ -182,8 +196,8 @@ export class PointerDragController extends Controller<HTMLElement> {
     // Transient drag state cannot survive a navigation: clear hooks a Turbo
     // cache restore may have snapshotted mid-drag (idempotent reconnect). But a
     // session preserved across an in-page move keeps its hooks.
-    if (!this.#pointer) TRANSIENT_DRAG.reset(this.element);
-    if (!this.#keyboard) TRANSIENT_GRAB.reset(this.element);
+    if (!this.#pointer) this.#dragging.write(this.element, null);
+    if (!this.#keyboard) this.#grabbed.write(this.element, null);
     // Delegated on the container so dynamically added handles need no per-element
     // data-action.
     this.#listeners.add(this.element, "pointerdown", this.#onPointerDown);
@@ -253,6 +267,7 @@ export class PointerDragController extends Controller<HTMLElement> {
   }
 
   handleTargetConnected(handle: HTMLElement): void {
+    this.#reported.add(handle);
     // The element wears the handle contract only while it IS the handle; the
     // first real handle takes it back. (Marker-guarded, so this is a no-op when
     // the element never wore it.)
@@ -262,6 +277,7 @@ export class PointerDragController extends Controller<HTMLElement> {
 
   /** Releases a departed declaration while preserving current handles across connection moves. */
   handleTargetDisconnected(handle: HTMLElement): void {
+    this.#reported.delete(handle);
     // The loan is due back the moment an element stops being a handle, and this
     // callback is the only place that sees every such element: once the
     // identifier token is gone, `#handles()` no longer resolves the targets.
@@ -371,7 +387,7 @@ export class PointerDragController extends Controller<HTMLElement> {
     if (!session.started) {
       if (Math.hypot(dx, dy) < this.#safeThreshold) return;
       session.started = true;
-      this.element.setAttribute("data-dragging", "true");
+      this.#dragging.write(this.element, "true");
       this.dispatch("start", {
         detail: { x: event.clientX, y: event.clientY, pointerType: session.pointerType },
       });
@@ -395,7 +411,7 @@ export class PointerDragController extends Controller<HTMLElement> {
   #finishPointer(session: PointerSession, kind: OwnedPointerSessionEnd): void {
     const { started, dx, dy, pointerType } = session;
     this.#pointer = null;
-    this.element.removeAttribute("data-dragging");
+    this.#dragging.write(this.element, null);
     if (kind === "teardown" || !started) return;
     if (kind === "up") {
       this.#followCommit(dx, dy);
@@ -432,18 +448,19 @@ export class PointerDragController extends Controller<HTMLElement> {
     // outranks that, so it is checked after the yields above.
     if (isReservedArrowChord(event)) return;
 
-    // Escape cancels whichever session is live (pointer drag or keyboard grab).
+    // Escape cancels whichever session is live (pointer drag or keyboard grab). The
+    // repeats of a held key are consumed and leave the session live.
     if (event.key === "Escape") {
-      if (this.#pointer?.started) {
-        const { pointerType } = this.#pointer;
-        this.#teardownSessions();
-        event.preventDefault();
-        this.#dispatchCancel(pointerType);
-      } else if (this.#keyboard) {
-        this.#teardownSessions();
-        event.preventDefault();
-        this.#dispatchCancel("keyboard");
-      }
+      const session = this.#pointer?.started
+        ? this.#pointer.pointerType
+        : this.#keyboard
+          ? "keyboard"
+          : null;
+      if (session === null) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      this.#teardownSessions();
+      this.#dispatchCancel(session);
       return;
     }
 
@@ -552,8 +569,8 @@ export class PointerDragController extends Controller<HTMLElement> {
     this.#beginGesture();
     this.#keyboard = { handle, dx: 0, dy: 0 };
     this.#watchShadowFocus(handle);
-    this.element.setAttribute("data-grabbed", "true");
-    handle.setAttribute("data-grabbed", "true");
+    this.#grabbed.write(this.element, "true");
+    this.#grabbed.write(handle, "true");
     this.dispatch("start", { detail: { x: 0, y: 0, pointerType: "keyboard" } });
   }
 
@@ -600,10 +617,10 @@ export class PointerDragController extends Controller<HTMLElement> {
 
   #clearKeyboardSession(): void {
     this.#shadowFocus.dispose();
-    this.#keyboard?.handle.removeAttribute("data-grabbed");
+    if (this.#keyboard) this.#grabbed.return(this.#keyboard.handle);
     this.#keyboard = null;
     this.#keyboardFocusSession = null;
-    this.element.removeAttribute("data-grabbed");
+    this.#grabbed.write(this.element, null);
   }
 
   /**
@@ -629,6 +646,9 @@ export class PointerDragController extends Controller<HTMLElement> {
     // base. An idle element carries no in-flight offset, and its translate is left
     // as it is.
     if (interrupted) this.#followReset();
+    if (this.element.isConnected && DetachGate.isDetached(this)) {
+      for (const lease of [this.#dragging, this.#grabbed, this.#offset]) lease.return(this.element);
+    }
     if (interrupted && this.element.isConnected) this.#dispatchCancel(interrupted);
   }
 
@@ -688,16 +708,14 @@ export class PointerDragController extends Controller<HTMLElement> {
    *   output is not a newly derived offset.
    */
   #reflectSession(): void {
-    if (this.#pointer?.started) this.element.setAttribute("data-dragging", "true");
-    else this.element.removeAttribute("data-dragging");
-    if (this.#keyboard) {
-      this.element.setAttribute("data-grabbed", "true");
-      this.#keyboard.handle.setAttribute("data-grabbed", "true");
-    } else {
-      this.element.removeAttribute("data-grabbed");
-      for (const handle of this.#handles()) handle.removeAttribute("data-grabbed");
+    const live = this.#pointer || this.#keyboard;
+    this.#dragging.write(this.element, this.#pointer?.started ? "true" : null);
+    this.#grabbed.write(this.element, this.#keyboard && "true");
+    for (const handle of this.#handles()) {
+      this.#grabbed.write(handle, handle === this.#keyboard?.handle ? "true" : null);
     }
-    const follows = this.#pointer || this.#keyboard ? this.#gestureFollows : this.followValue;
+    if (!live && this.#offset.displaced(this.element)) this.#followOutput = null;
+    const follows = live ? this.#gestureFollows : this.followValue;
     if (follows && this.#followOutput) {
       this.#applyFollow(this.#followOutput.x, this.#followOutput.y);
     }
@@ -710,8 +728,10 @@ export class PointerDragController extends Controller<HTMLElement> {
    */
   #applyFollow(x: number, y: number): void {
     this.#followOutput = { x, y };
-    if (x === 0 && y === 0) this.element.style.removeProperty("translate");
-    else this.element.style.setProperty("translate", `${x}px ${y}px`);
+    // The lease knows its declaration again by the text the browser gives back for it.
+    const { style } = document.createElement("i");
+    if (x !== 0 || y !== 0) style.setProperty("translate", `${x}px ${y}px`);
+    this.#offset.write(this.element, style.getPropertyValue("translate") || null);
   }
 
   /**
@@ -727,9 +747,13 @@ export class PointerDragController extends Controller<HTMLElement> {
     return { x: Number(match[1]), y: Number(match[2] ?? "0") };
   }
 
-  /** The active handles: the `handle` targets, else the element itself. */
+  /**
+   * The active handles: the `handle` targets and one whose attribute is away for the moment,
+   * else the element itself.
+   */
   #handles(): HTMLElement[] {
-    return this.hasHandleTarget ? this.handleTargets : [this.element];
+    const handles = new Set([...this.handleTargets, ...this.#reported]);
+    return handles.size > 0 ? [...handles] : [this.element];
   }
 
   /** Resolves the handle owning an event target (the handle or a descendant). */

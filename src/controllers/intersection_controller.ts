@@ -1,12 +1,23 @@
 import { Controller } from "@hotwired/stimulus";
+import { AttributeLease } from "../utils/attribute_lease";
 import { validSelector } from "../utils/declared_value";
+import { DetachGate } from "../utils/detach_gate";
 import { IntersectionWatcher, isBeforeRootStart } from "../utils/intersection_watcher";
 import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { SafeTimeout } from "../utils/safe_timeout";
+import { StylePropertyLease } from "../utils/style_property_lease";
 
 /** Name of the CSS custom property exposing the visible ratio (0..1). */
 const RATIO_PROPERTY = "--stimeo--intersection-ratio";
+
+/**
+ * How far the area above whose top edge the element has passed reaches on every other side:
+ * further than any page, so that the element is inside it wherever it is below that edge.
+ */
+const EVERYWHERE = "1000000px";
 
 /**
  * Tolerance for the visibility test. Real observers can report a ratio a hair
@@ -37,7 +48,9 @@ const RATIO_EPSILON = 0.01;
  * `"after"` = downward, still ahead), `change` on every observed update
  * (detail `{ intersecting, ratio }` — set `ratioSteps` for fine-grained ratio
  * reporting), and `passed` when the element fully crosses the root's start edge
- * in either direction (detail `{ passed }` — the sticky/progress line). The
+ * in either direction (detail `{ passed }` — the sticky/progress line), also in one scroll
+ * that takes it there from beyond the other edge, when it was never in view and no other event
+ * fires. The
  * visibility is mirrored as `data-intersecting`/`data-passed` and the ratio as
  * the `--stimeo--intersection-ratio` custom property for consumer CSS.
  *
@@ -58,6 +71,12 @@ const RATIO_EPSILON = 0.01;
  * unobserved. Without `IntersectionObserver` (very old browsers) the controller
  * stays inert — consumers keep whatever no-JS fallback their markup provides.
  * The observer is disconnected on `disconnect()` (Turbo navigation included).
+ *
+ * Only the browser knows where the element is, so a Turbo morph changes nothing: what the
+ * observer reported last is written over what the server rendered, silently and without an
+ * `id` too, and an element that moves within the page is measured against it. An element that
+ * stays on the page without the identifier gets its own values back, and a later connection
+ * starts afresh, `once` included.
  */
 export class IntersectionController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -87,11 +106,28 @@ export class IntersectionController extends Controller<HTMLElement> {
   /** Shared IO plumbing (support guard, active guard, re-arm). */
   readonly #watcher = new IntersectionWatcher((entries) => this.#onIntersect(entries));
   /**
+   * Watches the root's start edge alone. {@link #watcher} reports what enters and leaves its
+   * area, and an element that one scroll takes from below the area to above it does neither.
+   */
+  readonly #edge = new IntersectionWatcher((entries) => this.#onEdge(entries));
+  /** The last report of {@link #edge}, held until the other observer had its turn. */
+  readonly #edgeReport = new SafeTimeout();
+  /**
    * One rebuild for every Value a batch changes, inside the connected window
    * only: Stimulus delivers Value callbacks ahead of `connect()`, which builds
    * the observer itself, and a pass queued before `disconnect()` is dropped.
    */
   readonly #rebuild = new MicrotaskCoalescer(() => this.#sync());
+  /** Owns the `data-intersecting` that records the visibility. */
+  readonly #intersecting = new AttributeLease<HTMLElement>("data-intersecting", this);
+  /** Owns the `data-passed` that records whether the element is past the start edge. */
+  readonly #passed = new AttributeLease<HTMLElement>("data-passed", this);
+  /** Owns the custom property that carries the ratio. */
+  readonly #ratioLease = new StylePropertyLease(RATIO_PROPERTY, this);
+  /** The ratio reported last; `null` before the first report. */
+  #ratio: string | null = null;
+  /** Records the last report again on what a morph brought. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#record());
   /** Validated `rootSelector`; an unparsable declaration reads as the viewport. */
   #rootSelector = "";
   /** The root node the live observer was built on. */
@@ -135,21 +171,54 @@ export class IntersectionController extends Controller<HTMLElement> {
           ? entry.isIntersecting && ratio >= threshold - RATIO_EPSILON
           : entry.isIntersecting;
 
-      this.element.style.setProperty(RATIO_PROPERTY, String(ratio));
+      this.#ratio = String(ratio);
+      this.#ratioLease.write(this.element, this.#ratio);
       this.dispatch("change", { detail: { intersecting, ratio } });
       this.#syncIntersecting(intersecting, ratio, entry);
       this.#syncPassed(!intersecting && isBeforeRootStart(entry));
     }
   }
 
+  /**
+   * Records which side of the start edge the element ended on, unless {@link #onIntersect} has
+   * by then: the two observers report one frame in either order, and what the other one saw
+   * goes first, its `exit` or `enter` before `passed`.
+   */
+  #onEdge(entries: IntersectionObserverEntry[]): void {
+    this.#edgeReport.clearAll();
+    // An observer reports at least one entry.
+    const last = entries.at(-1) as IntersectionObserverEntry;
+    const passed = isBeforeRootStart(last);
+    // An element that touches the edge is in view, which the other observer reports.
+    if (passed && last.isIntersecting) return;
+    this.#edgeReport.set(() => this.#syncPassed(passed), 0);
+  }
+
   override connect(): void {
     this.#rebuild.activate();
+    this.#morphs.observe(this.element);
+    this.#record();
     this.#sync();
   }
 
   override disconnect(): void {
     this.#rebuild.cancel();
-    this.#watcher.stop();
+    this.#morphs.disconnect();
+    this.#stop();
+    if (!this.element.isConnected || !DetachGate.isDetached(this)) return;
+    this.#ratio = null;
+    this.#ratioLease.return(this.element);
+    this.#intersecting.return(this.element);
+    this.#passed.return(this.element);
+  }
+
+  /** Writes what the observer reported last on the element, where it no longer shows it. */
+  #record(): void {
+    for (const hook of [this.#intersecting, this.#passed]) {
+      const reported = hook.written(this.element);
+      if (reported !== undefined) hook.write(this.element, reported);
+    }
+    if (this.#ratio !== null) this.#ratioLease.write(this.element, this.#ratio);
   }
 
   /**
@@ -198,7 +267,7 @@ export class IntersectionController extends Controller<HTMLElement> {
    */
   #sync(): void {
     if (this.onceValue && this.element.getAttribute("data-intersecting") === "true") {
-      this.#watcher.stop();
+      this.#stop();
       return;
     }
     const root = this.#rootSelector ? document.querySelector(this.#rootSelector) : null;
@@ -216,6 +285,25 @@ export class IntersectionController extends Controller<HTMLElement> {
       threshold: thresholds,
     });
     if (this.#watcher.usingPlatformDefaults) this.#effectiveThreshold = 0;
+    if (this.#watcher.active) this.#watchEdge(root);
+  }
+
+  /** Watches the same start edge as the live observer: the top side of its `rootMargin`. */
+  #watchEdge(root: Element | null): void {
+    const margin = this.#watcher.usingPlatformDefaults ? "" : this.rootMarginValue.trim();
+    const top = margin.split(/\s+/)[0] || "0px";
+    this.#edge.start(this.element, {
+      root,
+      rootMargin: `${top} ${EVERYWHERE} ${EVERYWHERE} ${EVERYWHERE}`,
+      threshold: 0,
+    });
+  }
+
+  /** Stops both observations. */
+  #stop(): void {
+    this.#watcher.stop();
+    this.#edge.stop();
+    this.#edgeReport.clearAll();
   }
 
   /**
@@ -233,9 +321,10 @@ export class IntersectionController extends Controller<HTMLElement> {
   refresh(): void {
     if (!this.#watcher.active) return;
     this.#generation += 1;
-    this.element.removeAttribute("data-intersecting");
-    this.element.removeAttribute("data-passed");
+    this.#intersecting.write(this.element, null);
+    this.#passed.write(this.element, null);
     this.#watcher.rearm(this.element);
+    this.#edge.rearm(this.element);
   }
 
   /**
@@ -250,14 +339,14 @@ export class IntersectionController extends Controller<HTMLElement> {
    */
   #syncIntersecting(intersecting: boolean, ratio: number, entry: IntersectionObserverEntry): void {
     const previous = this.element.getAttribute("data-intersecting");
-    this.element.setAttribute("data-intersecting", intersecting ? "true" : "false");
+    this.#intersecting.write(this.element, String(intersecting));
 
     if (intersecting && previous !== "true") {
       // One-shot mode: the shot is spent at this transition, so stop observing
       // before the event. A handler that re-arms (the `enter` -> append ->
       // `refresh()` reflex) then finds an inactive watcher and leaves the hooks
       // in their final state — `data-intersecting="true"` marks it for reconnects.
-      if (this.onceValue) this.#watcher.stop();
+      if (this.onceValue) this.#stop();
       this.dispatch("enter", { detail: { ratio } });
     } else if (!intersecting && previous === "true") {
       this.dispatch("exit", {
@@ -292,7 +381,7 @@ export class IntersectionController extends Controller<HTMLElement> {
    */
   #syncPassed(passed: boolean): void {
     const previous = this.element.getAttribute("data-passed");
-    this.element.setAttribute("data-passed", passed ? "true" : "false");
+    this.#passed.write(this.element, String(passed));
     const changed = previous === null ? passed : (previous === "true") !== passed;
     if (changed) this.dispatch("passed", { detail: { passed } });
   }

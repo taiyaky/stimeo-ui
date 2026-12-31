@@ -1,25 +1,40 @@
 import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { announce, fillTemplate } from "../utils/announce";
-import { ensureId } from "../utils/aria_ids";
+import { authoredId, ensureId } from "../utils/aria_ids";
 import { hasModifierChord, isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { setAttributeIfChanged } from "../utils/attribute_write";
 import { ChipRow } from "../utils/chip_row";
 import { CompositionTracker } from "../utils/composition_tracker";
+import { DetachGate } from "../utils/detach_gate";
 import { matchingPart, readLabel, writeLabel } from "../utils/element_part";
-import { commitField, writeFields } from "../utils/field_mirror";
+import { holdsEscapeLayer } from "../utils/escape_layer";
+import { ExitCover } from "../utils/exit_cover";
+import { commitField, mirrorValues } from "../utils/field_mirror";
+import { FocusedPart } from "../utils/focused_part";
+import { HeldTarget, isOwnTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
+import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { scrollOptionIntoView } from "../utils/option_scroll";
+import { dismissWithin, focusRegions, retreatFocus } from "../utils/retreat_focus";
 import type { StateReason } from "../utils/state_reason";
 import { StateRegions } from "../utils/state_regions";
 import { TabindexLoan } from "../utils/tabindex_loan";
 import { targetSelector } from "../utils/target_selector";
 import { TemplateRow } from "../utils/template_row";
+import { TemporaryFocus } from "../utils/temporary_focus";
+import { TextDraft } from "../utils/text_draft";
+
+/** What names the active option in the DOM: its `id`, generated or not, and its value. */
+interface ActiveOption {
+  readonly id: string;
+  readonly value: string;
+}
 
 /**
  * Headless, accessible multi-select combobox with chips.
@@ -33,8 +48,8 @@ import { TemplateRow } from "../utils/template_row";
  *        data-stimeo--multi-select-announce-text-value="{label} selected; {count} total"
  *        data-stimeo--multi-select-announce-removed-text-value="{label} removed; {count} total">
  *     <ul data-stimeo--multi-select-target="tags" aria-label="Selected"></ul>
- *     <input type="text" role="combobox" aria-expanded="false"
- *            aria-autocomplete="list" aria-controls="ms-list"
+ *     <input type="text" id="fruits" role="combobox" aria-expanded="false"
+ *            aria-autocomplete="list" aria-controls="ms-list" autocomplete="off"
  *            data-stimeo--multi-select-target="input"
  *            data-action="input->stimeo--multi-select#filter
  *                         keydown->stimeo--multi-select#onKeydown
@@ -98,6 +113,8 @@ import { TemplateRow } from "../utils/template_row";
  *   `stimeo--auto-submit` and form-level validation hear it; the rebuilds that
  *   follow connect, a replacement container, option churn, or a `name` / `form`
  *   change stay silent.
+ * - Across a Turbo morph the input's `id` says that it is still the same field: an open list, the
+ *   text being typed and the active option stay. The chips and the selection are the server's.
  * `change` dispatches `{ values: string[], reason: StateReason }`;
  * `reconcile` carries `{ values }`. `filter` dispatches `{ query: string }`.
  *
@@ -140,24 +157,16 @@ export class MultiSelectController extends Controller<HTMLElement> {
   static actions = ["close", "filter", "onKeydown", "open", "toggleOption"] as const;
   static events = ["change", "filter", "reconcile"] as const;
 
-  declare readonly inputTarget: HTMLInputElement;
   declare readonly inputTargets: HTMLInputElement[];
-  declare readonly listTarget: HTMLElement;
   declare readonly listTargets: HTMLElement[];
   declare readonly optionTargets: HTMLElement[];
   declare readonly emptyTargets: HTMLElement[];
-  declare readonly tagsTarget: HTMLElement;
   declare readonly tagsTargets: HTMLElement[];
   declare readonly tagTargets: HTMLElement[];
-  declare readonly tagTemplateTarget: HTMLTemplateElement;
+  declare readonly tagTemplateTargets: HTMLTemplateElement[];
   declare readonly labelTargets: HTMLElement[];
   declare readonly removeTargets: HTMLButtonElement[];
-  declare readonly fieldsTarget: HTMLElement;
-  declare readonly hasListTarget: boolean;
-  declare readonly hasInputTarget: boolean;
-  declare readonly hasTagsTarget: boolean;
-  declare readonly hasTagTemplateTarget: boolean;
-  declare readonly hasFieldsTarget: boolean;
+  declare readonly fieldsTargets: HTMLElement[];
 
   declare maxValue: number;
   declare nameValue: string;
@@ -166,8 +175,12 @@ export class MultiSelectController extends Controller<HTMLElement> {
   declare announceTextValue: string;
   declare announceRemovedTextValue: string;
 
-  /** Stable id of the active option; the current target is resolved from the DOM. */
-  #activeOptionId: string | null = null;
+  /** The active option as the DOM names it; the current target is resolved by these. */
+  #active: ActiveOption | null = null;
+  /** The query while the user types it, which a morph leaves in the input. */
+  readonly #draft = new TextDraft(() => this.inputTargets.slice(0, 1));
+  /** Whether the options in sight are those that match a query. */
+  #isFiltered = false;
   /** Whether the root borrowed a tab stop to catch focus, so teardown can undo it. */
   readonly #tabindex = new TabindexLoan("-1", this.identifier);
   /** Last reconciled selection, used to distinguish state changes from derived-DOM repair. */
@@ -180,25 +193,75 @@ export class MultiSelectController extends Controller<HTMLElement> {
   #selectionChips = new Map<string, { readonly chip: HTMLElement; readonly label: string }>();
   /** Whether initial normalization finished, so a fields callback cannot mirror stale state. */
   #connected = false;
-  /** Owns `hidden` on the regions declared for the empty-result state. */
-  readonly #emptyRegion = new StateRegions({ whenTrue: () => this.emptyTargets }, this.identifier);
-  /** Borrows list and filtered-option visibility until their final target role ends. */
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
-  /** Gives selected state back to the author when an option leaves this widget. */
-  readonly #selected = new AttributeLease<HTMLElement>("aria-selected", this.identifier);
-  /** Borrows `aria-expanded` on the input, to give back when an element stops being the input. */
-  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this.identifier);
-  /** Borrows `aria-activedescendant` on the input, for the same return. */
-  readonly #activeDescendant = new AttributeLease<HTMLElement>(
-    "aria-activedescendant",
-    this.identifier,
+  /** The focus this controller moves, which leaves the list as it is: the user did not enter. */
+  readonly #ownFocus = new TemporaryFocus(this.identifier);
+  /** Sends the focus of a chip a morph took to the input. */
+  readonly #focusedChip = new FocusedPart(
+    () => this.#chips,
+    () => this.#focusInput(true),
   );
+  /** An empty result can contain an action outside the listbox. */
+  readonly #emptyRegion = new StateRegions(
+    focusRegions(
+      () => this.emptyTargets,
+      () => this.#connected,
+      (region) =>
+        retreatFocus(region, [this.#resolveInput(), this.element], { temporary: this.#ownFocus }),
+    ),
+    this,
+  );
+  /** Borrows list and filtered-option visibility until their final target role ends. */
+  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this);
+  /**
+   * Gives selected state back to the author when an option leaves this widget.
+   *
+   * @stimeoFollowsServer The choice is a form value, and the chips and the fields are made from it.
+   */
+  readonly #selected = new AttributeLease<HTMLElement>("aria-selected", this, {
+    afterMorph: "server",
+  });
+  /** Borrows `aria-expanded` on the input, to give back when an element stops being the input. */
+  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this);
+  /** Borrows `aria-activedescendant` on the input, for the same return. */
+  readonly #activeDescendant = new AttributeLease<HTMLElement>("aria-activedescendant", this);
   /** Whether this widget holds the list open; a list that takes over is shown to match. */
   #open = false;
-  /** The list the open state was last applied to; `null` once it stops being the list. */
-  #openList: HTMLElement | null = null;
+  /** The list that shows the open state, and the earlier ones not given back yet. */
+  readonly #lists = new HeldTarget(
+    this,
+    "list",
+    () => this.listTargets,
+    (list) => {
+      // Its own `hidden` can hide a departing list, so a close by the page is read first.
+      if (list === this.#lists.current) this.#adoptPageClose();
+      if (!this.optionTargets.includes(list)) this.#hidden.return(list);
+    },
+  );
+  /** The input that shows the open state and the active option, and the earlier ones held. */
+  readonly #inputs = new HeldTarget(
+    this,
+    "input",
+    () => this.inputTargets,
+    (input) => {
+      this.#expanded.return(input);
+      this.#activeDescendant.return(input);
+    },
+  );
+  /** The `tags` container that shows the chips, and the earlier ones held. */
+  readonly #tagsRows = new HeldTarget(
+    this,
+    "tags",
+    () => this.tagsTargets,
+    (tags) => this.#rowCover.release(tags),
+  );
+  /** The container of the submitted fields, which it keeps once let go, and the earlier ones. */
+  readonly #fieldSets = new HeldTarget(this, "fields", () => this.fieldsTargets);
+  /** The template the chips are cloned from. */
+  readonly #templates = new HeldTarget(this, "tagTemplate", () => this.tagTemplateTargets);
   /** Collapses one batch of target callbacks into a single final-DOM reconciliation. */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileOptions());
+  readonly #reconcile = new MicrotaskCoalescer(() => this.#reconcileOptions());
+  /** Settles once on what a morph brought. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle());
   /** Owns IME lifecycle state; confirmed text emits one filter result. */
   readonly #composition = new CompositionTracker({
     // Apply the confirmed query even in browsers that omit a final input event;
@@ -215,8 +278,8 @@ export class MultiSelectController extends Controller<HTMLElement> {
     outcome: "changed no selection",
     noun: "chip template",
   });
-  /** Borrows inert while a tags container stands behind the current row. */
-  readonly #rowInert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  /** Keeps each tags container behind the current one out of use. */
+  readonly #rowCover = new ExitCover(this.identifier);
   /** Shared delegated interaction for the replaceable row of removable chips. */
   readonly #chipRow = new ChipRow({
     getDirectionElement: () => this.#chipDirectionElement,
@@ -224,68 +287,108 @@ export class MultiSelectController extends Controller<HTMLElement> {
     getButton: (tag) =>
       matchingPart<HTMLButtonElement>(tag, `button${this.#rows.selector("remove")}`),
     onRemove: (index) => this.#removeTagAt(index),
-    focusAfterEnd: () => this.#focusInput(),
+    focusAfterEnd: () => this.#resolveInput()?.focus(),
   });
 
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
+  /** Tells a move within the page, which an open list stays open through, from a detach. */
+  readonly #gate = new DetachGate();
 
   /** Associates chip Tab with its next focus action. */
   #tab: Event | null = null;
 
-  /** Starts closed, syncs chips for any pre-selected options, and listens out. */
+  /**
+   * Starts closed, syncs chips for any pre-selected options, and listens out. A multi-select that
+   * only moved within the page goes on as it was, and settles on what a morph brought as after
+   * any other morph.
+   */
   override connect(): void {
+    // The gate's probe takes nothing down here, so a move need not cancel it.
+    const isMove = this.#gate.pending;
     this.#tab = null;
     this.#tabindex.reclaim(this.element);
     this.#rows.connect();
+    for (const held of [this.#lists, this.#inputs, this.#tagsRows, this.#fieldSets]) held.connect();
+    this.#templates.connect();
     this.#settleTagsRows();
-    // A fresh connection has no prior selection to preserve: deterministic DOM
-    // order decides which authored selections survive a finite max.
+    // Set once the row in use is settled: the rows behind are covered last, below.
+    this.#connected = true;
+    if (!isMove) this.#start();
+    // A listener can turn the controller off there.
+    if (!this.#connected) return;
+    this.#listeners.add(document, "click", this.#onOutsideClick, { capture: true });
+    this.#listeners.add(this.element, "keydown", this.#onTab);
+    for (const type of ["focus", "keydown", "keyup", "pointerdown"] as const)
+      this.#listeners.add(document, type, this.#trackTab, { capture: true });
+    this.#focusedChip.observe(this.element);
+    this.#reconcile.activate();
+    this.#draft.observe(this.element);
+    this.#morphs.observe(this.element);
+    if (isMove) this.#morphs.schedule();
+    this.#coverRowsBehind();
+  }
+
+  /** Closes the list and derives everything else from the selection the page came with. */
+  #start(): void {
+    // No prior selection to preserve: deterministic DOM order decides which
+    // authored selections survive a finite max.
     this.#normalizeSelection([]);
     this.close();
-    if (this.hasTagsTarget) {
-      this.#rebuildTags();
+    while (!this.#rebuildTags() && this.#connected) {
+      // Each pass derives from the selection the listeners of the one before left.
     }
+    if (!this.#connected) return;
     this.#selectionValues = this.#values;
     this.#selectionChips = this.#chipsByValue;
     // Seed the hidden fields from any pre-selected options so the form submits
     // the initial selection without an interaction.
     this.#syncFields();
-    this.#listeners.add(document, "click", this.#onOutsideClick, { capture: true });
-    this.#listeners.add(this.element, "keydown", this.#onTab);
-    for (const type of ["focus", "keydown", "keyup", "pointerdown"] as const)
-      this.#listeners.add(document, type, this.#trackTab, { capture: true });
-    this.#connected = true;
-    this.#reconcile.observe(this.element);
   }
 
   /**
    * Derives the chips from the selected options, idempotently: a Turbo Drive cache
    * restore or morph can re-connect with chips already in the DOM, so they are
-   * cleared before deriving afresh to avoid duplicates.
+   * cleared before deriving afresh to avoid duplicates. Focus inside one goes to the input.
+   *
+   * @returns `false` when the chips stay instead, for the caller to derive from what the
+   *   selection is now: a modal open inside one was closed, or a listener of the focus move
+   *   out of one moved the selection or turned the controller off.
    */
-  #rebuildTags(): void {
-    if (!this.hasTagsTarget || !this.hasTagTemplateTarget) return;
+  #rebuildTags(): boolean {
+    const row = this.#tagsRow;
+    if (!row || !this.#templates.resolve()) return true;
     const chips: HTMLElement[] = [];
     for (const option of this.#selectedOptions) {
       const chip = this.#buildTag(option);
-      if (!chip) return;
+      if (!chip) return true;
       chips.push(chip);
     }
-    for (const tag of this.#chips) tag.remove();
-    this.tagsTarget.append(...chips);
+    if (dismissWithin(this.#chips)) return false;
+    const values = this.#values;
+    for (const tag of this.#chips) this.#leaveTag(tag);
+    if (!this.#connected || !this.#sameSelection(values, this.#values)) return false;
+    for (const tag of this.#chips) this.#dropTag(tag);
+    row.append(...chips);
     this.#chipRow.ensureTabStop();
+    return true;
   }
 
   /** Tears down document and chip listeners on disconnect (Turbo included). */
   override disconnect(): void {
+    this.#ownFocus.dispose();
+    this.#focusedChip.disconnect();
     this.#connected = false;
-    this.#reconcile.disconnect();
+    this.#reconcile.cancel();
+    this.#morphs.disconnect();
+    this.#draft.disconnect();
     this.#composition.disconnect();
     this.#chipRow.disconnect();
+    this.#rowCover.handOver();
     this.#listeners.dispose();
     this.#tab = null;
     this.#releaseTabindex();
+    if (this.element.isConnected) this.#gate.disconnected(this, () => {});
   }
 
   /** Reconciles active state after an option target is added at runtime. */
@@ -307,6 +410,11 @@ export class MultiSelectController extends Controller<HTMLElement> {
     if (this.#connected) this.#reflectEmpty();
   }
 
+  /** Gives a region that is no empty region any more the author's `hidden` back. */
+  emptyTargetDisconnected(region: HTMLElement): void {
+    if (!isOwnTarget(this, this.emptyTargets, region)) this.#emptyRegion.depart(region);
+  }
+
   /** Rebinds delegated chip interaction when Turbo replaces the tags container. */
   tagsTargetConnected(_tags: HTMLElement): void {
     this.#scheduleOptionReconcile();
@@ -314,20 +422,29 @@ export class MultiSelectController extends Controller<HTMLElement> {
 
   /** Releases only the row that actually disconnected, never a newer replacement. */
   tagsTargetDisconnected(tags: HTMLElement): void {
-    if (!this.scope.containsElement(tags) || !this.tagsTargets.includes(tags)) {
-      this.#rowInert.return(tags);
-    }
+    this.#tagsRows.depart(tags);
     this.#chipRow.disconnect(tags);
     this.#scheduleOptionReconcile();
   }
 
-  /** Seeds a fields target inserted after connect from the current selection. */
+  /** Takes hold of the template a chip is made from when it arrives. */
+  tagTemplateTargetConnected(): void {
+    this.#templates.resolve();
+  }
+
+  /** Lets go of a template that no longer resolves as the target. */
+  tagTemplateTargetDisconnected(template: HTMLTemplateElement): void {
+    this.#templates.depart(template);
+  }
+
+  /** Seeds a fields target inserted after connect, in the next reconcile. */
   fieldsTargetConnected(): void {
-    if (this.#connected) this.#syncFields();
+    this.#scheduleOptionReconcile();
   }
 
   /** Seeds the fields target that stays when an earlier one leaves, in the next reconcile. */
-  fieldsTargetDisconnected(): void {
+  fieldsTargetDisconnected(fields: HTMLElement): void {
+    this.#fieldSets.depart(fields);
     this.#scheduleOptionReconcile();
   }
 
@@ -341,18 +458,10 @@ export class MultiSelectController extends Controller<HTMLElement> {
   /**
    * Gives a list that no longer resolves as one back its `hidden` — after `disconnect()`
    * too, since dropping the identifier leaves the element on the page — and, while
-   * connected, brings the list that stays to the open state. A departing list the state
-   * was applied to, found hidden while open, was closed by the page; that is read before
-   * its own `hidden` comes back.
+   * connected, brings the list that stays to the open state.
    */
   listTargetDisconnected(list: HTMLElement): void {
-    if (!this.listTargets.includes(list)) {
-      if (list === this.#openList) {
-        this.#adoptPageClose();
-        this.#openList = null;
-      }
-      if (!this.optionTargets.includes(list)) this.#hidden.return(list);
-    }
+    this.#lists.depart(list);
     if (!this.#connected) return;
     this.#reconcileOpenState();
     this.#scheduleOptionReconcile();
@@ -373,6 +482,28 @@ export class MultiSelectController extends Controller<HTMLElement> {
     this.#scheduleOptionReconcile();
   }
 
+  /**
+   * Brings the popup in line with what a morph rendered. It stays open while the input stands for
+   * the same item and the server renders the `aria-expanded` it rendered before; another one
+   * decides the state, as does a list the page hid. The text being typed stays, and filters the
+   * options rendered now. The selection is the server's.
+   */
+  #settle(): void {
+    const input = this.#resolveInput();
+    const list = this.#lists.current;
+    if (this.#inputs.isOther || (input && this.#expanded.isOther(input))) this.#open = false;
+    else if (input && this.#expanded.displaced(input)) {
+      this.#open = input.getAttribute("aria-expanded") === "true";
+    } else if (list?.hidden && !this.#hidden.isOther(list)) this.#open = false;
+    if (input && this.#isFiltered) this.#filterOptions(input);
+    // The same `id` with another `data-value` is another option.
+    const { value = this.#active?.value } = this.#activeOption?.dataset ?? {};
+    if (value !== this.#active?.value) this.#active = null;
+    if (input && this.#open) this.open();
+    else this.close();
+    this.#reconcileOptions();
+  }
+
   /** Schedules one reconciliation after all callbacks in the mutation batch. */
   #scheduleOptionReconcile(): void {
     this.#reconcile.schedule();
@@ -386,21 +517,28 @@ export class MultiSelectController extends Controller<HTMLElement> {
    * hidden fields are re-derived from it, because the options are the truth source
    * for the selection. The chips are rebuilt only when their current value set
    * differs from the selected option values. Rebuilding removes and recreates
-   * every chip, so doing it for an unrelated option would drop focus from a chip's
-   * remove button to `<body>`, losing the keyboard user's place for something that
-   * did not concern them.
+   * every chip, so doing it for an unrelated option would send focus from a chip's
+   * remove button to the input, losing the keyboard user's place for something that
+   * did not concern them. A modal open inside a chip closes before the rebuild, and the
+   * pass then starts over from the selection its listeners left.
    *
    * @stimeoRenderRoot
    */
   #reconcileOptions(): void {
+    // The input shows the state of the popup from here on, whichever item it stands for.
+    this.#inputs.renew();
+    dismissWithin(this.#rowsBehind);
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
     this.#settleTagsRows();
+    // So can a listener of the focus move out of a row behind.
+    if (!this.#connected) return;
     const visible = this.#visibleOptions;
     const active = this.#activeOption;
     const next = this.#isClosed ? null : active && !active.hidden ? active : (visible[0] ?? null);
     this.#setActive(next);
     this.#reflectEmpty();
 
-    const previous = this.#selectionValues;
     const previousLabels = new Map(
       Array.from(this.#selectionChips, ([value, { chip, label }]) => [
         value,
@@ -413,7 +551,7 @@ export class MultiSelectController extends Controller<HTMLElement> {
     // be replaced with an empty container, so the last reconciled option set is
     // the fallback that prevents a derived-DOM repair from evicting user choices.
     const priority = [
-      ...new Set([...this.#chips.map((tag) => tag.dataset.value ?? ""), ...previous]),
+      ...new Set([...this.#chips.map((tag) => tag.dataset.value ?? ""), ...this.#selectionValues]),
     ];
     this.#normalizeSelection(priority);
     const selected = this.#selectedOptions;
@@ -425,10 +563,17 @@ export class MultiSelectController extends Controller<HTMLElement> {
     const unchanged =
       nextValues.length === tagValues.length &&
       nextValues.every((value, index) => value === tagValues[index]);
-    if (unchanged) this.#refreshTagLabels(selected);
-    else this.#rebuildTags();
+    if (unchanged) {
+      this.#refreshTagLabels(selected);
+      this.#refreshRoving();
+    } else if (!this.#rebuildTags()) {
+      if (this.#connected) this.#reconcileOptions();
+      return;
+    }
     this.#syncFields();
 
+    // Read only now: a listener of the focus move out of a chip can have reported a selection.
+    const previous = this.#selectionValues;
     const values = this.#values;
     const changed = !this.#sameSelection(previous, values);
     this.#selectionValues = values;
@@ -505,7 +650,8 @@ export class MultiSelectController extends Controller<HTMLElement> {
    */
   inputTargetConnected(input: HTMLInputElement): void {
     this.#composition.observe(input);
-    this.#describeInput(input);
+    if (this.#connected) this.#describeInput();
+    this.#scheduleOptionReconcile();
   }
 
   /**
@@ -516,18 +662,42 @@ export class MultiSelectController extends Controller<HTMLElement> {
    */
   inputTargetDisconnected(input: HTMLInputElement): void {
     this.#composition.unobserve(input);
-    if (!this.inputTargets.includes(input)) {
-      this.#expanded.return(input);
-      this.#activeDescendant.return(input);
-    }
-    if (this.#connected && this.hasInputTarget) this.#describeInput(this.inputTarget);
+    this.#inputs.depart(input);
+    if (this.#connected) this.#describeInput();
+    this.#scheduleOptionReconcile();
   }
 
-  /** Writes the popup state and the active option onto `input`. */
-  #describeInput(input: HTMLInputElement): void {
-    this.#expanded.write(input, String(!this.#isClosed));
+  /** Writes the popup state and the active option onto the input that is first. */
+  #describeInput(): void {
+    this.#reflectExpanded();
     const active = this.#activeOption;
-    this.#activeDescendant.write(input, active ? ensureId(active, "stimeo-ms-opt") : null);
+    this.#reflectActiveDescendant(active ? ensureId(active, "stimeo-ms-opt") : null);
+  }
+
+  /** Shows the current list while open, and hides an earlier one still held. */
+  #reflectList(): void {
+    this.#lists.each((list, isCurrent) =>
+      this.#hidden.write(list, isCurrent && this.#open ? null : ""),
+    );
+  }
+
+  /** Writes `aria-expanded` on the input; an earlier one still held reads as closed. */
+  #reflectExpanded(): void {
+    this.#inputs.show((input, isCurrent) =>
+      this.#expanded.write(input, String(isCurrent && !this.#isClosed)),
+    );
+  }
+
+  /** Points the input at the active option, or at none, as an earlier one still held does. */
+  #reflectActiveDescendant(id: string | null): void {
+    this.#inputs.show((input, isCurrent) =>
+      this.#activeDescendant.write(input, isCurrent ? id : null),
+    );
+  }
+
+  /** The input whose text and combobox attributes count, resolved now. */
+  #resolveInput(): HTMLInputElement | null {
+    return this.#inputs.resolve();
   }
 
   /**
@@ -538,34 +708,41 @@ export class MultiSelectController extends Controller<HTMLElement> {
    */
   #reconcileOpenState(): void {
     this.#adoptPageClose();
-    const list = this.hasListTarget ? this.listTarget : null;
-    if (list !== this.#openList) {
-      if (list) this.#showList(list, this.#open);
-      this.#openList = list;
-    }
-    if (this.hasInputTarget) this.#expanded.write(this.inputTarget, String(!this.#isClosed));
+    if (this.#lists.take()) this.#reflectList();
+    this.#reflectExpanded();
   }
 
   /** Treats the widget as closed when the list the open state was applied to is hidden. */
   #adoptPageClose(): void {
-    if (this.#openList?.hidden) this.#open = false;
+    const list = this.#lists.current;
+    if (list?.hidden && !this.#hidden.displaced(list)) this.#open = false;
   }
 
   /** Filters confirmed input text, opens, and re-seeds the active option. */
   filter(event?: InputEvent): void {
-    if (!this.hasInputTarget) return;
+    const input = this.#resolveInput();
+    if (!input) return;
     if (event && this.#composition.consumesConfirmedInput(event)) return;
     if (this.#composition.isComposing(event)) return;
-    const query = this.inputTarget.value.trim().toLowerCase();
-    for (const option of this.optionTargets) {
-      const label = (option.textContent ?? "").trim().toLowerCase();
-      if (query === "" || label.includes(query)) this.#hidden.return(option);
-      else if (!option.hidden) this.#hidden.write(option, "");
-    }
+    const query = this.#filterOptions(input);
     this.open();
     const visible = this.#visibleOptions;
     this.#setActive(visible[0] ?? null);
     this.dispatch("filter", { detail: { query } });
+  }
+
+  /**
+   * Hides each option whose label lacks the input's trimmed text, ignoring case, and gives every
+   * other option back the `hidden` the filter wrote on it. Returns the query it filtered by.
+   */
+  #filterOptions(input: HTMLInputElement): string {
+    const query = input.value.trim().toLowerCase();
+    this.#isFiltered = query !== "";
+    for (const option of this.optionTargets) {
+      if (this.#optionLabel(option).toLowerCase().includes(query)) this.#hidden.return(option);
+      else if (!option.hidden) this.#hidden.write(option, "");
+    }
+    return query;
   }
 
   /**
@@ -575,21 +752,23 @@ export class MultiSelectController extends Controller<HTMLElement> {
    * list shown without one is a popup no assistive technology is told about. So
    * opening is skipped entirely, where {@link MultiSelectController.close | close}
    * still closes.
-   * A focus action delivered by chip Tab keeps the list closed.
+   * A focus action leaves the list as it is when this controller moved focus there, and
+   * keeps it closed when a chip's Tab did.
    */
   open(event?: Event): void {
+    if (this.#ownFocus.moving) return;
     if (event instanceof FocusEvent && event === this.#tab) {
       this.#tab = null;
       return;
     }
-    if (!this.hasInputTarget) {
+    if (!this.#resolveInput()) {
       this.#reflectEmpty();
       return;
     }
     this.#open = true;
-    this.#openList = this.hasListTarget ? this.listTarget : null;
-    if (this.#openList) this.#showList(this.#openList, true);
-    this.#expanded.write(this.inputTarget, "true");
+    this.#lists.take();
+    this.#reflectList();
+    this.#reflectExpanded();
     if (!this.#activeOption) this.#setActive(this.#visibleOptions[0] ?? null);
     this.#reflectEmpty();
   }
@@ -603,14 +782,14 @@ export class MultiSelectController extends Controller<HTMLElement> {
    * listener — and Stimulus keeps the controller alive after that throw, so none of
    * them would ever run and the selection would silently stop submitting. An input
    * removed while the list is open must still let it come down *and* forget its
-   * active option, so only the `aria-expanded` write is guarded.
+   * active option.
    */
   close(): void {
     this.#open = false;
-    this.#openList = this.hasListTarget ? this.listTarget : null;
-    if (this.#openList) this.#showList(this.#openList, false);
+    this.#lists.take();
+    this.#reflectList();
     this.#setActive(null);
-    if (this.hasInputTarget) this.#expanded.write(this.inputTarget, "false");
+    this.#reflectExpanded();
     this.#reflectEmpty();
   }
 
@@ -621,7 +800,8 @@ export class MultiSelectController extends Controller<HTMLElement> {
     if (event.defaultPrevented) return;
     if (isReservedArrowChord(event)) return;
     if ((event.key === "Home" || event.key === "End") && hasModifierChord(event)) return;
-    if (!this.hasInputTarget) return;
+    const input = this.#resolveInput();
+    if (!input) return;
     // Ignore keys fired during IME composition: the `Enter` that confirms a
     // candidate (and arrows that move within it) must not select an option or
     // navigate the chip list. Controller-owned lifecycle state covers confirming
@@ -670,13 +850,14 @@ export class MultiSelectController extends Controller<HTMLElement> {
         // A press an inner handler already owned is yielded at the top of this
         // handler. Escape is consumed only while the list is open: with it closed
         // the press stays free for the shared resolver, so an enclosing dialog
-        // still closes from a focused input.
-        if (this.#isClosed) break;
+        // still closes from a focused input. The repeats of a held key close nothing.
+        // A layer open in the empty region, which goes with the list, is what the press closes.
+        if (this.#isClosed || this.emptyTargets.some((region) => holdsEscapeLayer(region))) break;
         event.preventDefault();
-        this.close();
+        if (!event.repeat) this.close();
         break;
       case "Backspace":
-        if (this.inputTarget.value === "") {
+        if (input.value === "") {
           const last = this.#chipRow.lastIndex;
           if (last >= 0) {
             event.preventDefault();
@@ -685,7 +866,7 @@ export class MultiSelectController extends Controller<HTMLElement> {
         }
         break;
       case "ArrowLeft":
-        if (this.inputTarget.value === "" && this.#chipRow.length > 0) {
+        if (input.value === "" && this.#chipRow.length > 0) {
           event.preventDefault();
           this.#chipRow.focusLast();
         }
@@ -704,8 +885,7 @@ export class MultiSelectController extends Controller<HTMLElement> {
       event.key !== "Tab" ||
       event.defaultPrevented ||
       event.isComposing ||
-      !this.hasTagsTarget ||
-      !this.tagsTarget.contains(event.target as Node)
+      !this.#tagsRow?.contains(event.target as Node)
     )
       return;
     this.#tab = event;
@@ -719,7 +899,7 @@ export class MultiSelectController extends Controller<HTMLElement> {
       event.type === "focus" &&
       key instanceof KeyboardEvent &&
       !key.defaultPrevented &&
-      event.target === this.inputTargets[0]
+      event.target === this.#resolveInput()
         ? event
         : null;
   };
@@ -745,10 +925,9 @@ export class MultiSelectController extends Controller<HTMLElement> {
 
   /** The chips in the first container, or the declared chips while no row exists. */
   get #chips(): HTMLElement[] {
-    if (!this.hasTagsTarget) return this.tagTargets;
-    const row = this.tagsTarget;
-    const selector = this.#rows.selector("tags");
-    return this.tagTargets.filter((tag) => tag.closest(selector) === row);
+    const row = this.#tagsRow;
+    if (!row) return this.tagTargets;
+    return this.tagTargets.filter((tag) => row.contains(tag));
   }
 
   /** Each current chip paired with its value and displayed label. */
@@ -763,50 +942,66 @@ export class MultiSelectController extends Controller<HTMLElement> {
 
   /** Settles one interactive row, returning its inert before binding chip interaction. */
   #settleTagsRows(): void {
-    const [current, ...behind] = this.tagsTargets;
-    if (!current) {
-      this.#chipRow.disconnect();
-      return;
-    }
-    this.#rowInert.return(current);
+    const current = this.#tagsRows.resolve();
+    if (!current) return;
+    this.#rowCover.release(current);
     this.#chipRow.connect(current);
-    for (const row of behind) {
-      if (row.contains(document.activeElement)) this.#focusInput();
-      this.#rowInert.write(row, "");
+    if (this.#connected) this.#coverRowsBehind();
+  }
+
+  /**
+   * Closes the modals open in each row behind, sends its focus to the input and covers it. It
+   * is the last step of `connect()`: a listener of one of them can turn the controller off.
+   */
+  #coverRowsBehind(): void {
+    for (const row of this.#rowsBehind) {
+      retreatFocus(row, this.#resolveInput(), { temporary: this.#ownFocus });
+      if (!this.#connected) return;
+      this.#rowCover.cover(row);
     }
   }
 
   /** Current tags container, or the root while the target is absent. */
   get #chipDirectionElement(): HTMLElement {
-    return this.hasTagsTarget ? this.tagsTarget : this.element;
+    return this.#tagsRow ?? this.element;
+  }
+
+  /** The `tags` container that shows the chips: the first, or the one still held. */
+  get #tagsRow(): HTMLElement | null {
+    return this.#tagsRows.resolve();
+  }
+
+  /** The `tags` containers behind the current one. */
+  get #rowsBehind(): HTMLElement[] {
+    const current = this.#tagsRow;
+    return this.tagsTargets.filter((row) => row !== current);
   }
 
   /** Re-homes focus to the input, or leaves it where it is when there is none. */
-  #focusInput(): void {
-    if (this.hasInputTarget) this.inputTarget.focus();
+  #focusInput(preventScroll = false): void {
+    const input = this.#resolveInput();
+    if (input) this.#ownFocus.focus(input, preventScroll);
   }
 
   /**
-   * Re-homes focus after the last chip was removed: to the input, else the root.
+   * Re-homes focus ahead of the removal of the last chip, `tag`: to the input, else the root.
    *
-   * Unlike the other {@link #focusInput} callers, the element that held focus has
-   * just left the DOM, so "leave it alone" is not an option — the browser already
-   * dropped it to `<body>`. The root borrows a `tabindex="-1"` just-in-time (not a
-   * Tab stop, returned on teardown or reclaimed on restoration). Focus that landed
-   * on a real element is left alone, so a chip removed out of band never steals it.
+   * Unlike the other {@link #focusInput} callers, the element that holds focus is about
+   * to leave the DOM, so "leave it alone" is not an option — the browser would drop
+   * it to `<body>`. The root borrows a `tabindex="-1"` just-in-time (not a
+   * Tab stop, returned on teardown or reclaimed on restoration). Focus on another
+   * element is left alone, so a chip removed out of band never steals it.
    */
-  #focusAfterLastTag(): void {
-    if (this.hasInputTarget) {
-      this.inputTarget.focus();
+  #focusPastLastTag(tag: HTMLElement): void {
+    if (this.#resolveInput()) {
+      this.#focusInput();
       return;
     }
     const doc = this.element.ownerDocument;
     const active = doc.activeElement;
-    // Anything else still holding focus keeps it; only `<body>`, the root element
-    // and a detached node mean the browser had nowhere to put it.
-    if (active && active !== doc.body && active !== doc.documentElement && active.isConnected) {
-      return;
-    }
+    // Anything else holding focus keeps it; `<body>` and the root element mean that nothing does.
+    const isLost = !active || active === doc.body || active === doc.documentElement;
+    if (!isLost && !tag.contains(active)) return;
     this.#tabindex.lend(this.element);
     this.element.focus();
   }
@@ -840,15 +1035,18 @@ export class MultiSelectController extends Controller<HTMLElement> {
       return true;
     }
     if (selected) {
+      dismissWithin([this.#tagFor(option)]);
+      // A listener of a modal closed there can have put another chip in its place.
+      const tag = this.#tagFor(option);
+      if (tag) this.#dropTag(tag);
       this.#writeSelected(option, false);
-      this.#removeTagFor(option);
     } else {
       // Chips are a display affordance here, not the value model: the selection
       // lives on `aria-selected` and the hidden fields, so a field authored
       // without a chip template still selects. An authored template that cannot
       // be completed is the opposite case — leaving a selection whose chip is
       // missing would be the half-applied state, so that one aborts instead.
-      if (this.hasTagTemplateTarget && !this.#appendTag(option)) return true;
+      if (this.#templates.resolve() && !this.#appendTag(option)) return true;
       this.#writeSelected(option, true);
     }
     this.#refreshRoving();
@@ -893,13 +1091,14 @@ export class MultiSelectController extends Controller<HTMLElement> {
 
   /** Builds one chip from the template for `option`. */
   #appendTag(option: HTMLElement): boolean {
-    if (!this.hasTagsTarget) {
+    const row = this.#tagsRow;
+    if (!row) {
       this.#rows.report('a "tags" target to append the chip to');
       return false;
     }
     const chip = this.#buildTag(option);
     if (!chip) return false;
-    this.tagsTarget.appendChild(chip);
+    row.appendChild(chip);
     return true;
   }
 
@@ -914,7 +1113,8 @@ export class MultiSelectController extends Controller<HTMLElement> {
   #buildTag(option: HTMLElement): HTMLElement | null {
     const text = this.#optionLabel(option);
     const value = this.#optionValue(option);
-    const row = this.#rows.instantiate(this.tagTemplateTarget, { label: text, value });
+    const template = this.#templates.resolve();
+    const row = template && this.#rows.instantiate(template, { label: text, value });
     if (!row) return null;
     row.root.dataset.value = value;
     writeLabel(row.slots.label, text);
@@ -925,27 +1125,47 @@ export class MultiSelectController extends Controller<HTMLElement> {
 
   /** Expands the current template's localized remove-button name. */
   #removeName(label: string, value: string): string | null {
-    if (!this.hasTagTemplateTarget) return null;
-    const template = this.tagTemplateTarget.content
-      .querySelector<HTMLButtonElement>(`button${this.#rows.selector("remove")}`)
+    const template = this.#templates
+      .resolve()
+      ?.content.querySelector<HTMLButtonElement>(`button${this.#rows.selector("remove")}`)
       ?.getAttribute("aria-label")
       ?.trim();
     return template ? fillTemplate(template, { label, value }) : null;
   }
 
-  /** Removes the chip mirroring `option`, if present. */
-  #removeTagFor(option: HTMLElement): void {
+  /** The chip mirroring `option`, if present. */
+  #tagFor(option: HTMLElement): HTMLElement | undefined {
     const value = this.#optionValue(option);
-    const tag = this.#chips.find((candidate) => candidate.dataset.value === value);
-    tag?.remove();
+    return this.#chips.find((candidate) => candidate.dataset.value === value);
   }
 
-  /** Removes chip `index` and deselects its option, re-homing focus. */
+  /** Closes the modals inside a chip nobody pressed, then sends its focus to the input. */
+  #leaveTag(tag: HTMLElement): void {
+    retreatFocus(tag, this.#resolveInput(), { temporary: this.#ownFocus });
+  }
+
+  /** Removes a chip nobody pressed, once focus has left it. */
+  #dropTag(tag: HTMLElement): void {
+    this.#leaveTag(tag);
+    tag.remove();
+  }
+
+  /**
+   * Closes the modals open inside chip `index`, re-homes focus, then removes the chip and
+   * deselects its option.
+   */
   #removeTagAt(index: number, focus: "neighbor" | "input" = "neighbor"): void {
-    const tags = this.#chips;
-    const tag = tags[index];
+    const tag = this.#chips[index];
     if (!tag) return;
-    const afterFocus = focus === "neighbor" && tags.length === 1 && this.hasInputTarget;
+    dismissWithin([tag]);
+    // A listener of a modal closed there can remove chips, this one included.
+    const tags = this.#chips;
+    const at = tags.indexOf(tag);
+    if (at === -1) return;
+    if (focus === "neighbor" && !this.#chipRow.focusBeside(at)) this.#focusPastLastTag(tag);
+    // So can a listener of that focus move.
+    if (!this.#chips.includes(tag)) return;
+    const afterFocus = focus === "neighbor" && tags.length === 1 && this.#resolveInput() !== null;
     const value = tag.dataset.value ?? "";
     // Match by the option's stable value, which falls back to its label when no
     // data-value is present, so a label-keyed chip still finds its option.
@@ -957,12 +1177,7 @@ export class MultiSelectController extends Controller<HTMLElement> {
     this.#refreshRoving();
     const label = option ? this.#optionLabel(option) : value;
     if (!this.#publishSelection(false, label, value, "user", afterFocus)) return;
-
-    if (focus === "input") {
-      this.#focusInput();
-      return;
-    }
-    if (!this.#chipRow.focusAfterRemoval(index)) this.#focusAfterLastTag();
+    if (focus === "input") this.#focusInput();
   }
 
   /**
@@ -976,26 +1191,25 @@ export class MultiSelectController extends Controller<HTMLElement> {
    */
   #setActive(option: HTMLElement | null): void {
     const activeId = option ? ensureId(option, "stimeo-ms-opt") : null;
-    this.#activeOptionId = activeId;
+    this.#active = option && activeId ? { id: activeId, value: this.#optionValue(option) } : null;
     for (const candidate of this.optionTargets) {
       candidate.toggleAttribute("data-active", candidate === option);
     }
     // Virtual focus never triggers the browser's native focus-scrolling, so a
     // scrollable list must follow the active option itself (list-only scroll).
-    if (option && this.hasListTarget) scrollOptionIntoView(this.listTarget, option);
-    if (this.hasInputTarget) this.#activeDescendant.write(this.inputTarget, activeId);
+    const list = this.#lists.current;
+    if (option && list) scrollOptionIntoView(list, option);
+    this.#reflectActiveDescendant(activeId);
   }
 
   /** Repairs only active identity before a key; the fallback waits for the target callback. */
   #reconcileActiveForInteraction(): void {
-    const activeId = this.#activeOptionId;
-    if (activeId === null) return;
+    if (!this.#active) return;
     const resolved = this.#activeOption;
     const active = resolved && !resolved.hidden ? resolved : null;
     const marked = this.optionTargets.filter((candidate) => candidate.hasAttribute("data-active"));
-    // The only caller returns before reaching here when the input is absent.
-    const idref = this.inputTarget.getAttribute("aria-activedescendant");
-    if (!active || marked.length !== 1 || marked[0] !== active || idref !== activeId) {
+    const idref = this.#resolveInput()?.getAttribute("aria-activedescendant");
+    if (!active || marked.length !== 1 || marked[0] !== active || idref !== active.id) {
       this.#setActive(active);
     }
   }
@@ -1005,22 +1219,23 @@ export class MultiSelectController extends Controller<HTMLElement> {
    * the root's state attribute and on the regions declared for that state.
    */
   #reflectEmpty(): void {
-    const empty = this.hasListTarget && !this.#isClosed && this.#visibleOptions.length === 0;
+    const empty =
+      this.#lists.current !== null && !this.#isClosed && this.#visibleOptions.length === 0;
     this.element.toggleAttribute(`data-${this.identifier}-empty`, empty);
     this.#emptyRegion.reflect(this.element, empty);
   }
 
   /**
    * Mirrors the selected values into named hidden inputs under the `fields`
-   * target so the selection submits with a normal form (parity with tags-input).
-   * No-ops without a `fields` target. When the
+   * target so the selection submits with a normal form (parity with tags-input), and
+   * empties an earlier target still held, so the form submits the selection once.
+   * Returns the target whose fields changed. When the
    * `form` value is set, each input gets a matching `form` attribute so the picker
    * can submit with a `<form>` it lives outside of.
    */
-  #syncFields(): boolean {
-    if (!this.hasFieldsTarget) return false;
+  #syncFields(): HTMLElement | null {
     const options = { name: this.nameValue, form: this.formValue };
-    return writeFields(this.fieldsTarget, this.#values, options);
+    return mirrorValues(this.#fieldSets, this.#values, options);
   }
 
   /** Settles the selection before its field, announcement and custom reports. */
@@ -1033,12 +1248,12 @@ export class MultiSelectController extends Controller<HTMLElement> {
   ): boolean {
     const values = this.#values;
     const changed = !this.#sameSelection(this.#selectionValues, values);
-    const fieldChanged = this.#syncFields();
+    const changedFields = this.#syncFields();
     this.#selectionValues = values;
     this.#selectionChips = this.#chipsByValue;
     if (!changed) return true;
     const token = this.#moves.record();
-    if (fieldChanged) commitField(this.fieldsTarget);
+    if (changedFields) commitField(changedFields);
     if (!this.#moves.isLatest(token)) return false;
     this.#announceTransition(selected, label, value, values.length, afterFocus);
     if (!this.#moves.isLatest(token)) return false;
@@ -1092,13 +1307,22 @@ export class MultiSelectController extends Controller<HTMLElement> {
 
   /** Options not hidden by the current filter. */
   get #visibleOptions(): HTMLElement[] {
-    return this.hasListTarget ? this.optionTargets.filter((option) => !option.hidden) : [];
+    return this.#lists.current ? this.optionTargets.filter((option) => !option.hidden) : [];
   }
 
-  /** Current active target resolved by stable id, never a detached node reference. */
+  /**
+   * The current target of the active option, never a detached node reference: the one with its
+   * `id`. A generated `id` stays with its element, where a morph can render another option: that
+   * one names the option only together with its value, which finds the option elsewhere too.
+   */
   get #activeOption(): HTMLElement | null {
-    if (!this.hasListTarget) return null;
-    return this.optionTargets.find((option) => option.id === this.#activeOptionId) ?? null;
+    const active = this.#active;
+    if (!active || !this.#lists.current) return null;
+    const { id, value } = active;
+    const named = this.optionTargets.find((option) => option.id === id);
+    const isValued = (option: HTMLElement) => this.#optionValue(option) === value;
+    if (named && (authoredId(named) || isValued(named))) return named;
+    return this.optionTargets.find((option) => !authoredId(option) && isValued(option)) ?? null;
   }
 
   /** Options currently selected. */
@@ -1120,14 +1344,13 @@ export class MultiSelectController extends Controller<HTMLElement> {
     return Math.max(1, Math.floor(this.#safeMax));
   }
 
-  /** Shows or hides `list` through the lease, so a departed list gets its authored value back. */
-  #showList(list: HTMLElement, open: boolean): void {
-    this.#hidden.write(list, open ? null : "");
-  }
-
-  /** Whether the list is currently hidden. */
+  /**
+   * Whether the list is currently hidden. A `hidden` a morph wrote on it says nothing until
+   * {@link #settle} has answered it.
+   */
   get #isClosed(): boolean {
-    return this.#openList ? this.#openList.hidden !== false : !this.#open;
+    const list = this.#lists.current;
+    return list && !this.#hidden.displaced(list) ? list.hidden !== false : !this.#open;
   }
   /** Current `max` declaration resolved against its numeric contract. */
   get #safeMax(): number {

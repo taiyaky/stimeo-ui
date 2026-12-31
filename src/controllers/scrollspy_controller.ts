@@ -2,7 +2,9 @@ import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { AttributeLease } from "../utils/attribute_lease";
 import { validSelector } from "../utils/declared_value";
+import { DetachGate } from "../utils/detach_gate";
 import { FrameCoalescer } from "../utils/frame_coalescer";
+import { HeldTargets } from "../utils/held_targets";
 import { IntersectionWatcher } from "../utils/intersection_watcher";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
@@ -10,6 +12,7 @@ import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_boun
 import { NumberValueReader } from "../utils/number_value";
 import { prefersReducedMotion } from "../utils/reduced_motion";
 import { resolveScrollContainer, scrollOffset } from "../utils/scroll_source";
+import { TabindexLoan } from "../utils/tabindex_loan";
 import { targetSelector } from "../utils/target_selector";
 
 /**
@@ -77,6 +80,10 @@ const ANCHOR_ATTRIBUTES = ["href", "data-href"];
  * against the whole document and re-resolved once the cached container leaves
  * it, but section elements are looked up only while the observation set is
  * (re)built — swap those alone and nothing tells this controller to look again.
+ *
+ * **A Turbo morph leaves the current location marked, and focus in the section**
+ * `focusSection` moved it to. A `tabindex` the server renders on the section replaces the one
+ * lent for that.
  */
 export class ScrollspyController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -115,8 +122,22 @@ export class ScrollspyController extends Controller<HTMLElement> {
   /** Shared IO plumbing (support guard, active guard, teardown). */
   readonly #watcher = new IntersectionWatcher((entries) => this.#onIntersection(entries));
   /** The active location borrows the link's authored current-state attribute. */
-  readonly #current = new AttributeLease<HTMLElement>("aria-current", this.identifier);
+  readonly #current = new AttributeLease<HTMLElement>("aria-current", this);
+  /** The links, each counted until its departure is delivered. */
+  readonly #links = new HeldTargets(
+    this,
+    "link",
+    () => this.linkTargets,
+    (link) => this.#current.return(link),
+  );
+  /** Makes a section `scrollTo` moved focus into focusable, until the controller leaves. */
+  readonly #sectionTabindex = new TabindexLoan("-1", this.identifier, {
+    preserveFocus: true,
+    acrossMorphs: this,
+  });
   #isConnected = false;
+  /** Tells an in-page move, which keeps the current location, from a real detach. */
+  readonly #gate = new DetachGate();
 
   /**
    * Sections currently tracked, by id. Only the *latest reported* intersection
@@ -162,8 +183,11 @@ export class ScrollspyController extends Controller<HTMLElement> {
   });
 
   override connect(): void {
+    this.#gate.cancel();
+    this.#sectionTabindex.reclaimWithin(document);
     this.#resync.observe(this.element);
     this.#isConnected = true;
+    this.#links.connect();
     this.#observeAnchorAttributes();
     this.#initializeObserver();
   }
@@ -177,8 +201,11 @@ export class ScrollspyController extends Controller<HTMLElement> {
     this.#anchorObserver = null;
     this.#detachScrollListener();
     this.#frames.cancel();
-    this.#activeSectionId = "";
     this.#rootElement = null;
+    this.#gate.disconnected(this, () => {
+      this.#activeSectionId = "";
+      this.#sectionTabindex.returnAll();
+    });
   }
 
   /**
@@ -211,7 +238,7 @@ export class ScrollspyController extends Controller<HTMLElement> {
   }
 
   linkTargetDisconnected(link: HTMLElement): void {
-    if (!this.linkTargets.includes(link)) this.#current.return(link);
+    this.#links.depart(link);
     if (this.#isConnected) this.#scheduleResync();
   }
 
@@ -257,9 +284,8 @@ export class ScrollspyController extends Controller<HTMLElement> {
    * those anchor nothing here.
    */
   readonly #onAnchorMutation = (records: MutationRecord[]): void => {
-    const links = this.linkTargets;
     for (const record of records) {
-      if (!links.includes(record.target as HTMLElement)) continue;
+      if (!this.#links.includes(record.target)) continue;
       this.#scheduleResync();
       return;
     }
@@ -316,13 +342,15 @@ export class ScrollspyController extends Controller<HTMLElement> {
    * starting point on the link). Opt-in through `focusSection`, because moving
    * focus is a decision only the consuming page can make.
    *
-   * `tabindex="-1"` is established only when the section is not already
-   * focusable and is never removed, so an author-owned tabindex is left alone.
+   * `tabindex="-1"` is lent only when the section carries none, so an author-owned
+   * tabindex is left alone. It stays through Turbo morphs, since focus goes with it,
+   * and is returned once the controller has left and focus is elsewhere. A page restored
+   * from the cache has no such focus, so `connect()` returns what one carries.
    * `preventScroll` keeps the focus call from cancelling the smooth scroll
    * started just above.
    */
   #focusSection(section: HTMLElement): void {
-    if (!section.hasAttribute("tabindex")) section.setAttribute("tabindex", "-1");
+    this.#sectionTabindex.lend(section);
     section.focus({ preventScroll: true });
   }
 
@@ -390,7 +418,6 @@ export class ScrollspyController extends Controller<HTMLElement> {
    *   republishes is the one already recorded.
    */
   #initializeObserver(retainStates = false): void {
-    this.#watcher.stop();
     const previousStates = retainStates ? this.#intersectionStates : null;
     const previousRoot = this.#rootElement;
     this.#intersectionStates = new Map();
@@ -410,14 +437,12 @@ export class ScrollspyController extends Controller<HTMLElement> {
     this.#rootElement = this.#queryRootElement();
     this.#syncScrollListener();
 
-    if (this.linkTargets.length === 0) return;
-
     // Negate the numeric value so a valid negative offset becomes a positive margin.
     const margin = this.rootMarginValue || `${-this.#offset}px 0px -80% 0px`;
 
     // Observe each target section mapped by the href anchors.
     const sections: Element[] = [];
-    for (const link of this.linkTargets) {
+    for (const link of this.#links.all) {
       const id = this.#getAnchorId(link);
       if (!id) continue;
       const section = document.getElementById(id);
@@ -543,11 +568,10 @@ export class ScrollspyController extends Controller<HTMLElement> {
     // Every link anchoring the active section is marked, not just the first:
     // a page may render the same table of contents twice (a sidebar and a
     // collapsed mobile menu) and both must show the current location.
-    const activeLinks = this.linkTargets.filter(
-      (link) => this.#getAnchorId(link) === this.#activeSectionId,
-    );
+    const links = this.#links.all;
+    const activeLinks = links.filter((link) => this.#getAnchorId(link) === this.#activeSectionId);
 
-    for (const link of this.linkTargets) {
+    for (const link of links) {
       if (activeLinks.includes(link)) {
         this.#current.write(link, "location");
       } else if (link.getAttribute("aria-current") === "location") {
@@ -571,7 +595,7 @@ export class ScrollspyController extends Controller<HTMLElement> {
    * Empty when no link claims it (a genuinely fresh render).
    */
   #activeIdFromDom(): string {
-    for (const link of this.linkTargets) {
+    for (const link of this.#links.all) {
       if (link.getAttribute("aria-current") !== "location") continue;
       const id = this.#getAnchorId(link);
       if (id) return id;

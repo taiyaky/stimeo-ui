@@ -7,7 +7,9 @@
          the buttons reach the same paths without a keyboard. Focus moving to a button
          inside the editor does not commit, so Cancel really cancels.
       2. Multiline <textarea>: Enter inserts a newline, Ctrl+Enter saves, Escape cancels.
-    submitOnBlur=true also saves on blur for both, when focus leaves the editor. %>
+    submitOnBlur=true also saves on blur for both, when focus leaves the editor.
+    Give each input a stable id for its record, such as dom_id(post, :title), so the
+    controller can recognize the same field across Turbo morphs. %>
 <div class="editable-demo">
   <%# 1. Single-line inline edit. %>
   <div class="editable" data-controller="stimeo--editable"
@@ -24,7 +26,8 @@
     </button>
     <input
       type="text"
-      class="editable__input"
+      id="editable-title"
+      class="demo-input editable__input"
       hidden
       aria-label="<%= t("components.editable.demo.aria_label") %>"
       data-stimeo--editable-target="input"
@@ -63,7 +66,8 @@
         "components.editable.demo.multiline.value"
       ) %></button>
     <textarea
-      class="editable__input editable__input--multiline"
+      id="editable-note"
+      class="demo-input editable__input editable__input--multiline"
       hidden
       rows="3"
       aria-label="<%= t("components.editable.demo.multiline.aria_label") %>"

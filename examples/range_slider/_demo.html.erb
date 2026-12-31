@@ -2,38 +2,55 @@
     stimeo--range-slider handles the two thumbs' (start / end) mutual constraint
     (lower ≤ upper), keyboard / drag operation, and dynamic updates of each thumb's
     aria-valuemin/max/now, and exposes the range as the root CSS variables
-    --stimeo--range-slider-start / --stimeo--range-slider-end (0..1). The thumb
-    and range placement is the Playground's CSS using those variables. %>
-<div
-  class="range-slider"
-  data-controller="stimeo--range-slider"
-  data-stimeo--range-slider-min-value="0"
-  data-stimeo--range-slider-max-value="100"
-  data-stimeo--range-slider-step-value="1"
-  data-stimeo--range-slider-start-value="20"
-  data-stimeo--range-slider-end-value="80">
-  <%# The hidden fields carry the range into the form; both are optional. %>
-  <input type="hidden" name="price_min" data-stimeo--range-slider-target="startField" />
-  <input type="hidden" name="price_max" data-stimeo--range-slider-target="endField" />
-  <div class="range-slider__track" data-stimeo--range-slider-target="track"
-       data-action="pointerdown->stimeo--range-slider#onPointerDown">
-    <div class="range-slider__range" aria-hidden="true"></div>
-    <div class="range-slider__thumb" role="slider" tabindex="0"
-         aria-label="<%= t("components.range_slider.demo.min_label") %>"
-         data-stimeo--range-slider-target="startThumb"
-         data-action="keydown->stimeo--range-slider#onKeydown"></div>
-    <div class="range-slider__thumb" role="slider" tabindex="0"
-         aria-label="<%= t("components.range_slider.demo.max_label") %>"
-         data-stimeo--range-slider-target="endThumb"
-         data-action="keydown->stimeo--range-slider#onKeydown"></div>
+    --stimeo--range-slider-start / --stimeo--range-slider-end (0..1).
+    The demo uses these variables to position the thumbs and the selected range.
+    demos--range-slider and demos--field-readout are controllers of the demos, not part
+    of stimeo-ui. The source of both files is in the JS tab at
+    https://stimeo-labs.com/components/range_slider.
+    Save them as app/javascript/controllers/demos/range_slider_controller.js and
+    app/javascript/controllers/demos/field_readout_controller.js. %>
+<div data-controller="demos--field-readout"
+     data-demos--field-readout-empty-value="<%= t("catalog.readout.empty") %>"
+     data-action="change->demos--field-readout#update
+                  stimeo--range-slider:reconcile->demos--field-readout#update">
+  <div
+    class="range-slider"
+    data-controller="stimeo--range-slider demos--range-slider"
+    data-action="stimeo--range-slider:change->demos--range-slider#showRange
+                 stimeo--range-slider:reconcile->demos--range-slider#showRange"
+    data-stimeo--range-slider-min-value="0"
+    data-stimeo--range-slider-max-value="100"
+    data-stimeo--range-slider-step-value="1"
+    data-stimeo--range-slider-start-value="20"
+    data-stimeo--range-slider-end-value="80">
+    <%# The hidden fields carry the range into the form; both are optional. %>
+    <input type="hidden" name="price_min" value="20"
+           data-stimeo--range-slider-target="startField"
+           data-demos--range-slider-target="start" />
+    <input type="hidden" name="price_max" value="80"
+           data-stimeo--range-slider-target="endField"
+           data-demos--range-slider-target="end" />
+    <div class="range-slider__track" data-stimeo--range-slider-target="track"
+         data-action="pointerdown->stimeo--range-slider#onPointerDown">
+      <div class="range-slider__range" aria-hidden="true"></div>
+      <div class="range-slider__thumb" role="slider" tabindex="0"
+           aria-label="<%= t("components.range_slider.demo.min_label") %>"
+           data-stimeo--range-slider-target="startThumb"
+           data-action="keydown->stimeo--range-slider#onKeydown"></div>
+      <div class="range-slider__thumb" role="slider" tabindex="0"
+           aria-label="<%= t("components.range_slider.demo.max_label") %>"
+           data-stimeo--range-slider-target="endThumb"
+           data-action="keydown->stimeo--range-slider#onKeydown"></div>
+    </div>
+    <output class="range-slider__output" aria-live="polite" data-demos--range-slider-target="output"
+            data-action="turbo:morph-element->demos--range-slider#updateRange">20 – 80</output>
   </div>
-  <output class="range-slider__output" data-range-slider-output aria-live="polite">20 – 80</output>
-</div>
 
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.field") %></span>
-  <span class="demo-readout__value" data-readout
-        data-empty-text="<%= t("catalog.readout.empty") %>">—</span>
-</p>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.field") %></span>
+    <span class="demo-readout__value" data-demos--field-readout-target="output"
+          data-action="turbo:morph-element->demos--field-readout#update">—</span>
+  </p>
+</div>

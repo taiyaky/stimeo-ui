@@ -1,5 +1,9 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, expect, it } from "vitest";
+import { AttributeLease } from "../../src/utils/attribute_lease";
+import { followMorphFocus } from "../../src/utils/morph_focus";
+import { followMorphs } from "../../src/utils/morph_in_progress";
+import { leaseHost } from "./lease_host";
 import { disconnectAndStopApplication } from "./stimulus";
 import { tick } from "./timing";
 
@@ -212,6 +216,15 @@ export async function assertListenersReleased(
 ): Promise<void> {
   const markup = options.markup?.[identifier] ?? defaultMarkup;
   document.body.innerHTML = markup(identifier);
+  // The page's one listener for attribute leases, which comes with the first lease, its one for
+  // the morph under way and its set for the focus through one belong to no controller, so they are
+  // in place before the record starts.
+  new AttributeLease("hidden", leaseHost("stimeo--listener-release")).write(
+    document.createElement("i"),
+    "",
+  );
+  followMorphs();
+  followMorphFocus();
   const ledger = recordListeners();
   const errors: unknown[] = [];
   const application = Application.start(document.documentElement);

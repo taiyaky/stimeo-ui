@@ -4,6 +4,7 @@ import { DirtyFormController } from "../src/controllers/dirty_form_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { recordListeners } from "./helpers/listeners";
+import { reportLeaving, reportRemovals } from "./helpers/removal_reports";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
@@ -163,6 +164,80 @@ describe("DirtyFormController", () => {
     expect(form().hasAttribute("data-dirty")).toBe(false);
   });
 
+  describe("refresh", () => {
+    const action = 'data-action="rows-changed@document->stimeo--dirty-form#refresh"';
+    const notify = (target: Element) =>
+      target.dispatchEvent(new CustomEvent("rows-changed", { bubbles: true }));
+
+    it("reads only its form's ordered values and announces each transition once", async () => {
+      await mountSeveral(`
+        <form data-controller="stimeo--dirty-form" ${action}>
+          <input name="title" value="a"><input name="title" value="b">
+        </form>
+        <form data-controller="stimeo--dirty-form" ${action}><input value="old"></form>`);
+      const first = field();
+      const other = query<HTMLInputElement>("form + form input");
+      const report = vi.fn();
+      form().addEventListener("stimeo--dirty-form:dirty", report);
+      form().append(first);
+      other.value = "new";
+      notify(first);
+      expect(form().getAttribute("data-dirty")).toBe("true");
+      expect(other.form?.hasAttribute("data-dirty")).toBe(false);
+      notify(form());
+      expect(report).toHaveBeenCalledTimes(1);
+      form().prepend(first);
+      notify(other);
+      expect(form().hasAttribute("data-dirty")).toBe(true);
+      notify(first);
+      expect(form().hasAttribute("data-dirty")).toBe(false);
+      expect(report).toHaveBeenCalledTimes(2);
+    });
+
+    for (const phase of ["submit", "turbo:submit-start"]) {
+      it(`re-arms the guard only for a new revision during ${phase}`, async () => {
+        await mount('<input name="title" value="a">', action);
+        setConfirm(false);
+        edit("sent");
+        const token = {};
+        submit();
+        if (phase === "turbo:submit-start") submitStart(token);
+        notify(field());
+        expect(beforeVisit().defaultPrevented).toBe(false);
+        field().value = "later";
+        notify(field());
+        expect(beforeVisit().defaultPrevented).toBe(true);
+        if (phase === "submit") submitStart(token);
+        submitEnd(true, token);
+        expect(beforeVisit().defaultPrevented).toBe(true);
+        field().value = "sent";
+        notify(field());
+        expect(form().hasAttribute("data-dirty")).toBe(false);
+      });
+    }
+
+    it("leaves reconciliation to the morph while the submitted revision is pending", async () => {
+      await mount('<input name="title" value="a">', action);
+      setConfirm(false);
+      edit("sent");
+      submitStart();
+      field().dispatchEvent(
+        new CustomEvent("turbo:before-morph-element", {
+          bubbles: true,
+          detail: { newElement: field().cloneNode(true) },
+        }),
+      );
+      field().value = "being redrawn";
+      notify(field());
+      expect(beforeVisit().defaultPrevented).toBe(false);
+      field().value = "sent";
+      await tick();
+      field().value = "later";
+      notify(field());
+      expect(beforeVisit().defaultPrevented).toBe(true);
+    });
+  });
+
   it("markClean re-baselines and clears the dirty state", async () => {
     await mount('<input name="title" value="a">');
     edit("b");
@@ -190,6 +265,46 @@ describe("DirtyFormController", () => {
     expect(beforeVisit().defaultPrevented).toBe(false);
     expect(confirmMock).not.toHaveBeenCalled();
     expect(guard).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, boolean, () => void]>([
+    [
+      "stays suppressed as a field the user is in is taken out",
+      false,
+      () => {
+        reportRemovals();
+        query("p").remove();
+      },
+    ],
+    ["is back once the user leaves a field", true, () => reportLeaving(field(), null)],
+  ])("with a submit in flight, the guard %s", async (_, guards, act) => {
+    setConfirm(false);
+    await mount('<p><input name="title" value="a"></p>');
+    field().focus();
+    edit("b");
+    submit();
+    submitStart();
+    await tick();
+    expect(beforeVisit().defaultPrevented).toBe(false);
+
+    act();
+    await tick();
+
+    expect(beforeVisit().defaultPrevented).toBe(guards);
+  });
+
+  it("suppresses the guard for a script that takes the user out of the field and submits", async () => {
+    setConfirm(false);
+    await mount('<input name="title" value="a">');
+    field().focus();
+    edit("b");
+
+    reportLeaving(field(), null);
+    submit();
+    submitStart();
+    await tick();
+
+    expect(beforeVisit().defaultPrevented).toBe(false);
   });
 
   it("clears dirty after a successful submit", async () => {
@@ -1170,6 +1285,28 @@ describe("DirtyFormController", () => {
     edit("changed again");
     field().dispatchEvent(new Event("change", { bubbles: true }));
     expect(form().hasAttribute("data-dirty")).toBe(false);
+  });
+
+  it("stops watching what comes into the form and goes on disconnect", async () => {
+    const observe = vi.spyOn(MutationObserver.prototype, "observe");
+    const release = vi.spyOn(MutationObserver.prototype, "disconnect");
+    try {
+      await mount('<input name="title" value="a">');
+      // Stimulus watches attributes as well, whatever it watches.
+      const watchers = observe.mock.calls.flatMap(([, options], index) =>
+        options?.childList && !options.attributes ? [observe.mock.contexts[index]] : [],
+      );
+      expect(watchers).toHaveLength(1);
+      const before = release.mock.calls.length;
+
+      form().remove();
+      await tick();
+
+      expect(release.mock.contexts.slice(before)).toContain(watchers[0]);
+    } finally {
+      observe.mockRestore();
+      release.mockRestore();
+    }
   });
 
   it("has no a11y violations", async () => {

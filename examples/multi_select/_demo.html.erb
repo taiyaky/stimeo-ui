@@ -1,88 +1,100 @@
 <%# Typing filters the options. The input retains focus while aria-activedescendant
     identifies the active option. Each selected option has aria-selected="true"
-    and a removable chip. The shared announcer receives selection and removal messages. %>
+    and a removable chip. The shared announcer receives selection and removal messages.
+    demos--field-readout is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/multi_select.
+    Save it as app/javascript/controllers/demos/field_readout_controller.js. %>
 <% announce_selected = t("components.multi_select.demo.announce_selected") %>
 <% announce_removed = t("components.multi_select.demo.announce_removed") %>
 <% remove_label = t("components.multi_select.demo.remove_label") %>
-<div
-  class="multi-select"
-  data-controller="stimeo--multi-select"
-  data-stimeo--multi-select-announce-text-value="<%= announce_selected %>"
-  data-stimeo--multi-select-announce-removed-text-value="<%= announce_removed %>">
-  <%# The container the selected values are generated into as hidden inputs;
-      it is optional. %>
-  <div data-stimeo--multi-select-target="fields"></div>
+<div data-controller="demos--field-readout"
+     data-demos--field-readout-empty-value="<%= t("catalog.readout.empty") %>"
+     data-action="change->demos--field-readout#update
+                  stimeo--multi-select:reconcile->demos--field-readout#update">
+  <div
+    class="multi-select"
+    data-controller="stimeo--multi-select"
+    data-stimeo--multi-select-announce-text-value="<%= announce_selected %>"
+    data-stimeo--multi-select-announce-removed-text-value="<%= announce_removed %>">
+    <%# The container the selected values are generated into as hidden inputs;
+        it is optional. %>
+    <div data-stimeo--multi-select-target="fields"></div>
 
-  <span id="multi-select-label" class="multi-select__label">
-    <%= t("components.multi_select.demo.label") %>
-  </span>
+    <span id="multi-select-label" class="multi-select__label">
+      <%= t("components.multi_select.demo.label") %>
+    </span>
 
-  <ul
-    class="multi-select__tags"
-    aria-label="<%= t("components.multi_select.demo.selected_label") %>"
-    data-stimeo--multi-select-target="tags"></ul>
+    <ul
+      class="multi-select__tags"
+      aria-label="<%= t("components.multi_select.demo.selected_label") %>"
+      data-stimeo--multi-select-target="tags"></ul>
 
-  <input
-    type="text"
-    class="multi-select__input"
-    role="combobox"
-    aria-expanded="false"
-    aria-autocomplete="list"
-    aria-controls="multi-select-list"
-    aria-labelledby="multi-select-label"
-    placeholder="<%= t("components.multi_select.demo.placeholder") %>"
-    data-stimeo--multi-select-target="input"
-    data-action="input->stimeo--multi-select#filter
-                 keydown->stimeo--multi-select#onKeydown
-                 focus->stimeo--multi-select#open" />
+    <%# The input's id lets a Turbo morph tell that this is still the same field, so an open
+        list and a query being typed stay. %>
+    <input
+      type="text"
+      id="multi-select-input"
+      class="multi-select__input"
+      role="combobox"
+      aria-expanded="false"
+      aria-autocomplete="list"
+      aria-controls="multi-select-list"
+      aria-labelledby="multi-select-label"
+      autocomplete="off"
+      placeholder="<%= t("components.multi_select.demo.placeholder") %>"
+      data-stimeo--multi-select-target="input"
+      data-action="input->stimeo--multi-select#filter
+                   keydown->stimeo--multi-select#onKeydown
+                   focus->stimeo--multi-select#open" />
 
-  <ul
-    id="multi-select-list"
-    class="multi-select__list"
-    role="listbox"
-    aria-multiselectable="true"
-    aria-label="<%= t("components.multi_select.demo.options_label") %>"
-    hidden
-    data-stimeo--multi-select-target="list">
-    <% %w[apple banana cherry grape orange melon].each_with_index do |fruit, index| %>
-      <li
-        id="multi-select-opt-<%= index %>"
-        class="multi-select__option"
-        role="option"
-        aria-selected="false"
-        data-value="<%= fruit %>"
-        data-stimeo--multi-select-target="option"
-        data-action="click->stimeo--multi-select#toggleOption">
-        <%= t("components.multi_select.demo.options.#{fruit}") %>
+    <ul
+      id="multi-select-list"
+      class="multi-select__list"
+      role="listbox"
+      aria-multiselectable="true"
+      aria-label="<%= t("components.multi_select.demo.options_label") %>"
+      hidden
+      data-stimeo--multi-select-target="list">
+      <% %w[apple banana cherry grape orange melon].each_with_index do |fruit, index| %>
+        <li
+          id="multi-select-opt-<%= index %>"
+          class="multi-select__option"
+          role="option"
+          aria-selected="false"
+          data-value="<%= fruit %>"
+          data-stimeo--multi-select-target="option"
+          data-action="click->stimeo--multi-select#toggleOption">
+          <%= t("components.multi_select.demo.options.#{fruit}") %>
+        </li>
+      <% end %>
+    </ul>
+
+    <%# The no-match message. It is a sibling of the listbox, whose children are all
+        options, and the library owns its hidden: it stands only while the open list
+        has nothing left to offer. %>
+    <p class="multi-select__empty" data-stimeo--multi-select-target="empty" hidden>
+      <%= t("components.multi_select.demo.empty") %>
+    </p>
+
+    <template data-stimeo--multi-select-target="tagTemplate">
+      <li class="multi-select__tag" data-stimeo--multi-select-target="tag">
+        <span data-stimeo--multi-select-target="label"></span>
+        <%# The tags container handles clicks on each chip's remove button. %>
+        <button
+          type="button"
+          class="multi-select__remove"
+          tabindex="-1"
+          aria-label="<%= remove_label %>"
+          data-stimeo--multi-select-target="remove">×</button>
       </li>
-    <% end %>
-  </ul>
+    </template>
+  </div>
 
-  <%# The no-match message. It is a sibling of the listbox, whose children are all
-      options, and the library owns its hidden: it stands only while the open list
-      has nothing left to offer. %>
-  <p class="multi-select__empty" data-stimeo--multi-select-target="empty" hidden>
-    <%= t("components.multi_select.demo.empty") %>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.field") %></span>
+    <span class="demo-readout__value" data-demos--field-readout-target="output"
+          data-action="turbo:morph-element->demos--field-readout#update">—</span>
   </p>
-
-  <template data-stimeo--multi-select-target="tagTemplate">
-    <li class="multi-select__tag" data-stimeo--multi-select-target="tag">
-      <span data-stimeo--multi-select-target="label"></span>
-      <%# The tags container handles clicks on each chip's remove button. %>
-      <button
-        type="button"
-        class="multi-select__remove"
-        tabindex="-1"
-        aria-label="<%= remove_label %>"
-        data-stimeo--multi-select-target="remove">×</button>
-    </li>
-  </template>
 </div>
-
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.field") %></span>
-  <span class="demo-readout__value" data-readout
-        data-empty-text="<%= t("catalog.readout.empty") %>">—</span>
-</p>

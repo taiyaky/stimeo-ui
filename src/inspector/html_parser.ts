@@ -77,6 +77,16 @@ export interface SyntheticElement {
   readonly opaque: boolean;
 }
 
+/** An ERB output tag, and what it may add to the page that the tree does not show. */
+export interface UnreadOutput {
+  /** Absolute source offset where the tag begins. */
+  readonly start: number;
+  /** Whether it may render elements, where it stands in an element's content. */
+  readonly elements: boolean;
+  /** Whether it may write an attribute with a value, where it stands in a start tag. */
+  readonly attributes: boolean;
+}
+
 /** An element node in the lenient tree. */
 export interface ElementNode {
   /** Lowercased tag name; the synthetic root uses `#root`. */
@@ -109,6 +119,17 @@ export interface ElementNode {
    * around it proves nothing.
    */
   readonly opaque: boolean;
+  /**
+   * Whether ERB in this element's own content may render elements the tree has no
+   * node for. Output inside a child marks the child alone.
+   */
+  hasUnreadContent: boolean;
+  /**
+   * Whether ERB among this start tag's attributes may add one with a value that
+   * {@link attrs} does not list. Output inside an attribute's value is that value's
+   * concern.
+   */
+  readonly hasUnreadAttributes: boolean;
 }
 
 /** Elements that never have children and so are never pushed onto the stack. */
@@ -167,12 +188,16 @@ export class PositionIndex {
  *   start tag's attribute list, or inside raw-text content.
  * @param maskedRanges - Source ranges occupied by ERB tags. Within an unquoted
  *   value, a blanked tag belongs to the value even when it touches a delimiter.
+ * @param unread - The ERB output tags, ordered by `start`. Each marks the element whose
+ *   content or attributes it may add to, and nothing where it renders no element: a
+ *   comment, raw text.
  * @returns The synthetic `#root` node whose children are the top-level elements.
  */
 export function parseHtml(
   source: string,
   synthetics: readonly SyntheticElement[] = [],
   maskedRanges: readonly (readonly [number, number])[] = [],
+  unread: readonly UnreadOutput[] = [],
 ): ElementNode {
   const maskedEnds = new Map(maskedRanges);
   const pos = new PositionIndex(source);
@@ -191,6 +216,8 @@ export function parseHtml(
     column: 1,
     origin: "markup",
     opaque: false,
+    hasUnreadContent: false,
+    hasUnreadAttributes: false,
   };
   const stack: ElementNode[] = [root];
   let i = 0;
@@ -199,6 +226,8 @@ export function parseHtml(
 
   /** Index of the next unconsumed synthetic. */
   let pending = 0;
+  /** Index of the next unconsumed entry of `unread`. */
+  let pendingUnread = 0;
   /** Where each spliced-in container closes, so the stack unwinds on time. */
   const closesAt = new Map<ElementNode, number>();
 
@@ -206,8 +235,16 @@ export function parseHtml(
    * Consumes every synthetic that begins at or before `offset`, splicing it
    * into the tree when `splice` is set and discarding it otherwise (the
    * offsets the parser skips over wholesale have no place to put a node).
+   * Unread output is consumed alongside: it marks the open element when `splice`
+   * is set, and nothing otherwise.
    */
   const takeSynthetics = (offset: number, splice: boolean): void => {
+    while (pendingUnread < unread.length) {
+      const output = unread[pendingUnread] as UnreadOutput;
+      if (output.start > offset) break;
+      pendingUnread++;
+      if (splice && output.elements) top().hasUnreadContent = true;
+    }
     while (pending < synthetics.length) {
       const synthetic = synthetics[pending] as SyntheticElement;
       if (synthetic.start > offset) return;
@@ -224,6 +261,8 @@ export function parseHtml(
         sourceLength: synthetic.sourceLength,
         origin: "erb",
         opaque: synthetic.opaque,
+        hasUnreadContent: false,
+        hasUnreadAttributes: false,
       };
       top().children.push(node);
       if (synthetic.container) {
@@ -310,6 +349,8 @@ export function parseHtml(
     }
     const lowerTag = tagName.toLowerCase();
     const attrs: ParsedAttr[] = [];
+    /** `[start, end)` of each attribute value in this tag. */
+    const values: Array<readonly [number, number]> = [];
 
     // Parse attributes until the tag closes.
     let selfClosing = false;
@@ -361,6 +402,7 @@ export function parseHtml(
           valueStart = valStart;
           valueEnd = k;
         }
+        values.push([valueStart, valueEnd]);
         j = k;
       }
 
@@ -377,6 +419,9 @@ export function parseHtml(
       }
     }
 
+    // Output among the attributes belongs to this tag unless a value holds it.
+    const inValue = (offset: number): boolean =>
+      values.some(([start, end]) => start <= offset && offset < end);
     const startPos = pos.at(tagStart);
     const node: ElementNode = {
       tag: lowerTag,
@@ -387,6 +432,10 @@ export function parseHtml(
       column: startPos.column,
       origin: "markup",
       opaque: false,
+      hasUnreadContent: false,
+      hasUnreadAttributes: unread.some(
+        ({ start, attributes }) => attributes && start > tagStart && start < j && !inValue(start),
+      ),
     };
     top().children.push(node);
 

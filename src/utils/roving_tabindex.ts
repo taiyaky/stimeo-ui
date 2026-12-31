@@ -1,3 +1,10 @@
+import {
+  canTakeFocus,
+  deepActiveElement,
+  innermostAround,
+  isRenderedForFocus,
+} from "./focus_candidate";
+
 /**
  * Low-level roving-tabindex primitive shared by composite-widget controllers.
  *
@@ -15,6 +22,11 @@
  * {@link RovingTabindex.setActive} with an index it computed itself (optionally
  * via the pure {@link rovingMove} helper).
  *
+ * The one position it settles itself is the first: a component can connect around the user, whose
+ * focus a morph carried into its new element without a word to it. The item with that focus is
+ * the stop in place of the one the controller asks for, until a call that asks for another or
+ * finds the focus somewhere else. `Tab` would otherwise go on to a second item of the same widget.
+ *
  * @remarks
  * Items are read lazily through a getter so a controller can add or remove
  * targets (Stimulus re-scans the DOM) without re-wiring this helper. A caller
@@ -27,6 +39,11 @@ export class RovingTabindex {
   readonly #getItems: () => HTMLElement[];
   /** Writes the policy owner's tabindex, or the primitive's default property value. */
   readonly #write: (item: HTMLElement, tabindex: 0 | -1) => void;
+  /**
+   * The item first asked for and the one with the focus then, which stands in for it; `null`
+   * once that is over, `undefined` until the first call.
+   */
+  #start: readonly [asked: HTMLElement, focused: HTMLElement | undefined] | null | undefined;
 
   /**
    * @param getItems - Reads the live item order for operations without a snapshot.
@@ -53,6 +70,9 @@ export class RovingTabindex {
    * (e.g. `-1`) leaves all items at `-1`, which a controller can use to express
    * "nothing is currently tabbable".
    *
+   * Without `focus`, the item the user was on when the first one was asked for is made tabbable
+   * instead, as the class describes.
+   *
    * @param index - Position of the item to make tabbable.
    * @param options - Pass `{ focus: true }` to also move DOM focus to that item,
    *   and `items` to reuse an event-scoped collection snapshot.
@@ -63,11 +83,30 @@ export class RovingTabindex {
   ): void {
     const { focus = false } = options;
     const items = options.items ?? this.#getItems();
-    items.forEach((item, i) => {
-      this.#write(item, i === index ? 0 : -1);
-    });
-    if (focus) items[index]?.focus();
+    const asked = items[index];
+    if (!asked || focus) this.#start = null;
+    const active = (asked && this.#focusedStart(items, asked)) ?? asked;
+    for (const item of items) this.#write(item, item === active ? 0 : -1);
+    if (focus) asked?.focus();
   }
+
+  /** The item that stands in for `asked`, as it has had the focus all along, if one does. */
+  #focusedStart(items: readonly HTMLElement[], asked: HTMLElement): HTMLElement | undefined {
+    if (this.#start === null) return undefined;
+    const focused = focusedItem(items);
+    const start = this.#start ?? [asked, focused];
+    this.#start = focused && focused === start[1] && start.includes(asked) ? start : null;
+    return this.#start?.[1];
+  }
+}
+
+/**
+ * The one of `items` that has focus, itself or on something in it, and can keep it. An engine can
+ * go on naming an item that was just hidden or disabled as the active one; that is none.
+ */
+export function focusedItem(items: readonly HTMLElement[]): HTMLElement | undefined {
+  const item = innermostAround(items, deepActiveElement(document));
+  return item && canTakeFocus(item) && isRenderedForFocus(item) ? item : undefined;
 }
 
 /** Edge behavior for {@link rovingMove}: cycle past the ends, or stop at them. */

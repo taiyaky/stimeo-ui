@@ -1,6 +1,8 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
 import { toFiniteNumber } from "../utils/coerce";
+import { isHandedOver } from "../utils/element_morphs";
+import { ItemFocus } from "../utils/item_focus";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -51,13 +53,16 @@ import { NumberValueReader } from "../utils/number_value";
  *   where it was reports nothing, even when another step now stands there — a
  *   step added before the current one, or the current step removed while
  *   another follows it — and only redraws `data-state`/`aria-current`;
- *   connecting reports nothing.
+ *   connecting reports nothing, except a position that a morph changed as it
+ *   moved the stepper.
  * - An `index` outside the step range, fractional, or not a number at all is
  *   clamped for display only. The Value keeps what the page declared, so the
  *   declared step comes back once enough steps are present; a move the user makes
  *   is the one path that writes it.
  * - Each move re-derives `data-state`/`aria-current` and dispatches
  *   `stimeo--stepper:change`.
+ * - A Turbo morph preserves the current step if the server repeats its `index` declaration and
+ *   the element retains an authored `id` or `data-value`. All present keys must match.
  */
 export class StepperController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -83,10 +88,14 @@ export class StepperController extends Controller<HTMLElement> {
    * Collapses the Value and target callbacks of one mutation into one pass, and
    * refuses the ones Stimulus delivers before `connect()`, which renders itself.
    */
-  readonly #repaint = new MorphRenderWatcher(() => this.#reconcileStep());
+  readonly #repaint = new MorphRenderWatcher(() => this.#reconcileStep(), { acrossMoves: true });
+  /** Where the focus goes from a step that a morph takes. */
+  readonly #stepFocus = new ItemFocus(() => this.stepTargets);
   /** The current-step attribute belongs to each step's first navigation button. */
-  readonly #current = new AttributeLease<HTMLElement>("aria-current", this.identifier);
+  readonly #current = new AttributeLease<HTMLElement>("aria-current", this);
   readonly #buttons = new Map<HTMLElement, HTMLElement>();
+  /** The Value the user moves, given back only with the identifier: a cached page restores it. */
+  readonly #index = new AttributeLease(`data-${this.identifier}-index-value`, this);
 
   /**
    * The position shown current last, which the next move is measured from, or
@@ -95,9 +104,17 @@ export class StepperController extends Controller<HTMLElement> {
    */
   #shown: number | null = null;
 
-  /** Renders the initial state from `index`, clamped into the step range. */
+  /**
+   * Renders the initial state from `index`, clamped into the step range. As a morph moves the
+   * stepper, that is left to the pass it resumes.
+   */
   override connect(): void {
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    this.#stepFocus.observe(this.element);
+    // A page from the cache comes with the Value moved, which this instance answers for from now on.
+    this.#index.adopt(this.element, { ifChanged: true });
+    if (isResuming) return;
     this.#shown = this.#currentStep;
     this.#render();
   }
@@ -105,6 +122,8 @@ export class StepperController extends Controller<HTMLElement> {
   /** Drops a pending pass, so nothing renders or reports for a stepper that left. */
   override disconnect(): void {
     this.#repaint.disconnect();
+    this.#stepFocus.disconnect();
+    if (!this.scope.containsElement(this.element)) this.#index.returnAll();
   }
 
   /** Re-renders when Turbo Morph or application code changes `index` at runtime. */
@@ -117,10 +136,13 @@ export class StepperController extends Controller<HTMLElement> {
     this.#repaint.schedule();
   }
 
-  /** Re-derives every step's state for a step removed at runtime. */
+  /**
+   * Re-derives every step's state for a step removed at runtime. One that went over to another
+   * stepper shows that one's state by now.
+   */
   stepTargetDisconnected(step: HTMLElement): void {
     if (!this.stepTargets.includes(step)) {
-      step.removeAttribute("data-state");
+      if (!isHandedOver(this, step)) step.removeAttribute("data-state");
       const button = this.#buttons.get(step);
       if (button) this.#current.return(button);
       this.#buttons.delete(step);
@@ -153,6 +175,8 @@ export class StepperController extends Controller<HTMLElement> {
    * Moves the current step to `target` when allowed: in range, not a no-op, and
    * — under `linear` — not skipping more than one step ahead. Re-renders and
    * dispatches `change`.
+   *
+   * @stimeoRuntimeOnly `linear` decides whether this one move is allowed.
    */
   #moveTo(target: number): void {
     const total = this.stepTargets.length;
@@ -162,7 +186,7 @@ export class StepperController extends Controller<HTMLElement> {
     if (this.linearValue && target > current + 1) return;
 
     const previous = this.#shown ?? current;
-    this.indexValue = target;
+    this.#index.write(this.element, String(target));
     // Settled before the report, so the pass the Value write starts finds the step
     // already shown, and a listener that moves on is measured from this step.
     this.#shown = target;

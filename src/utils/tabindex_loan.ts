@@ -1,5 +1,11 @@
 import { setAttributeIfChanged } from "./attribute_write";
-import { deepActiveElement } from "./focus_candidate";
+import {
+  type ElementMorph,
+  followElementMorphs,
+  isConnected,
+  type LeaseHost,
+} from "./element_morphs";
+import { deepActiveElement, type TabStopElement } from "./focus_candidate";
 import { queryOpenDescendants } from "./query_open_descendants";
 import { sharedRegistry } from "./shared_registry";
 
@@ -11,16 +17,58 @@ interface LoanHold {
   readonly value: string;
   /** Whether it hands back the value of the hold beneath it; otherwise no `tabindex`. */
   linked: boolean;
+  /** The controller whose connection the loan is in use for, where it named one. */
+  host?: LeaseHost | undefined;
 }
 
 /** The loans on each element, bottom first, and every loan's record name. */
 interface TabindexLoanRegistry {
-  readonly stacks: WeakMap<HTMLElement, LoanHold[]>;
+  readonly stacks: WeakMap<TabStopElement, LoanHold[]>;
   readonly names: Set<string>;
 }
 
+/** Names the registry, and its answers to the document's morphs, by the version of its shape. */
+const REGISTRY = "stimeo-ui.tabindex-loan.registry.v1";
+
+/** The loans on each element and the record names, one per page. */
+const registry = sharedRegistry(
+  REGISTRY,
+  (): TabindexLoanRegistry => ({ stacks: new WeakMap(), names: new Set() }),
+);
+
+/** Whether a loan of the owner's may take `hold` over: no loan has it, or its controller left. */
+function isUnclaimed({ loan, host }: LoanHold): boolean {
+  return loan === null || (host !== undefined && !isConnected(host));
+}
+
+/**
+ * Keeps a loan in use on an element a morph renders without a `tabindex` of the author's: taking
+ * it off would drop the focus it carries. A `tabindex` the server renders is the author's from
+ * then on, so it ends the loans.
+ */
+function beginMorph(element: Element, rendered: Element): ElementMorph | undefined {
+  const stack = registry.stacks.get(element as TabStopElement);
+  if (!stack?.length) return undefined;
+  const isLent = (from: Element) => [...registry.names].some((record) => from.hasAttribute(record));
+  const current = element.getAttribute("tabindex");
+  const isKept =
+    stack.some((hold) => hold.value === current && !isUnclaimed(hold)) &&
+    (!rendered.hasAttribute("tabindex") || isLent(rendered));
+  return {
+    keeps: isKept ? ["tabindex", ...stack.map(({ record }) => record)] : [],
+    settle: (from) => {
+      if (from.hasAttribute("tabindex") && !isLent(from)) stack.length = 0;
+    },
+  };
+}
+
+/** Brings the document's Turbo morphs to the stacks, once per page. */
+function followMorphs(): void {
+  followElementMorphs(REGISTRY, beginMorph);
+}
+
 /** Focus can be retargeted to a shadow host rather than exposed on the document. */
-function holdsFocus(element: HTMLElement): boolean {
+function holdsFocus(element: TabStopElement): boolean {
   return element.matches(":focus") || deepActiveElement(element.ownerDocument) === element;
 }
 
@@ -67,6 +115,12 @@ function holdsFocus(element: HTMLElement): boolean {
  * live loan before Turbo caches the page: `turbo:before-cache` also fires on pages
  * that stay, and the loan is still in use there.
  *
+ * **A Turbo morph leaves a loan in use alone**, `tabindex` and record, while the server renders
+ * no `tabindex`: the element may hold focus, which goes with the attribute. One the server comes
+ * to render is the author's, and ends every loan of the element. A loan is in use until it is
+ * returned, or, where it names its controller (`acrossMorphs`), until that controller disconnects:
+ * the next morph then takes the `tabindex` off, and the owner's next loan may take its place.
+ *
  * The registry is keyed by element, so a controller borrowing on a single
  * element (`this.element`) and one borrowing across a changing set of targets
  * use the same API — the single-element case is a set of one. It holds no
@@ -94,15 +148,11 @@ function holdsFocus(element: HTMLElement): boolean {
  * }
  * ```
  */
-export class TabindexLoan<T extends HTMLElement = HTMLElement> {
-  /** The loans on each element and the record names, one per page. */
-  static readonly #registry = sharedRegistry(
-    "stimeo-ui.tabindex-loan.registry.v1",
-    (): TabindexLoanRegistry => ({ stacks: new WeakMap(), names: new Set() }),
-  );
+export class TabindexLoan<T extends TabStopElement = HTMLElement> {
   readonly #value: string;
   readonly #record: string;
   readonly #preserveFocus: boolean;
+  readonly #host: LeaseHost | undefined;
   readonly #lent = new Set<T>();
 
   /**
@@ -110,13 +160,23 @@ export class TabindexLoan<T extends HTMLElement = HTMLElement> {
    *   not a Tab stop; `"0"` is a real Tab stop, which a scroll region with no
    *   focusable content of its own needs.
    * @param owner - Names the record on the element; the controller's identifier.
-   * @param options - `preserveFocus`: keep a shown loan while its element holds focus.
+   * @param options - `preserveFocus`: keep a shown loan while its element holds focus;
+   *   `acrossMorphs`: the controller the loan is in use for, which a controller names when it can
+   *   disconnect without returning the loan.
    */
-  constructor(value: string, owner: string, options: { readonly preserveFocus?: boolean } = {}) {
+  constructor(
+    value: string,
+    owner: string,
+    options: {
+      readonly preserveFocus?: boolean;
+      readonly acrossMorphs?: LeaseHost | undefined;
+    } = {},
+  ) {
     this.#value = value;
     this.#record = `data-${owner}-tabindex-loan`;
     this.#preserveFocus = options.preserveFocus === true;
-    TabindexLoan.#registry.names.add(this.#record);
+    this.#host = options.acrossMorphs;
+    registry.names.add(this.#record);
   }
 
   /**
@@ -128,17 +188,20 @@ export class TabindexLoan<T extends HTMLElement = HTMLElement> {
   lend(element: T, options: { readonly onlyIfUnfocusable?: boolean } = {}): void {
     const stack = this.#stack(element);
     const current = element.getAttribute("tabindex");
-    const held =
-      stack.find((hold) => hold.loan === this) ??
-      stack.find(
-        (hold) => hold.loan === null && hold.record === this.#record && hold.value === this.#value,
-      );
+    const held = this.#take(stack);
     const linked = stack.at(-1)?.value === current;
     if (!held && options.onlyIfUnfocusable && (current !== null || element.tabIndex >= 0)) return;
     if (!held && current !== null && !linked) return;
     this.#lent.add(element);
-    if (held) held.loan = this;
-    else stack.push({ loan: this, record: this.#record, value: this.#value, linked });
+    if (!held) {
+      stack.push({
+        loan: this,
+        record: this.#record,
+        value: this.#value,
+        linked,
+        host: this.#host,
+      });
+    }
     this.#mark(element, stack);
     if (current === null || (!held && current !== this.#value)) {
       element.setAttribute("tabindex", this.#value);
@@ -148,14 +211,9 @@ export class TabindexLoan<T extends HTMLElement = HTMLElement> {
   /** Returns one live or restored loan, retaining a focus-protected hold for a later return. */
   return(element: T): boolean {
     const stack = this.#stack(element);
-    const hold =
-      stack.find((held) => held.loan === this) ??
-      stack.find(
-        (held) => held.loan === null && held.record === this.#record && held.value === this.#value,
-      );
+    const hold = this.#take(stack);
     if (!hold) return false;
     if (!this.#release(element, stack, hold, this.#preserveFocus)) {
-      hold.loan = this;
       this.#lent.add(element);
       return false;
     }
@@ -172,33 +230,47 @@ export class TabindexLoan<T extends HTMLElement = HTMLElement> {
    * Gives back a loan its owner recorded on a restored copy that no loan has taken over, unless
    * the record holds another value or the element holds focus.
    */
-  reclaim(element: HTMLElement): void {
+  reclaim(element: TabStopElement): void {
     if (element.getAttribute(this.#record) !== this.#value) return;
     const stack = this.#stack(element);
-    const hold = stack.find((held) => held.loan === null && held.record === this.#record);
+    const hold = stack.find((held) => isUnclaimed(held) && held.record === this.#record);
     if (hold && !holdsFocus(element)) this.#release(element, stack, hold);
   }
 
   /** Gives back, as {@link reclaim} does, every loan of its owner recorded inside `root`. */
   reclaimWithin(root: ParentNode): void {
-    for (const element of queryOpenDescendants<HTMLElement>(root, `[${this.#record}]`)) {
+    for (const element of queryOpenDescendants<TabStopElement>(root, `[${this.#record}]`)) {
       this.reclaim(element);
     }
   }
 
+  /** Its hold in `stack`, taking over an unclaimed one of its owner that lends the same value. */
+  #take(stack: readonly LoanHold[]): LoanHold | undefined {
+    const hold =
+      stack.find((held) => held.loan === this) ??
+      stack.find(
+        (held) => isUnclaimed(held) && held.record === this.#record && held.value === this.#value,
+      );
+    if (hold) {
+      hold.loan = this;
+      hold.host = this.#host;
+    }
+    return hold;
+  }
+
   /** The element's loans, read from its records the first time. */
-  #stack(element: HTMLElement): LoanHold[] {
-    const stacks = TabindexLoan.#registry.stacks;
-    const stack = stacks.get(element) ?? this.#seed(element);
-    stacks.set(element, stack);
+  #stack(element: TabStopElement): LoanHold[] {
+    followMorphs();
+    const stack = registry.stacks.get(element) ?? this.#seed(element);
+    registry.stacks.set(element, stack);
     return stack;
   }
 
   /** The loans a copy's records describe, those of the value it carries on top. */
-  #seed(element: HTMLElement): LoanHold[] {
+  #seed(element: TabStopElement): LoanHold[] {
     const current = element.getAttribute("tabindex");
     const holds: LoanHold[] = [];
-    for (const record of TabindexLoan.#registry.names) {
+    for (const record of registry.names) {
       const value = element.getAttribute(record);
       if (value !== null) holds.push({ loan: null, record, value, linked: true });
     }
@@ -209,7 +281,7 @@ export class TabindexLoan<T extends HTMLElement = HTMLElement> {
 
   /** Takes `hold` off, handing the value it shows to the loan beneath. */
   #release(
-    element: HTMLElement,
+    element: TabStopElement,
     stack: LoanHold[],
     hold: LoanHold,
     preserveFocus = false,
@@ -231,7 +303,7 @@ export class TabindexLoan<T extends HTMLElement = HTMLElement> {
   }
 
   /** Leaves each owner's record of the value its topmost loan lends. */
-  #mark(element: HTMLElement, stack: readonly LoanHold[]): void {
+  #mark(element: TabStopElement, stack: readonly LoanHold[]): void {
     const records = new Map<string, string | null>([[this.#record, null]]);
     for (const hold of stack) records.set(hold.record, hold.value);
     for (const [name, recorded] of records) {

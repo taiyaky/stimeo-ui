@@ -1,9 +1,11 @@
 import { Controller } from "@hotwired/stimulus";
-import { setAttributeIfChanged } from "../utils/attribute_write";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
 import { LayoutObserver } from "../utils/layout_observer";
-import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { StylePropertyLease } from "../utils/style_property_lease";
 
 /** CSS custom property exposing the current column count to consumer CSS. */
 const COLUMNS_PROPERTY = "--stimeo--masonry-columns";
@@ -45,10 +47,11 @@ const DEFAULT_GAP = 16;
  *
  * Re-layout runs on connect, on resize (`LayoutObserver`), on item
  * add/remove ({@link MutationObserver}), on an item joining or leaving the target
- * set, when a declared number changes, and when a descendant resource loads.
- * Everything but the first pass is folded into one microtask, so a burst of
+ * set, when a declared number changes, when a descendant resource loads, and after a Turbo
+ * morph, whose server knows nothing of the columns. Everything but the first pass is folded into one microtask, so a burst of
  * triggers costs one pass. The observers and any pending pass are released on
- * `disconnect()` (Turbo navigation included).
+ * `disconnect()` (Turbo navigation included), and an element that stays on the page without
+ * the identifier gives back what was written on it and its items.
  *
  * Consumer contract:
  * - A declaration that cannot be read as a number (`"240px"`, an infinity) falls
@@ -57,7 +60,8 @@ const DEFAULT_GAP = 16;
  *   only when `minColumnWidth + gap` is not positive, or the container has no
  *   measurable width.
  * - `data-column` belongs to this controller: it is written on every item it owns
- *   and taken back from an element that stops being one.
+ *   and taken back from an element that stops being one. A page that wrote its own gets that
+ *   one back.
  */
 export class MasonryController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -95,12 +99,16 @@ export class MasonryController extends Controller<HTMLElement> {
    * attributes, a batch of rows — and each pass measures every item, so folding
    * them keeps the work proportional to the batch rather than to the events in it.
    */
-  readonly #reconcile = new MicrotaskCoalescer(() => this.#relayout());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#relayout());
 
   /** Items that left the target set and still carry the column hook. */
   readonly #released = new Set<HTMLElement>();
 
   readonly #layout = new LayoutObserver(() => this.#reconcile.schedule());
+  /** Owns the `data-column` of each item. */
+  readonly #columnLease = new AttributeLease<HTMLElement>("data-column", this);
+  /** Owns the column count on the controller element. */
+  readonly #countLease = new StylePropertyLease(COLUMNS_PROPERTY, this);
   #mutationObserver: MutationObserver | null = null;
   /** Last published column count, so `layout` fires only on real changes. */
   #lastColumns = 0;
@@ -146,16 +154,20 @@ export class MasonryController extends Controller<HTMLElement> {
     }
     this.#layout.observeDescendantLoads(this.element);
     this.#relayout();
-    this.#reconcile.activate();
+    this.#reconcile.observe(this.element);
   }
 
   /** Releases every observation so nothing fires after detach. */
   override disconnect(): void {
-    this.#reconcile.cancel();
+    this.#reconcile.disconnect();
     this.#layout.disconnect();
     this.#mutationObserver?.disconnect();
     this.#mutationObserver = null;
+    if (!DetachGate.isDetached(this)) return;
     this.#lastColumns = 0;
+    if (!this.element.isConnected) return;
+    this.#columnLease.returnAll();
+    this.#countLease.return(this.element);
   }
 
   /**
@@ -186,11 +198,7 @@ export class MasonryController extends Controller<HTMLElement> {
       // the set this pass sees rather than against the queue alone.
       const owned = new Set(items);
       for (const released of this.#released) {
-        if (owned.has(released)) continue;
-        if (released.hasAttribute("data-column")) {
-          released.removeAttribute("data-column");
-          changed = true;
-        }
+        if (!owned.has(released) && this.#columnLease.return(released)) changed = true;
       }
       this.#released.clear();
     }
@@ -202,14 +210,14 @@ export class MasonryController extends Controller<HTMLElement> {
         if ((heights[col] ?? 0) < (heights[shortest] ?? 0)) shortest = col;
       }
       const assigned = String(shortest);
-      // Writing a value the item already carries would publish a change that did
-      // not happen, and the same comparison is what tells the event whether the
-      // published layout actually moved.
-      if (setAttributeIfChanged(item, "data-column", assigned)) changed = true;
+      // The event tells whether the published layout moved, so an item is compared with the
+      // column it was given last: a morph that took the attribute off moved nothing.
+      if (this.#columnLease.written(item) !== assigned) changed = true;
+      this.#columnLease.write(item, assigned);
       heights[shortest] = (heights[shortest] ?? 0) + (boxes[index] ?? 0) + this.#gap;
     });
 
-    this.element.style.setProperty(COLUMNS_PROPERTY, String(columns));
+    this.#countLease.write(this.element, String(columns));
 
     if (columns !== this.#lastColumns || changed) {
       this.#lastColumns = columns;

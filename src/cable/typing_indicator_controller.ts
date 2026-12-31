@@ -1,23 +1,23 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
+import { HeldTarget } from "../utils/held_target";
+import { intlFormatter } from "../utils/intl_format";
 import { KeyedTimers } from "../utils/keyed_timers";
 import { ListenerSet } from "../utils/listener_set";
+import { resolveLocale } from "../utils/locale";
 import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { SafeTimeout } from "../utils/safe_timeout";
-import { TransientHooks } from "../utils/transient_hooks";
 import {
   type ConfirmedCableSubscription,
   createConfirmedSubscription,
   identifierOf,
   parseSubscriptionParams,
 } from "./consumer";
-
-/** The hooks a connection may find written by an earlier, now-gone one. */
-const TRANSIENT = new TransientHooks({
-  attributes: ["data-typing", "data-typing-indicator-rejected"],
-});
 
 /** Milliseconds of silence after which a typer is dropped. */
 const DEFAULT_TIMEOUT = 3000;
@@ -32,7 +32,7 @@ const DEFAULT_THROTTLE = 2000;
  * the optional peer `@rails/actioncable`.
  *
  * Markup contract (identifier: `stimeo--typing-indicator`):
- *   <div data-controller="stimeo--typing-indicator"
+ *   <div id="chat-typing" data-controller="stimeo--typing-indicator"
  *        data-stimeo--typing-indicator-channel-value="TypingChannel"
  *        data-stimeo--typing-indicator-params-value='{"room":"chat_42"}'
  *        data-stimeo--typing-indicator-name-value="Alice"
@@ -60,7 +60,8 @@ const DEFAULT_THROTTLE = 2000;
  * @remarks
  * Behavior only — the indicator's look is the consumer's CSS, keyed off the
  * `data-typing` hook. Use `{name}` in `data-one` and `{names}` and `{count}`
- * in `data-many`. The fallback copy is English. The own echo is
+ * in `data-many`. Both the status and the announcement format `{names}` as a
+ * list in the element's language. The fallback copy is English. The own echo is
  * dropped by comparing the broadcast `name` against `name` (a same-name guard,
  * not authentication — identity belongs to the server). Sending tracks the full
  * subscription lifecycle (via the shared confirmation-aware subscription):
@@ -74,6 +75,11 @@ const DEFAULT_THROTTLE = 2000;
  * from the stream. The subscription, the per-typer timers, and the delegated
  * `input` listener are all released on `disconnect()` (Turbo navigation
  * included).
+ *
+ * **A Turbo morph leaves the typers as they are**, whatever the server renders for them, since the
+ * page's HTML does not decide who is typing; the hook stays untouched given an `id` on the
+ * container. A move within the page reopens the subscription and shows the same typers again,
+ * silently.
  *
  * The declared `channel` names the subscription: `params` *adds* identifier
  * parameters except `channel`, which is ignored. Without a declared channel
@@ -115,8 +121,7 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
   } satisfies NumberValueConstraints<typeof TypingIndicatorController.values>;
   static events = ["change"] as const;
 
-  declare readonly hasStatusTarget: boolean;
-  declare readonly statusTarget: HTMLElement;
+  declare readonly statusTargets: HTMLElement[];
   declare channelValue: string;
   declare paramsValue: string;
   declare nameValue: string;
@@ -134,6 +139,8 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
   #identifier = "";
   /** Names currently typing (other clients), in the order their first signal arrived. */
   readonly #typers = new Set<string>();
+  /** The slot that shows who types, and the earlier ones still held. */
+  readonly #statuses = new HeldTarget(this, "status", () => this.statusTargets);
   /** Each typer's auto-clear timer, restarted by every further signal from that name. */
   readonly #expiry = new KeyedTimers<string>();
   readonly #timers = new SafeTimeout();
@@ -147,6 +154,18 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
    * the status is teardown's to leave empty.
    */
   #connected = false;
+  /** Whether this subscription has shown anyone, and whether the server refused it. */
+  #heard = false;
+  #refused = false;
+  /** Own the two hooks on the container. */
+  readonly #typingHook = new AttributeLease<HTMLElement>("data-typing", this);
+  readonly #refusedHook = new AttributeLease<HTMLElement>("data-typing-indicator-rejected", this);
+  /** Shows the typers again over a page rendered without them. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#paint());
+  /** Tells an in-page move, during which nobody stopped typing, from a real detach. */
+  readonly #gate = new DetachGate();
+  /** Who typed on the last connection, for a move to go on with. */
+  #carried: readonly string[] = [];
   /** The delegated input listener of one connection. */
   readonly #listeners = new ListenerSet();
 
@@ -189,30 +208,57 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
   }
 
   /** Paints the current copy, empty when nobody types, into the `status` target that stays. */
-  statusTargetDisconnected(): void {
+  statusTargetDisconnected(status: HTMLElement): void {
+    this.#statuses.depart(status);
     if (this.#connected) this.#paintStatus([...this.#typers]);
   }
 
   override connect(): void {
+    const from = this.#gate.pending ? this.#identifier : null;
+    this.#gate.cancel();
     this.#connected = true;
-    // Typing state is transient: a Turbo cache snapshot must not resurrect a
-    // stale indicator, and the live stream re-populates naturally. Rejection is
-    // transient server state too — the fresh subscription re-decides the hook.
-    this.#reset();
-
+    this.#statuses.connect();
+    this.#morphs.observe(this.element);
     // Delegated on the container so the composer needs no per-input data-action
     // (and swapped/appended inputs keep working).
     this.#listeners.add(this.element, "input", this.#onInput);
     this.#follow.activate();
+    // Typing state is transient: a Turbo cache snapshot must not resurrect a
+    // stale indicator, and the live stream re-populates naturally. Rejection is
+    // transient server state too — the fresh subscription re-decides the hook.
+    this.#reset();
     this.#open();
+    if (from === this.#identifier) this.#goOn(this.#carried);
   }
 
   override disconnect(): void {
     this.#connected = false;
     this.#follow.cancel();
+    this.#morphs.disconnect();
     this.#listeners.dispose();
+    this.#carried = [...this.#typers];
     this.#close();
     this.#reset();
+    this.#gate.disconnected(this, () => {
+      this.#typingHook.return(this.element);
+      this.#refusedHook.return(this.element);
+    });
+  }
+
+  /**
+   * Shows the typers a move found on the page. Each is dropped `timeout` ms from now unless
+   * another signal arrives.
+   *
+   * @stimeoRuntimeOnly `name` leaves out this client itself and `timeout` arms the expiries.
+   */
+  #goOn(names: readonly string[]): void {
+    for (const name of names) {
+      if (name === this.nameValue) continue;
+      this.#heard = true;
+      this.#typers.add(name);
+      this.#expiry.set(name, () => this.#untrack(name), this.#timeout);
+    }
+    this.#paint();
   }
 
   /**
@@ -231,7 +277,8 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
       // The server refused the subscription: the send gate stays shut for
       // good, and the hook lets the consumer's CSS reflect the dead stream.
       rejected: () => {
-        this.element.setAttribute("data-typing-indicator-rejected", "true");
+        this.#refused = true;
+        this.#reflect();
       },
       received: (data: unknown) => this.#onReceived(data),
     });
@@ -273,8 +320,10 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
     this.#expiry.clearAll();
     this.#announceId = null;
     this.#typers.clear();
-    TRANSIENT.reset(this.element);
-    if (this.hasStatusTarget) this.statusTarget.textContent = "";
+    this.#heard = false;
+    this.#refused = false;
+    this.#reflect();
+    for (const status of this.statusTargets) status.textContent = "";
     this.#lastSentAt = 0;
   }
 
@@ -305,6 +354,7 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
     const added = !this.#typers.has(name);
     this.#typers.add(name);
     this.#expiry.set(name, () => this.#untrack(name), this.#timeout);
+    this.#heard = true;
     if (added) this.#render();
   }
 
@@ -366,7 +416,7 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
       names.length === 1
         ? fillTemplate(this.announceOneTextValue, { name: names[0] ?? "" })
         : fillTemplate(this.announceManyTextValue, {
-            names: names.join(", "),
+            names: this.#formatNames(names),
             count: names.length,
           });
 
@@ -379,33 +429,45 @@ export class TypingIndicatorController extends Controller<HTMLElement> {
   /** Writes the current typer set onto the hook and the status slot. */
   #paint(): string[] {
     const names = [...this.#typers];
-    this.element.setAttribute("data-typing", names.length > 0 ? "true" : "false");
+    this.#reflect();
     this.#paintStatus(names);
     return names;
   }
 
-  /** Writes the copy for `names` into the status slot, when there is one. */
+  /** Writes the two hooks; `data-typing` waits for the first typer. */
+  #reflect(): void {
+    this.#typingHook.write(this.element, this.#heard ? String(this.#typers.size > 0) : null);
+    this.#refusedHook.write(this.element, this.#refused ? "true" : null);
+  }
+
+  /** Writes the copy for `names` into the status slot, and empties an earlier one still held. */
   #paintStatus(names: string[]): void {
-    if (this.hasStatusTarget) this.statusTarget.textContent = this.#message(names);
+    this.#statuses.show((status, isCurrent) => {
+      status.textContent = isCurrent ? this.#message(names, status.dataset) : "";
+    });
   }
 
   /**
    * Builds the status copy from `data-one` with `{name}` or `data-many`
    * with `{names}` and `{count}`. The fallback copy is English.
    */
-  #message(names: string[]): string {
+  #message(names: string[], { one, many }: DOMStringMap): string {
     if (names.length === 0) return "";
-    const joined = names.join(", ");
     if (names.length === 1) {
-      const template = this.statusTarget.dataset.one;
       const name = names[0] ?? "";
-      return template ? fillTemplate(template, { name }) : `${name} is typing…`;
+      return one ? fillTemplate(one, { name }) : `${name} is typing…`;
     }
-    const template = this.statusTarget.dataset.many;
-    return template
-      ? fillTemplate(template, { names: joined, count: names.length })
+    const joined = this.#formatNames(names);
+    return many
+      ? fillTemplate(many, { names: joined, count: names.length })
       : `${joined} are typing…`;
   }
+
+  /** Formats names in arrival order, using English for a malformed language tag. */
+  #formatNames(names: string[]): string {
+    return intlFormatter(Intl.ListFormat, resolveLocale(this.element), {}, "en").format(names);
+  }
+
   /** Current `timeout` declaration resolved against its numeric contract. */
   get #safeTimeout(): number {
     return this.#numbers.read(

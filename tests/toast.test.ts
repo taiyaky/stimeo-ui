@@ -1,12 +1,15 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastController } from "../src/controllers/toast_controller";
+import { exitChecks, isLeaving } from "../src/utils/retreat_focus";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { recordInertReturns } from "./helpers/inert_returns";
 import { press as pressKey } from "./helpers/keyboard";
 import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
-import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphAttributes } from "./helpers/turbo_morph";
 import { writeValueAttribute } from "./helpers/value_delivery";
 
 /**
@@ -61,6 +64,16 @@ describe("ToastController", () => {
     );
     if (!(instance instanceof ToastController)) throw new Error("Toast controller not connected");
     return instance;
+  };
+  /**
+   * Disconnects the controller as a page that takes its identifier away does, in one go. The
+   * identifier is back by the time Stimulus looks, so the test makes the calls of a reconnection.
+   */
+  const turnOff = () => {
+    const [host, instance] = [root(), controller()];
+    host.removeAttribute("data-controller");
+    instance.disconnect();
+    host.setAttribute("data-controller", "stimeo--toast");
   };
   const item = (suffix = "") =>
     requireElement<HTMLElement>(`#toast-list${suffix} [data-stimeo--toast-target='item']`);
@@ -134,11 +147,11 @@ describe("ToastController", () => {
     return button;
   };
 
-  /** Moves focus into `into` from outside the list, the way a browser reports it. */
+  /** Dispatches `focusin` on `into` with the document body as the related target. */
   const focusIn = (into: HTMLElement) =>
     into.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: document.body }));
 
-  /** Moves focus out of `from`, reporting `to` as where it went. */
+  /** Dispatches `focusout` on `from` with `to` as the related target. */
   const focusOut = (from: HTMLElement, to: Element | null) =>
     from.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: to }));
 
@@ -162,6 +175,156 @@ describe("ToastController", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it.each(["explicit", "following", "preceding", "outside"] as const)(
+    "preserves the reader's place on manual dismissal (%s)",
+    (destination) => {
+      disableAutoDismiss();
+      const previous = requireElement<HTMLButtonElement>("#show-trigger");
+      const next = document.createElement("button");
+      if (destination !== "preceding") root().append(next);
+      if (destination === "explicit")
+        previous.setAttribute("data-stimeo--toast-target", "fallback");
+      const toast = showArmed("Saved");
+      const close = dismissButtonOf(toast);
+      const expected = destination === "following" ? next : previous;
+      if (destination === "outside") previous.focus();
+      else close.focus();
+      let focusBeforeRemoval = false;
+      expected.addEventListener("focus", () => {
+        focusBeforeRemoval = toast.isConnected;
+      });
+      close.click();
+      expect(toast.isConnected).toBe(false);
+      expect(document.activeElement === expected).toBe(true);
+      expect(focusBeforeRemoval).toBe(destination !== "outside");
+    },
+  );
+
+  it.each([false, true])(
+    "skips a leaving toast on a second dismissal (fallback: %s)",
+    (explicit) => {
+      disableAutoDismiss();
+      const first = showArmed("First");
+      const second = showArmed("Second");
+      first.style.transitionDuration = "1s";
+      const close = dismissButtonOf(first);
+      if (explicit) close.setAttribute("data-stimeo--toast-target", "fallback");
+      close.click();
+      expect(first.dataset.state).toBe("leaving");
+      dismissButtonOf(second).focus();
+      dismissButtonOf(second).click();
+      expect(document.activeElement).toBe(requireElement("#show-trigger"));
+    },
+  );
+
+  it("skips a toast whose phase has not yet been repainted after a morph", () => {
+    disableAutoDismiss();
+    const first = showArmed("First");
+    const second = showArmed("Second");
+    first.style.transitionDuration = "1s";
+    dismissButtonOf(first).click();
+    first.removeAttribute("data-state");
+    first.dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+    dismissButtonOf(second).focus();
+    controller().dismiss(second);
+    expect(document.activeElement).toBe(requireElement("#show-trigger"));
+  });
+
+  it("skips an item the page marked leaving that the controller holds no phase for", () => {
+    disableAutoDismiss();
+    const toast = showArmed("Saved");
+    const authored = document.createElement("li");
+    authored.setAttribute("data-stimeo--toast-target", "item");
+    authored.dataset.state = "leaving";
+    const inside = document.createElement("button");
+    authored.append(inside);
+    list().append(authored);
+    controller().itemTargetConnected(authored);
+    dismissButtonOf(toast).focus();
+    dismissButtonOf(toast).click();
+    expect(document.activeElement).toBe(requireElement("#show-trigger"));
+  });
+
+  it("releases only its own exit check while disconnected", () => {
+    const checks = exitChecks(root());
+    const other = () => false;
+    checks.add(other);
+    const instance = controller();
+    instance.disconnect();
+    expect([...checks]).toEqual([other]);
+    instance.connect();
+    expect(checks.size).toBe(2);
+    checks.delete(other);
+  });
+
+  it("leaves focus in place when a close button fires on an already leaving toast", () => {
+    disableAutoDismiss();
+    const previous = requireElement<HTMLButtonElement>("#show-trigger");
+    const toast = showArmed("Saved");
+    toast.style.transitionDuration = "1s";
+    const close = dismissButtonOf(toast);
+    previous.focus();
+    close.click();
+    expect(toast.dataset.state).toBe("leaving");
+    const move = vi.spyOn(HTMLElement.prototype, "focus");
+    close.click();
+    expect(move).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(previous);
+  });
+
+  it("moves no focus out of a toast the page marked leaving when it is asked to go", () => {
+    disableAutoDismiss();
+    const toast = showArmed("Saved");
+    const close = dismissButtonOf(toast);
+    close.focus();
+    toast.dataset.state = "leaving";
+    close.click();
+    expect(document.activeElement).toBe(close);
+    expect(toast.isConnected).toBe(true);
+
+    // Shown again by the page, it leaves on the same request and gives its focus up first.
+    toast.dataset.state = "visible";
+    close.click();
+    expect(document.activeElement).toBe(requireElement("#show-trigger"));
+    expect(toast.isConnected).toBe(false);
+  });
+
+  it.each(["release", "unload"] as const)(
+    "keeps a toast that a focus handler releases during dismissal (%s)",
+    (operation) => {
+      disableAutoDismiss();
+      const toast = showArmed("Saved");
+      const close = dismissButtonOf(toast);
+      const previous = requireElement<HTMLButtonElement>("#show-trigger");
+      previous.addEventListener("focus", () => {
+        if (operation === "unload") application.unload("stimeo--toast");
+        else toast.removeAttribute("data-stimeo--toast-target");
+      });
+      close.focus();
+      close.click();
+      expect(document.activeElement).toBe(previous);
+      expect(toast.isConnected).toBe(true);
+      expect(toast.dataset.state).not.toBe("leaving");
+    },
+  );
+
+  it("reports a toast once, for the reason it began to leave, when a focus handler dismisses it first", () => {
+    vi.useFakeTimers();
+    disableAutoDismiss();
+    const toast = showArmed("Saved");
+    toast.style.transitionDuration = "1s";
+    const dismissed = recordDismissals();
+    const close = dismissButtonOf(toast);
+    // Focus goes to this button from the toast before the toast itself starts to leave.
+    requireElement("#show-trigger").addEventListener("focus", () => controller().dismiss(toast));
+    close.focus();
+    close.click();
+    expect(toast.dataset.state).toBe("leaving");
+    vi.advanceTimersByTime(1000);
+    expect(dismissed).toEqual(["api Saved"]);
+    expect(toast.isConnected).toBe(false);
   });
 
   it.each([false, true])(
@@ -299,6 +462,7 @@ describe("ToastController", () => {
   it("leaves show inert when the list or template target is missing", async () => {
     await remount({ duration: 0, max: 0 });
     root().querySelector("template")?.remove();
+    await tick();
     expect(() => triggerShow("No template")).not.toThrow();
     expect(list().children).toHaveLength(0);
     list().remove();
@@ -956,7 +1120,7 @@ describe("ToastController", () => {
     await settle();
 
     focusOut(a, document.body);
-    controller().disconnect();
+    turnOff();
     await flushMicrotasks();
 
     expect(dismissed).toEqual([]);
@@ -978,7 +1142,7 @@ describe("ToastController", () => {
     // same instance disconnects and connects again. That connection applies no limit of
     // its own, and the pass queued before it does not run on it.
     b.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
-    controller().disconnect();
+    turnOff();
     for (const toast of Array.from(list().children)) {
       controller().itemTargetConnected(toast as HTMLElement);
     }
@@ -1102,7 +1266,7 @@ describe("ToastController", () => {
   it("marks a restored toast paused when focus is inside it as it is taken on", () => {
     vi.useFakeTimers();
     // Focus arrives while no controller listens, as it can before a restored page connects.
-    controller().disconnect();
+    turnOff();
     const a = restoreToast("A", 'data-state="visible"');
     const button = dismissButtonOf(a);
     button.focus();
@@ -1332,7 +1496,7 @@ describe("ToastController", () => {
     reportMove(a);
     reportMove(b);
     stubHover(a, () => {
-      controller().disconnect();
+      turnOff();
       return false;
     });
     const reads = vi.spyOn(b, "matches");
@@ -1388,7 +1552,7 @@ describe("ToastController", () => {
 
     reportMove(a);
     expect(watch.listening()).toBe(true);
-    controller().disconnect();
+    turnOff();
 
     expect(watch.listening()).toBe(false);
   });
@@ -1415,7 +1579,7 @@ describe("ToastController", () => {
     const a = showArmed("A");
     pointerOver(a);
     reportMove(a);
-    controller().disconnect();
+    turnOff();
     controller().itemTargetConnected(a);
     controller().connect();
     pointerOver(a);
@@ -1474,11 +1638,196 @@ describe("ToastController", () => {
     const a = showArmed("A");
     a.setAttribute("data-state", "visible");
 
-    controller().disconnect();
+    turnOff();
     controller().itemTargetConnected(a);
     controller().connect();
 
     expect(a.dataset.state).toBe("entering");
+  });
+
+  /** Puts the controller's element into another container, and lets Stimulus answer. */
+  const moveRoot = async (onTheWay: () => void = () => {}) => {
+    const host = root();
+    const box = document.createElement("section");
+    host.replaceWith(box);
+    onTheWay();
+    box.append(host);
+    await flushMicrotasks();
+    await flushMicrotasks();
+  };
+
+  describe("when the controller's element moves within the page", () => {
+    /** A page whose clock runs from here on, with every toast its server rendered in the list. */
+    const mountToasts = async (names: readonly string[], options: { duration?: number } = {}) => {
+      disconnectAndStopApplication(application);
+      document.body.innerHTML = markup({ duration: 1_000, max: 0, ...options });
+      list().innerHTML = names
+        .map(
+          (name) => `<li id="${name}" data-stimeo--toast-target="item">
+            <span data-toast-slot="message">${name}</span>
+            <button type="button" data-toast-dismiss>Dismiss</button>
+          </li>`,
+        )
+        .join("");
+      vi.useFakeTimers();
+      application = Application.start();
+      application.register("stimeo--toast", ToastController);
+      await vi.advanceTimersByTimeAsync(20);
+      return names.map((name) => requireElement<HTMLElement>(`#${name}`)) as [
+        HTMLElement,
+        ...HTMLElement[],
+      ];
+    };
+
+    it("lets the time a toast has left run on", async () => {
+      const [a] = await mountToasts(["A"]);
+      const dismissed = recordDismissals();
+      const changed: (string | null)[] = [];
+      vi.advanceTimersByTime(580);
+      expect(a.dataset.state).toBe("visible");
+      const observer = new MutationObserver((records) => {
+        for (const { attributeName, oldValue } of records) {
+          if (a.getAttribute(attributeName ?? "") !== oldValue) changed.push(attributeName);
+        }
+      });
+      observer.observe(a, { attributes: true, attributeOldValue: true });
+
+      await moveRoot();
+
+      vi.advanceTimersByTime(399);
+      await flushMicrotasks();
+      expect(changed).toEqual([]);
+      expect(dismissed).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(dismissed).toEqual(["timeout A"]);
+      observer.disconnect();
+    });
+
+    it("keeps a toast the pointer holds, with the time it had left", async () => {
+      const [a] = await mountToasts(["A"]);
+      const dismissed = recordDismissals();
+      vi.advanceTimersByTime(580);
+      pointerOver(a);
+      stubHover(a, () => false);
+
+      await moveRoot();
+      vi.advanceTimersByTime(5_000);
+      expect(a.getAttribute("data-paused")).toBe("true");
+      expect(dismissed).toEqual([]);
+
+      // No `mouseout` reaches a node that moved; the pointer's next movement answers for it.
+      movePointer();
+      expect(a.hasAttribute("data-paused")).toBe(false);
+      vi.advanceTimersByTime(399);
+      expect(dismissed).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(dismissed).toEqual(["timeout A"]);
+    });
+
+    it("lets a toast that is leaving go on, and reports it once", async () => {
+      const [a] = await mountToasts(["A"]);
+      const dismissed = recordDismissals();
+      a.style.transitionDuration = "300ms";
+      dismissButtonOf(a).click();
+      vi.advanceTimersByTime(100);
+
+      await moveRoot();
+      expect(a.dataset.state).toBe("leaving");
+      expect(a.inert).toBe(true);
+      expect(dismissed).toEqual([]);
+
+      vi.advanceTimersByTime(200);
+      expect(dismissed).toEqual(["user A"]);
+      expect(a.isConnected).toBe(false);
+    });
+
+    it("takes no toast away, however many the list holds past the limit", async () => {
+      await mountToasts(["A", "B", "C"]);
+      const dismissed = recordDismissals();
+      dismissButtonOf(requireElement<HTMLElement>("#A")).focus();
+      pointerOver(requireElement<HTMLElement>("#B"));
+      controller().maxValue = 1;
+      await flushMicrotasks();
+      expect(dismissed).toEqual(["limit C"]);
+      triggerShow("D");
+      await flushMicrotasks();
+
+      await moveRoot();
+
+      expect(shownNames()).toEqual(["A", "B", "D"]);
+      expect(dismissed).toEqual(["limit C"]);
+    });
+
+    it("arms no timer for a toast that was taken on without one", async () => {
+      await mountToasts(["A"], { duration: 0 });
+      const dismissed = recordDismissals();
+      root().setAttribute("data-stimeo--toast-duration-value", "300");
+
+      await moveRoot();
+      vi.advanceTimersByTime(5_000);
+
+      expect(dismissed).toEqual([]);
+    });
+
+    it("writes a state again that went missing on the way", async () => {
+      const [a] = await mountToasts(["A"]);
+
+      await moveRoot(() => a.removeAttribute("data-state"));
+
+      expect(a.dataset.state).toBe("visible");
+    });
+
+    it("lets go of a toast that left the list on the way", async () => {
+      const b = (await mountToasts(["A", "B"]))[1] as HTMLElement;
+      const dismissed = recordDismissals();
+
+      await moveRoot(() => b.remove());
+      vi.advanceTimersByTime(980);
+      expect(dismissed).toEqual(["timeout A"]);
+      list().append(b);
+      await flushMicrotasks();
+      vi.advanceTimersByTime(999);
+      expect(dismissed).toEqual(["timeout A"]);
+      vi.advanceTimersByTime(1);
+      expect(dismissed).toEqual(["timeout A", "timeout B"]);
+    });
+
+    it.each([
+      ["left the page and came back", "", () => vi.advanceTimersByTimeAsync(0)],
+      ["was carried to the next page", "data-turbo-permanent", flushMicrotasks],
+    ])("gives a toast its whole time once the element %s", async (_, attribute, away) => {
+      await mountToasts(["A"]);
+      const dismissed = recordDismissals();
+      if (attribute) root().setAttribute(attribute, "");
+      vi.advanceTimersByTime(580);
+      const host = root();
+
+      host.remove();
+      await away();
+      document.body.append(host);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      vi.advanceTimersByTime(999);
+      expect(dismissed).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(dismissed).toEqual(["timeout A"]);
+    });
+  });
+
+  it("takes no further toast away once a listener of the first unloads the controller", () => {
+    vi.useFakeTimers();
+    controller().maxValue = 0;
+    controller().maxValueChanged();
+    for (const name of ["A", "B", "C"]) showArmed(name);
+    root().addEventListener("stimeo--toast:dismiss", () => application.unload("stimeo--toast"), {
+      once: true,
+    });
+
+    controller().maxValue = 1;
+    controller().maxValueChanged();
+
+    expect(shownNames()).toEqual(["B", "C"]);
   });
 
   it("evicts nothing when the same instance connects again over the limit", () => {
@@ -1496,7 +1845,7 @@ describe("ToastController", () => {
     // Stimulus reports the toasts the list already holds one by one, before `connect()`.
     // Each is taken on with its holds and only the ones taken on count, so the toast kept
     // past the limit as it arrived stays, as it did before the reconnect.
-    controller().disconnect();
+    turnOff();
     for (const toast of Array.from(list().children)) {
       controller().itemTargetConnected(toast as HTMLElement);
     }
@@ -1549,7 +1898,7 @@ describe("ToastController", () => {
 
       // Stimulus reports the toasts again in DOM order, the spared one first. A reconnect
       // of the same instance applies no limit, so nothing the list showed goes.
-      controller().disconnect();
+      turnOff();
       for (const toast of Array.from(list().children)) {
         controller().itemTargetConnected(toast as HTMLElement);
       }
@@ -1706,7 +2055,7 @@ describe("ToastController", () => {
 
     // The list was held to this max while connected, so connecting again holds it to
     // nothing new.
-    controller().disconnect();
+    turnOff();
     for (const toast of Array.from(list().children)) {
       controller().itemTargetConnected(toast as HTMLElement);
     }
@@ -1750,7 +2099,7 @@ describe("ToastController", () => {
     const dismissed = recordDismissals();
     for (const text of ["A", "B", "C"]) showArmed(text);
 
-    controller().disconnect();
+    turnOff();
     root().setAttribute("data-stimeo--toast-max-value", "1");
     controller().maxValueChanged();
     for (const toast of Array.from(list().children)) {
@@ -1785,7 +2134,7 @@ describe("ToastController", () => {
     button.focus();
 
     // A reconnect drops every hold; taking the toasts on again reads focus back.
-    controller().disconnect();
+    turnOff();
     controller().itemTargetConnected(a);
     controller().itemTargetConnected(b);
     controller().connect();
@@ -2148,6 +2497,16 @@ describe("ToastController", () => {
     const composing = pressKey(toast, "Escape", { isComposing: true });
     expect(composing.defaultPrevented).toBe(false);
     expect(list().children.length).toBe(1);
+  });
+
+  it("consumes the repeats of a held Escape without dismissing the toast", () => {
+    triggerShow("Held notification");
+    const toast = item();
+    expect(pressKey(toast, "Escape", { repeat: true }).defaultPrevented).toBe(true);
+    expect(list().children.length).toBe(1);
+
+    pressKey(toast, "Escape");
+    expect(list().children.length).toBe(0);
   });
 
   it("dismisses immediately through the delegated button and reports user detail", () => {
@@ -2515,7 +2874,7 @@ describe("ToastController", () => {
     triggerShow("Disconnected interaction");
     const toast = item();
     const button = dismissButton(toast);
-    controller().disconnect();
+    turnOff();
 
     button?.click();
     pressKey(toast, "Escape");
@@ -2592,7 +2951,7 @@ describe("ToastController", () => {
     controller().itemTargetConnected(toast);
     expect(toast.dataset.state).toBe("entering");
 
-    controller().disconnect();
+    turnOff();
     vi.advanceTimersByTime(1_000);
 
     expect(list().children.length).toBe(1);
@@ -2613,7 +2972,7 @@ describe("ToastController", () => {
     vi.advanceTimersByTime(100);
     expect(toast.isConnected).toBe(false);
     controller().itemTargetDisconnected(toast);
-    controller().disconnect();
+    turnOff();
     expect(frames.stale()).toEqual([]);
   });
 
@@ -2635,12 +2994,12 @@ describe("ToastController", () => {
     const frames = stubFrames();
     const toast = showArmed("Interrupted");
 
-    controller().disconnect();
+    turnOff();
     expect(frames.pending()).toBe(0);
     // Stimulus reports the toasts the list holds ahead of `connect()`.
     controller().itemTargetConnected(toast);
     controller().connect();
-    controller().disconnect();
+    turnOff();
 
     expect(frames.stale()).toEqual([]);
   });
@@ -2650,10 +3009,10 @@ describe("ToastController", () => {
     const frames = stubFrames();
     const toast = showArmed("Interrupted");
 
-    controller().disconnect();
+    turnOff();
     toast.remove();
     controller().connect();
-    controller().disconnect();
+    turnOff();
 
     expect(frames.stale()).toEqual([]);
   });
@@ -2661,7 +3020,7 @@ describe("ToastController", () => {
   it("moves delegation off the previous list when a replacement list connects before it leaves", () => {
     const previous = list();
     const delegated = ["click", "focusin", "focusout", "keydown", "mouseover", "mouseout"];
-    controller().disconnect();
+    turnOff();
     const ledger = recordListeners();
     try {
       controller().connect();
@@ -2679,7 +3038,7 @@ describe("ToastController", () => {
     }
   });
 
-  it("clears a real transition-finalize timer on disconnect", () => {
+  it("removes a leaving toast as it disconnects and leaves its removal timer nothing to do", () => {
     vi.useFakeTimers();
     const listener = vi.fn();
     root().addEventListener("stimeo--toast:dismiss", listener);
@@ -2689,7 +3048,9 @@ describe("ToastController", () => {
     dismissButton(toast)?.click();
     expect(toast.dataset.state).toBe("leaving");
 
-    controller().disconnect();
+    turnOff();
+    expect(list().children.length).toBe(0);
+    list().append(toast);
     vi.advanceTimersByTime(100);
 
     expect(list().children.length).toBe(1);
@@ -2752,6 +3113,114 @@ describe("ToastController", () => {
     },
   );
 
+  describe("a morph takes the state of a leaving toast, and the repair has not run", () => {
+    let dismissals: { item: HTMLElement; reason: string }[];
+
+    beforeEach(async () => {
+      await remount({ duration: 0, max: 1 });
+      vi.useFakeTimers();
+      dismissals = [];
+      root().addEventListener("stimeo--toast:dismiss", (event) => {
+        dismissals.push((event as CustomEvent<(typeof dismissals)[number]>).detail);
+      });
+    });
+
+    it.each([
+      ["dismiss(item)", (toast: HTMLElement) => controller().dismiss(toast)],
+      ["its close button", (toast: HTMLElement) => dismissButton(toast)?.click()],
+      ["Escape inside it", (toast: HTMLElement) => pressKey(dismissButtonOf(toast), "Escape")],
+      ["another toast over the limit", () => triggerShow("Next")],
+    ])("leaves when it was going to, once, whatever asks: %s", async (_, ask) => {
+      const toast = showArmed("Going");
+      toast.style.transitionDuration = "1s";
+      controller().dismiss(toast);
+      await vi.advanceTimersByTimeAsync(600);
+
+      toast.removeAttribute("data-state");
+      toast.removeAttribute("inert");
+      ask(toast);
+      await vi.advanceTimersByTimeAsync(399);
+      expect(toast.isConnected).toBe(true);
+      expect(dismissals).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(toast.isConnected).toBe(false);
+      expect(dismissals).toEqual([{ item: toast, reason: "api" }]);
+    });
+
+    it("keeps an item the page marked leaving out of a dismissal", async () => {
+      const toast = showArmed("Marked");
+      toast.dataset.state = "leaving";
+      root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      await settle();
+
+      toast.removeAttribute("data-state");
+      controller().dismiss(toast);
+      expect(toast.isConnected).toBe(true);
+      expect(dismissals).toEqual([]);
+    });
+  });
+
+  it.each(["its dismissal", "a reconnect that cut its exit short"])(
+    "takes on anew a toast the page puts back as %s is reported",
+    async (cause) => {
+      await remount({ duration: 1000, max: 0 });
+      vi.useFakeTimers();
+      const toast = showArmed("Back");
+      const reasons: string[] = [];
+      root().addEventListener("stimeo--toast:dismiss", (event) => {
+        reasons.push((event as CustomEvent<{ reason: string }>).detail.reason);
+        if (reasons.length > 1) return;
+        toast.removeAttribute("data-state");
+        list().append(toast);
+      });
+      if (cause === "its dismissal") controller().dismiss(toast);
+      else {
+        toast.style.transitionDuration = "1s";
+        controller().dismiss(toast);
+        toast.style.transitionDuration = "";
+        const [host, parent] = [root(), root().parentElement as HTMLElement];
+        host.remove();
+        await settle();
+        parent.append(host);
+      }
+      await settle();
+
+      expect(reasons).toEqual(["api"]);
+      expect(toast.dataset.state).toBe("entering");
+      await vi.advanceTimersByTimeAsync(999);
+      expect(toast.isConnected).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reasons).toEqual(["api", "timeout"]);
+    },
+  );
+
+  it("takes on anew a leaving toast that comes back after it left the list", async () => {
+    await remount({ duration: 1000, max: 0 });
+    vi.useFakeTimers();
+    const toast = showArmed("Away and back");
+    const reasons: string[] = [];
+    root().addEventListener("stimeo--toast:dismiss", (event) => {
+      reasons.push((event as CustomEvent<{ reason: string }>).detail.reason);
+    });
+    toast.style.transitionDuration = "1s";
+    controller().dismiss(toast);
+    toast.style.transitionDuration = "";
+    await settle();
+    // The repair finds it outside the list before Stimulus reports that it left.
+    root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+    root().append(toast);
+    await settle();
+    expect(toast.hasAttribute("inert")).toBe(false);
+
+    toast.removeAttribute("data-state");
+    list().append(toast);
+    await settle();
+    expect(toast.dataset.state).toBe("entering");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(toast.isConnected).toBe(false);
+    expect(reasons).toEqual(["timeout"]);
+  });
+
   it("does not overwrite an authored leaving phase during morph repair", async () => {
     await remount({ duration: 0, max: 0 });
     vi.useFakeTimers();
@@ -2804,6 +3273,329 @@ describe("ToastController", () => {
     await Promise.resolve();
     expect(transferred.dataset.state).toBe("consumer");
     expect(owned.dataset.state).toBe("entering");
+  });
+
+  /**
+   * A toast between its dismissal and its removal is on screen as presentation only, whatever
+   * started the exit and however many leave at once.
+   */
+  describe("a toast on its way out", () => {
+    /** Shows a toast whose exit lasts `ms`. */
+    const showLasting = (text: string, ms = 100): HTMLElement => {
+      const toast = showArmed(text);
+      toast.style.transitionProperty = "opacity";
+      toast.style.transitionDuration = `${ms}ms`;
+      return toast;
+    };
+    const inertNames = () =>
+      Array.from(list().children)
+        .filter((toast) => toast.hasAttribute("inert"))
+        .map((toast) => message(toast as HTMLElement)?.textContent);
+
+    beforeEach(async () => {
+      await remount({ duration: 0, max: 0 });
+      vi.useFakeTimers();
+    });
+
+    it("is inert until it is removed, each on its own", async () => {
+      const first = showLasting("First", 100);
+      const second = showLasting("Second", 200);
+      showLasting("Third");
+      await vi.advanceTimersByTimeAsync(150);
+      expect(inertNames()).toEqual([]);
+      const reported: boolean[] = [];
+      root().addEventListener("stimeo--toast:dismiss", (event) =>
+        reported.push(
+          (event as CustomEvent<{ item: HTMLElement }>).detail.item.hasAttribute("inert"),
+        ),
+      );
+
+      controller().dismiss(first);
+      controller().dismiss(second);
+
+      expect(inertNames()).toEqual(["First", "Second"]);
+      expect(isLeaving(dismissButtonOf(first))).toBe(true);
+      expect(isLeaving(dismissButtonOf(second))).toBe(true);
+
+      vi.advanceTimersByTime(100);
+
+      expect(shownNames()).toEqual(["Second", "Third"]);
+      expect(inertNames()).toEqual(["Second"]);
+      expect(isLeaving(dismissButtonOf(first))).toBe(false);
+
+      vi.advanceTimersByTime(100);
+
+      expect(shownNames()).toEqual(["Third"]);
+      expect(inertNames()).toEqual([]);
+      expect(reported).toEqual([false, false]);
+    });
+
+    it.each<[string, number, () => unknown]>([
+      ["its transition has run", 100, () => vi.advanceTimersByTime(100)],
+      ["it has none to run", 0, () => {}],
+      ["the controller is turned off", 100, () => turnOff()],
+    ])("gives the inert back only once it is off the page: %s", async (_, ms, end) => {
+      const toast = showLasting("Saved", ms);
+      await settle();
+      const returned = recordInertReturns(toast);
+
+      controller().dismiss(toast);
+      end();
+
+      expect(toast.isConnected).toBe(false);
+      expect(returned).toEqual([false]);
+    });
+
+    it("moves focus out while it is still live, then turns inert", () => {
+      const toast = showLasting("Saved");
+      const previous = requireElement<HTMLButtonElement>("#show-trigger");
+      const seen: string[] = [];
+      previous.addEventListener("focus", () =>
+        seen.push(`${toast.dataset.state} / ${toast.hasAttribute("inert")}`),
+      );
+      dismissButtonOf(toast).focus();
+
+      dismissButtonOf(toast).click();
+
+      expect(seen).toEqual(["entering / false"]);
+      expect(document.activeElement).toBe(previous);
+      expect(toast.getAttribute("inert")).toBe("");
+    });
+
+    it.each(["timeout", "limit"] as const)(
+      "moves focus nothing holds the toast for out of one that leaves by %s",
+      async (reason) => {
+        if (reason === "timeout") controller().durationValue = 200;
+        const toast = showLasting("Saved");
+        const log = recordDismissals();
+        dismissButtonOf(toast).focus();
+        // The page reports the focus as gone while it is still inside, so no hold keeps it.
+        focusOut(dismissButtonOf(toast), document.body);
+        await settle();
+        if (reason === "timeout") {
+          await vi.advanceTimersByTimeAsync(200);
+        } else {
+          showLasting("Newer");
+          controller().maxValue = 1;
+          controller().enforceMaxLimit();
+        }
+
+        expect(toast.dataset.state).toBe("leaving");
+        expect(toast.hasAttribute("inert")).toBe(true);
+        expect(toast.contains(document.activeElement)).toBe(false);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(log).toEqual([`${reason} Saved`]);
+      },
+    );
+
+    it("runs one exit when the focus it moves out dismisses it as well", () => {
+      const toast = showLasting("Saved");
+      const log = recordDismissals();
+      requireElement("#show-trigger").addEventListener("focus", () =>
+        controller().dismiss(dismissButtonOf(toast)),
+      );
+      dismissButtonOf(toast).focus();
+
+      dismissButtonOf(toast).click();
+      expect(toast.hasAttribute("inert")).toBe(true);
+      vi.advanceTimersByTime(500);
+
+      // The dismissal nested in the focus move is the one that ran.
+      expect(log).toEqual(["api Saved"]);
+    });
+
+    it("stays inert through a morph that renders the list again", async () => {
+      const toast = showLasting("Saved");
+      controller().dismiss(toast);
+      morphAttributes(toast, {
+        "data-stimeo--toast-target": "item",
+        style: "transition-property: opacity; transition-duration: 100ms",
+      });
+      // The control: the morph took the inert off.
+      expect(toast.hasAttribute("inert")).toBe(false);
+
+      await settle();
+
+      expect(toast.getAttribute("inert")).toBe("");
+      expect(toast.dataset.state).toBe("leaving");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(toast.isConnected).toBe(false);
+      expect(toast.hasAttribute("inert")).toBe(false);
+    });
+
+    it("gives the inert back to an item the page takes over mid-exit", async () => {
+      const toast = showLasting("Saved");
+      const log = recordDismissals();
+      await settle();
+      controller().dismiss(toast);
+      expect(toast.hasAttribute("inert")).toBe(true);
+
+      document.body.append(toast);
+      await settle();
+
+      expect(toast.hasAttribute("inert")).toBe(false);
+      expect(isLeaving(toast)).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(toast.isConnected).toBe(true);
+
+      // The exit ended with the item's stay on the list, so no later connection reports it.
+      turnOff();
+      controller().connect();
+      expect(log).toEqual([]);
+      expect(toast.isConnected).toBe(true);
+    });
+
+    it("goes at once when the controller disconnects, and is reported on the next connection", () => {
+      const toast = showLasting("Saved");
+      const other = showLasting("Other");
+      const log = recordDismissals();
+      dismissButtonOf(toast).click();
+
+      turnOff();
+
+      expect(toast.isConnected).toBe(false);
+      expect(toast.hasAttribute("inert")).toBe(false);
+      expect(isLeaving(toast)).toBe(false);
+      expect(other.isConnected).toBe(true);
+      expect(log).toEqual([]);
+
+      controller().connect();
+      expect(log).toEqual(["user Saved"]);
+      vi.advanceTimersByTime(100);
+      turnOff();
+      controller().connect();
+      expect(log).toEqual(["user Saved"]);
+      expect(other.isConnected).toBe(true);
+    });
+
+    it("goes with the identifier, so the page keeps no toast nothing can dismiss", async () => {
+      const toast = showLasting("Saved");
+      const other = showLasting("Other");
+      await settle();
+      controller().dismiss(toast);
+
+      root().removeAttribute("data-controller");
+      await settle();
+
+      expect(toast.isConnected).toBe(false);
+      expect(other.isConnected).toBe(true);
+    });
+
+    it("lets a listener of an exit reported on reconnect dismiss another toast as usual", () => {
+      const toast = showLasting("Saved");
+      const other = showLasting("Other");
+      const log = recordDismissals();
+      dismissButtonOf(toast).click();
+      turnOff();
+      root().addEventListener("stimeo--toast:dismiss", () => controller().dismiss(other), {
+        once: true,
+      });
+
+      controller().connect();
+
+      expect(log).toEqual(["user Saved"]);
+      expect(other.dataset.state).toBe("leaving");
+      expect(other.hasAttribute("inert")).toBe(true);
+      vi.advanceTimersByTime(100);
+      expect(log).toEqual(["user Saved", "api Other"]);
+    });
+
+    it("reports each exit once when a listener reconnects the controller in between", () => {
+      const toasts = [showLasting("First"), showLasting("Second")];
+      const log = recordDismissals();
+      for (const toast of toasts) dismissButtonOf(toast).click();
+      turnOff();
+      const reconnect = () => {
+        turnOff();
+        controller().connect();
+      };
+      root().addEventListener("stimeo--toast:dismiss", reconnect, { once: true });
+
+      controller().connect();
+
+      expect(log).toEqual(["user First", "user Second"]);
+    });
+
+    it("hands the focus inside it to the toast that stays, and from there past both", () => {
+      const toast = showLasting("Saved");
+      const other = showLasting("Other");
+      dismissButtonOf(toast).focus();
+
+      dismissButtonOf(toast).click();
+      expect(other.contains(document.activeElement)).toBe(true);
+
+      controller().dismiss(other);
+      expect(list().contains(document.activeElement)).toBe(false);
+    });
+
+    it("goes on leaving when it moves within the list", async () => {
+      const toast = showLasting("Saved");
+      showLasting("Other");
+      const log = recordDismissals();
+      await settle();
+      controller().dismiss(toast);
+
+      list().append(toast);
+      await settle();
+
+      expect(toast.hasAttribute("inert")).toBe(true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(shownNames()).toEqual(["Other"]);
+      expect(log).toEqual(["api Saved"]);
+    });
+
+    it("leaves an item the page took off the list in the turn of the disconnection alone", () => {
+      const toast = showLasting("Saved");
+      const log = recordDismissals();
+      dismissButtonOf(toast).click();
+      root().append(toast);
+
+      turnOff();
+
+      expect(toast.isConnected).toBe(true);
+      expect(toast.hasAttribute("inert")).toBe(false);
+      controller().connect();
+      expect(toast.isConnected).toBe(true);
+      expect(log).toEqual([]);
+    });
+
+    it("drops a toast a restored page was copied with mid-exit, silently, and keeps the rest", async () => {
+      vi.useRealTimers();
+      const toast = showLasting("Leaving", 1000);
+      showLasting("Kept");
+      const authored = document.createElement("li");
+      authored.setAttribute("data-stimeo--toast-target", "item");
+      authored.dataset.state = "leaving";
+      authored.id = "authored";
+      list().append(authored);
+      dismissButtonOf(toast).click();
+      expect(toast.hasAttribute("inert")).toBe(true);
+      const reported = vi.fn();
+      document.addEventListener("stimeo--toast:dismiss", reported);
+
+      try {
+        application = await restoreFromCache(application, (restored) =>
+          restored.register("stimeo--toast", ToastController),
+        );
+      } finally {
+        document.removeEventListener("stimeo--toast:dismiss", reported);
+      }
+
+      expect(list().children).toHaveLength(2);
+      expect(message(list().children[0] as HTMLElement)?.textContent).toBe("Kept");
+      expect(list().children[1]?.id).toBe("authored");
+      expect(inertNames()).toEqual([]);
+      expect(reported).not.toHaveBeenCalled();
+    });
+
+    it("writes no inert on an item the page marked leaving itself", async () => {
+      const toast = showLasting("Saved");
+      toast.dataset.state = "leaving";
+      root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      await settle();
+
+      expect(toast.hasAttribute("inert")).toBe(false);
+    });
   });
 
   describe("element action source", () => {

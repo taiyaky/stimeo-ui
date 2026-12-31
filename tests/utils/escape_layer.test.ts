@@ -1,5 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { claimsWhileFocusWithin, EscapeLayer } from "../../src/utils/escape_layer";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  claimsWhileFocusWithin,
+  EscapeLayer,
+  holdsEscapeLayer,
+} from "../../src/utils/escape_layer";
 import { keyEvent, typeKey } from "../helpers/keyboard";
 
 /**
@@ -23,7 +27,7 @@ describe("EscapeLayer", () => {
     return {
       instance,
       activate: (ownerDocument: Document = document) =>
-        instance.activate(ownerDocument, { onDismiss, claims: options.claims }),
+        instance.activate(ownerDocument, { onDismiss, claims: options.claims, regions: () => [] }),
     };
   };
 
@@ -58,6 +62,20 @@ describe("EscapeLayer", () => {
 
     expect(inner.instance.ownsEscape).toBe(false);
     expect(outer.instance.ownsEscape).toBe(true);
+  });
+
+  it("says whether a layer is on the stack, whatever lies over it", () => {
+    const outer = layer();
+    const inner = layer();
+    expect(outer.instance.isActive).toBe(false);
+
+    outer.activate();
+    inner.activate();
+    expect(outer.instance.isActive).toBe(true);
+
+    outer.instance.deactivate();
+    expect(outer.instance.isActive).toBe(false);
+    expect(inner.instance.isActive).toBe(true);
   });
 
   it("dismisses only the owning layer on a press and consumes the event", () => {
@@ -96,6 +114,33 @@ describe("EscapeLayer", () => {
 
     expect(event.defaultPrevented).toBe(false);
     expect(dismiss).not.toHaveBeenCalled();
+  });
+
+  it("consumes the repeats of a held key without dismissing the layer beneath", () => {
+    const outerDismiss = vi.fn();
+    const outer = layer({ onDismiss: outerDismiss });
+    const inner = layer({ onDismiss: () => inner.instance.deactivate() });
+    outer.activate();
+    inner.activate();
+
+    expect(pressEscape().defaultPrevented).toBe(true);
+    expect(outer.instance.ownsEscape).toBe(true);
+    // The layer beneath owns the key now, so its repeats stay from the browser's own Escape.
+    for (let repeats = 0; repeats < 3; repeats += 1) {
+      expect(pressEscape(document, { repeat: true }).defaultPrevented).toBe(true);
+    }
+    expect(outerDismiss).not.toHaveBeenCalled();
+
+    // Released and pressed again, the same key dismisses it.
+    expect(pressEscape().defaultPrevented).toBe(true);
+    expect(outerDismiss).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a repeat that no layer claims", () => {
+    const declining = layer({ claims: () => false });
+    declining.activate();
+
+    expect(pressEscape(document, { repeat: true }).defaultPrevented).toBe(false);
   });
 
   it("stops consuming presses once every layer deactivated", () => {
@@ -165,6 +210,7 @@ describe("EscapeLayer", () => {
           if (property === "claims") previous.instance.deactivate();
           return () => true;
         },
+        regions: () => [],
       });
 
       expect(current.instance.ownsEscape).toBe(true);
@@ -187,7 +233,7 @@ describe("EscapeLayer", () => {
       const dismiss = vi.fn();
       below.activate(ownerDocument);
       const reactivate = () =>
-        current.instance.activate(ownerDocument, { onDismiss: nestedDismiss });
+        current.instance.activate(ownerDocument, { onDismiss: nestedDismiss, regions: () => [] });
 
       current.instance.activate(ownerDocument, {
         get onDismiss() {
@@ -198,6 +244,7 @@ describe("EscapeLayer", () => {
           if (property === "claims") reactivate();
           return () => true;
         },
+        regions: () => [],
       });
 
       expect(current.instance.ownsEscape).toBe(true);
@@ -322,5 +369,64 @@ describe("EscapeLayer", () => {
       document.getElementById("outside")?.focus();
       expect(claims()).toBe(false);
     });
+  });
+});
+
+describe("holdsEscapeLayer", () => {
+  const layers: EscapeLayer[] = [];
+  const byId = (id: string) => document.getElementById(id) as HTMLElement;
+  const open = (regions: () => readonly (Element | null)[], claims?: () => boolean) => {
+    const layer = new EscapeLayer();
+    layers.push(layer);
+    layer.activate(document, { onDismiss: () => {}, regions, claims });
+    return layer;
+  };
+
+  beforeEach(() => {
+    document.body.innerHTML =
+      '<div id="place"><div id="inside"></div></div><div id="outside"></div>';
+  });
+
+  afterEach(() => {
+    for (const layer of layers.splice(0)) layer.deactivate();
+    document.body.innerHTML = "";
+  });
+
+  it("holds for a layer inside the place or on it, for as long as the layer is active", () => {
+    expect(holdsEscapeLayer(byId("place"))).toBe(false);
+    for (const id of ["inside", "place"]) {
+      const layer = open(() => [byId(id)]);
+      expect(holdsEscapeLayer(byId("place"))).toBe(true);
+      layer.deactivate();
+      expect(holdsEscapeLayer(byId("place"))).toBe(false);
+    }
+  });
+
+  it("does not hold for a layer around the place, beside it, or with no element", () => {
+    open(() => [document.body, byId("outside"), null]);
+    open(() => []);
+    expect(holdsEscapeLayer(byId("place"))).toBe(false);
+  });
+
+  it("holds when one region of several is inside", () => {
+    open(() => [null, byId("outside"), byId("inside")]);
+    expect(holdsEscapeLayer(byId("place"))).toBe(true);
+  });
+
+  it("follows what the layer inside claims, press by press", () => {
+    let claiming = false;
+    open(
+      () => [byId("inside")],
+      () => claiming,
+    );
+    expect(holdsEscapeLayer(byId("place"))).toBe(false);
+    claiming = true;
+    expect(holdsEscapeLayer(byId("place"))).toBe(true);
+  });
+
+  it("holds under a more recent layer outside the place, which takes the press first", () => {
+    open(() => [byId("inside")]);
+    open(() => [byId("outside")]);
+    expect(holdsEscapeLayer(byId("place"))).toBe(true);
   });
 });

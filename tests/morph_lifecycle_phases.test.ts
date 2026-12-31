@@ -7,6 +7,7 @@ import { DrawerController } from "../src/controllers/drawer_controller";
 import { OverflowMenuController } from "../src/controllers/overflow_menu_controller";
 import { PreviewGuardController } from "../src/controllers/preview_guard_controller";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { flushMicrotasks } from "./helpers/timing";
 
 /** Morph output repair preserves live deadlines, pauses, ownership and modal state. */
 describe("morph lifecycle phases", () => {
@@ -411,7 +412,9 @@ describe("morph lifecycle phases", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(instance.openValue).toBe(false);
     expect(previous.dataset.state).toBe("closed");
-    expect(replacement.dataset.state).toBe("open");
+    expect(previous.hidden).toBe(true);
+    expect(replacement.dataset.state).toBe("closed");
+    expect(replacement.hidden).toBe(true);
     expect(dispatch).not.toHaveBeenCalled();
     previous.remove();
     await vi.advanceTimersByTimeAsync(0);
@@ -432,6 +435,7 @@ describe("morph lifecycle phases", () => {
     instance.open();
     expect(output(root).dataset.state).toBe("open");
     instance.disconnect();
+    await flushMicrotasks();
     instance.panelTargetDisconnected(output(root));
     expect(output(root).dataset.state).toBe("open");
     expect(output(root).hidden).toBe(false);

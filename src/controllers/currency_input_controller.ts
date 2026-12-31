@@ -4,10 +4,13 @@ import {
   CompositionTracker,
   isCompositionInputType,
 } from "../utils/composition_tracker";
+import { DetachGate } from "../utils/detach_gate";
 import { halfWidthChar } from "../utils/half_width";
+import { HeldTarget } from "../utils/held_target";
 import { intlFormatter } from "../utils/intl_format";
 import { ListenerSet } from "../utils/listener_set";
 import { resolveLocale } from "../utils/locale";
+import { followMorphs, unlessByMorph } from "../utils/morph_in_progress";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import type { NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -77,7 +80,8 @@ const FALLBACK_LOCALE = "en-US";
  * re-rounds the committed amount, a display target swapped in holding another
  * amount, a reconnect that rounds an entry left unrounded mid-typing, or a move
  * that ends a composition before its `compositionend`. Connecting over a
- * server-rendered value reports neither.
+ * server-rendered value reports neither, except an amount that a morph changed
+ * as it moved the element.
  *
  * @remarks
  * Behavior only — no styling, no validation (range/required belong to the
@@ -169,13 +173,9 @@ export class CurrencyInputController extends Controller<HTMLElement> {
   static actions = ["format", "onInput"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly displayTarget: HTMLInputElement;
   declare readonly displayTargets: HTMLInputElement[];
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly srValueTarget: HTMLElement;
-  declare readonly hasDisplayTarget: boolean;
-  declare readonly hasFieldTarget: boolean;
-  declare readonly hasSrValueTarget: boolean;
+  declare readonly fieldTargets: HTMLInputElement[];
+  declare readonly srValueTargets: HTMLElement[];
   declare localeValue: string;
   declare currencyValue: string;
   declare precisionValue: number;
@@ -188,6 +188,10 @@ export class CurrencyInputController extends Controller<HTMLElement> {
   /** Formatter preparation is independent of accepting the display's text. */
   #configured = false;
   readonly #listeners = new ListenerSet();
+  /** The display in charge, and the places the value is mirrored to. */
+  readonly #displays = new HeldTarget(this, "display", () => this.displayTargets);
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
+  readonly #srValues = new HeldTarget(this, "srValue", () => this.srValueTargets);
   /**
    * Whether the declarations the page carries differ, by value, from the ones taken in,
    * as the last mid-composition pass read them. Passes read the declarations, the end
@@ -202,6 +206,8 @@ export class CurrencyInputController extends Controller<HTMLElement> {
   );
   /** The display associated with the committed value and active separators. */
   #renderedDisplay: HTMLInputElement | null = null;
+  /** Tells a move within the page from a detach, after which a composition can have begun. */
+  readonly #gate = new DetachGate();
   /**
    * The display rendered last, once it has left the display targets. The first
    * classification after it is back in charge, whichever entry point runs it, treats it
@@ -354,14 +360,15 @@ export class CurrencyInputController extends Controller<HTMLElement> {
       return;
     }
     // With nothing to read, the next display takes the declarations in before reading.
-    if (!this.hasDisplayTarget) return;
-    const { scan, anchor } = this.#readDisplay();
-    if (document.activeElement === this.displayTarget) {
+    const display = this.#display;
+    if (!display) return;
+    const { scan, anchor } = this.#readDisplay(display);
+    if (document.activeElement === display) {
       const formatted = this.#render(scan.parts);
-      this.#showAtCaret(formatted, anchor);
+      this.#showAtCaret(display, formatted, anchor);
       this.#reflect(scan.value, formatted, "reconcile");
     } else {
-      this.#renderFixed(scan.value, "reconcile");
+      this.#renderFixed(display, scan.value, "reconcile");
     }
   }
 
@@ -371,11 +378,10 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * is read before they change; any other text is the page's, written for the
    * declarations it carries, so it is read after.
    */
-  #readDisplay(): Reading {
-    const text = this.displayTarget.value;
-    const own = this.#showsOwnRendering(this.displayTarget) ? this.#read(text) : null;
+  #readDisplay(display: HTMLInputElement): Reading {
+    const own = this.#showsOwnRendering(display) ? this.#read(display) : null;
     this.#revalidate();
-    return own ?? this.#read(text);
+    return own ?? this.#read(display);
   }
 
   /** Whether `display` is the one this controller rendered last and still shows that text. */
@@ -388,18 +394,23 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * target. One with no source, such as a direct call, acts on the display in charge.
    */
   #inCharge(source: EventTarget | null): boolean {
-    return source === null || (this.hasDisplayTarget && source === this.displayTarget);
+    return source === null || source === this.#display;
   }
 
-  /** Scans `text` and counts the caret's significant characters with the separators in force. */
-  #read(text: string): Reading {
+  /** The display in charge, or the last one that was while none resolves. */
+  get #display(): HTMLInputElement | null {
+    return this.#displays.resolve();
+  }
+
+  /** Scans the text and counts the caret's significant characters with the separators in force. */
+  #read(display: HTMLInputElement): Reading {
     return {
-      scan: this.#scan(text),
-      anchor: this.#significantBefore(text, this.displayTarget.selectionStart),
+      scan: this.#scan(display.value),
+      anchor: this.#significantBefore(display.value, display.selectionStart),
     };
   }
 
-  readonly #morph = new MorphRenderWatcher(() => this.#applyValueChange());
+  readonly #morph = new MorphRenderWatcher(() => this.#applyValueChange(), { acrossMoves: true });
 
   /**
    * Takes in the declarations the page carries now and normalizes the display
@@ -412,11 +423,24 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * `precision` changed meanwhile or the entry was left unrounded mid-typing, and
    * a move the rounding causes is reported as `reconcile`. Any other text is the
    * page's, written for the declarations it carries, so it is read with them.
+   *
+   * A display the user is in that only moved within the page, still showing that rendering, is
+   * not rounded: the user goes on typing.
+   *
+   * As a morph moves the element, the display is left to the pass it resumes, which reads it
+   * as it does where the element stays, and reports a value that moved.
    */
   override connect(): void {
+    followMorphs();
+    this.#displays.connect();
+    this.#fields.connect();
+    this.#srValues.connect();
+    const isResuming = this.#morph.isResuming(this.element);
     this.#morph.observe(this.element);
     this.#listeners.add(this.element, "turbo:before-morph-attribute", this.#protectUnsettled);
     this.#started = true;
+    // The gate's probe takes nothing down here, so a move need not cancel it.
+    const isMove = this.#gate.pending;
     if (!this.#configured) this.#revalidate();
     // A display that moved here with its conversion keeps it; a change the move carried
     // in waits for the conversion's end, which reads what was typed against the
@@ -427,19 +451,27 @@ export class CurrencyInputController extends Controller<HTMLElement> {
     }
     // The fixed-precision rendering below rounds whatever `format` asked for.
     this.#formatHeld = null;
-    if (this.#holdUnsettled(true)) return;
+    // Nobody can have begun to compose in a display that only moved.
+    if (isMove) this.#departed = null;
+    if (this.#holdUnsettled(!isMove) || isResuming) return;
+    const display = this.#display;
+    const isIn = isMove && display !== null && document.activeElement === display;
+    if (isIn && this.#showsOwnRendering(display)) {
+      this.#applyValueChange();
+      return;
+    }
     this.#revalidate();
-    if (!this.hasDisplayTarget) return;
-    if (this.#showsOwnRendering(this.displayTarget)) {
-      this.#renderFixed(this.#lastValue, "reconcile");
+    if (!display) return;
+    if (this.#showsOwnRendering(display)) {
+      this.#renderFixed(display, this.#lastValue, "reconcile");
       return;
     }
     // Seed the baseline with the *rounded* initial value: the idempotent
     // connect-time reformat describes the value the page rendered, so it
     // reports nothing.
-    const { value } = this.#scan(this.displayTarget.value);
+    const { value } = this.#scan(display.value);
     this.#lastValue = value === null ? null : round(value, this.#precision);
-    this.#renderFixed(value, "reconcile");
+    this.#renderFixed(display, value, "reconcile");
   }
 
   /**
@@ -449,6 +481,7 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * keeps its conversion for the reconnect, and its text is left alone.
    */
   override disconnect(): void {
+    this.#gate.disconnected(this, () => {});
     this.#morph.disconnect();
     this.#listeners.dispose();
     const composing = this.#composition.composingElement();
@@ -485,7 +518,7 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    */
   displayTargetConnected(target: HTMLInputElement): void {
     this.#composition.observe(target);
-    if (!this.#started || !this.hasDisplayTarget || this.displayTarget !== target) return;
+    if (!this.#started || this.#display !== target) return;
     this.#applyValueChange();
   }
 
@@ -509,10 +542,8 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * back in charge, is not remembered; one that leaves with the controller element is.
    */
   displayTargetDisconnected(target: HTMLInputElement): void {
-    if (
-      target === this.#renderedDisplay &&
-      !(this.#started && this.hasDisplayTarget && this.displayTarget === target)
-    ) {
+    this.#displays.depart(target);
+    if (target === this.#renderedDisplay && !(this.#started && this.#display === target)) {
       this.#departed = target;
     }
     const composing = this.#composition.composingElement() === target;
@@ -539,28 +570,30 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    */
   #endUntrackedComposition(display: EventTarget | null): void {
     const round = this.#takeFormatHeld(display);
-    if (this.hasDisplayTarget && this.displayTarget === display) {
-      this.#reformat(round, "reconcile");
-    }
+    if (display !== null && this.#display === display) this.#reformat(round, "reconcile");
   }
 
   /** Syncs a late-arriving hidden field without touching the display or events. */
   fieldTargetConnected(): void {
+    this.#fields.resolve();
     if (this.#started) this.#resync();
   }
 
   /** Syncs the hidden field that stays when an earlier one leaves, silently. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     if (this.#started) this.#resync();
   }
 
   /** Syncs a late-arriving screen-reader span the same way. */
   srValueTargetConnected(): void {
+    this.#srValues.resolve();
     if (this.#started) this.#resync();
   }
 
   /** Syncs the screen-reader span that stays when an earlier one leaves, silently. */
-  srValueTargetDisconnected(): void {
+  srValueTargetDisconnected(span: HTMLElement): void {
+    this.#srValues.depart(span);
     if (this.#started) this.#resync();
   }
 
@@ -580,9 +613,8 @@ export class CurrencyInputController extends Controller<HTMLElement> {
     if (event && this.#composition.consumesConfirmedInput(event)) return;
     const input = event as InputEvent | undefined;
     if (this.#composition.isComposing(input) || isCompositionInputType(input?.inputType)) {
-      if (this.#composition.composingElement() === null && this.hasDisplayTarget) {
-        this.#beginUnsettled(this.displayTarget);
-      }
+      const display = this.#display;
+      if (this.#composition.composingElement() === null && display) this.#beginUnsettled(display);
       return;
     }
     const unsettled = this.#unsettled !== null;
@@ -611,19 +643,24 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * reported.
    */
   format(event?: Event): void {
+    unlessByMorph(event, () => this.#format(event));
+  }
+
+  /** Rounds the display in charge for `event`, or holds the rounding, as {@link format} says. */
+  #format(event: Event | undefined): void {
     if (!this.#inCharge(event?.target ?? null)) return;
     // The classification below forgets the display rendered last once it is back in charge.
-    const returned = this.hasDisplayTarget && this.displayTarget === this.#departed;
+    const inCharge = this.#display;
+    const returned = inCharge === this.#departed;
     this.#holdUnsettled(false);
     // A blur can precede the target callback that would notice this arrival.
     if (
-      this.hasDisplayTarget &&
-      (this.displayTarget !== this.#renderedDisplay ||
-        (returned && !this.#showsOwnRendering(this.displayTarget))) &&
+      inCharge &&
+      (inCharge !== this.#renderedDisplay || (returned && !this.#showsOwnRendering(inCharge))) &&
       (event?.type === "blur" || event?.type === "focusout") &&
-      this.#composition.composingElement() !== this.displayTarget
+      this.#composition.composingElement() !== inCharge
     ) {
-      this.#beginUnsettled(this.displayTarget);
+      this.#beginUnsettled(inCharge);
     }
     if (this.#unsettled !== null) {
       this.#formatHeld = { display: this.#unsettled, heard: false };
@@ -631,12 +668,9 @@ export class CurrencyInputController extends Controller<HTMLElement> {
     }
     if (this.#composition.isComposing(event as CompositionSignal | undefined)) {
       const composing = this.#composition.composingElement();
-      const display =
-        composing ?? event?.target ?? (this.hasDisplayTarget ? this.displayTarget : null);
+      const display = composing ?? event?.target ?? inCharge;
       this.#formatHeld = display === null ? null : { display, heard: composing !== null };
-      if (composing === null && this.hasDisplayTarget && display === this.displayTarget) {
-        this.#beginUnsettled(this.displayTarget);
-      }
+      if (composing === null && inCharge && display === inCharge) this.#beginUnsettled(inCharge);
     } else {
       this.#formatHeld = null;
       this.#reformat(true, "edit");
@@ -660,15 +694,12 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * rendering, or a composition in a display behind, waits for that composition's end.
    */
   #readPageText(composing: EventTarget): void {
-    if (
-      this.#unsettled !== null ||
-      !this.#inCharge(composing) ||
-      this.#showsOwnRendering(this.displayTarget)
-    )
+    const display = this.#display;
+    if (this.#unsettled !== null || display !== composing || this.#showsOwnRendering(display))
       return;
-    const { scan } = this.#readDisplay();
-    this.#displayText.remember(this.displayTarget, this.displayTarget.value);
-    this.#renderedDisplay = this.displayTarget;
+    const { scan } = this.#readDisplay(display);
+    this.#displayText.remember(display, display.value);
+    this.#renderedDisplay = display;
     this.#reflect(scan.value, this.#render(scan.parts), "reconcile");
   }
 
@@ -678,18 +709,19 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * field, the screen-reader span, and the event `cause` selects.
    */
   #reformat(fixedPrecision: boolean, cause: Cause): void {
-    if (!this.hasDisplayTarget || this.#unsettled === this.displayTarget) return;
-    const raw = this.displayTarget.value;
+    const display = this.#display;
+    if (!display || this.#unsettled === display) return;
+    const raw = display.value;
     const { parts, value } = this.#scan(raw);
 
     if (fixedPrecision) {
       // Blur with no digits (an abandoned sign or dot) clears the entry.
-      this.#renderFixed(value, cause);
+      this.#renderFixed(display, value, cause);
       return;
     }
 
     const formatted = this.#render(parts);
-    this.#showAtCaret(formatted, this.#significantBefore(raw, this.displayTarget.selectionStart));
+    this.#showAtCaret(display, formatted, this.#significantBefore(raw, display.selectionStart));
     this.#reflect(value, formatted, cause);
   }
 
@@ -698,35 +730,35 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * that moves keeps the caret just after the `anchor`-th significant character;
    * text that stays leaves the caret and any selection alone.
    */
-  #showAtCaret(formatted: string, anchor: number | null): void {
-    if (formatted !== this.displayTarget.value) {
-      this.displayTarget.value = formatted;
-      if (anchor !== null) this.#restoreCaret(formatted, anchor);
+  #showAtCaret(display: HTMLInputElement, formatted: string, anchor: number | null): void {
+    if (formatted !== display.value) {
+      display.value = formatted;
+      if (anchor !== null) this.#restoreCaret(display, formatted, anchor);
     }
-    this.#displayText.remember(this.displayTarget, formatted);
-    this.#renderedDisplay = this.displayTarget;
+    this.#displayText.remember(display, formatted);
+    this.#renderedDisplay = display;
   }
 
   /**
    * Shows `value` at the fixed precision — an empty display for no value — and
    * reports a move under the event `cause` selects.
    */
-  #renderFixed(value: number | null, cause: Cause): void {
+  #renderFixed(display: HTMLInputElement, value: number | null, cause: Cause): void {
     if (value === null) {
-      this.#show("");
+      this.#show(display, "");
       this.#reflect(null, "", cause);
       return;
     }
     const rounded = round(value, this.#precision);
     const formatted = this.#fixed.format(rounded);
-    this.#show(formatted);
+    this.#show(display, formatted);
     this.#reflect(rounded, formatted, cause);
   }
 
   /** Writes `text` to the display as this controller's own rendering. */
-  #show(text: string): void {
-    this.#displayText.write(this.displayTarget, text);
-    this.#renderedDisplay = this.displayTarget;
+  #show(display: HTMLInputElement, text: string): void {
+    this.#displayText.write(display, text);
+    this.#renderedDisplay = display;
   }
 
   /**
@@ -739,7 +771,7 @@ export class CurrencyInputController extends Controller<HTMLElement> {
   }
 
   /** Restores the caret to sit just after the n-th significant character. */
-  #restoreCaret(formatted: string, significantBefore: number): void {
+  #restoreCaret(display: HTMLInputElement, formatted: string, significantBefore: number): void {
     let seen = 0;
     let position = formatted.length;
     for (let i = 0; i < formatted.length; i++) {
@@ -750,7 +782,7 @@ export class CurrencyInputController extends Controller<HTMLElement> {
       if (this.#isSignificant(formatted[i] as string)) seen += 1;
     }
     try {
-      this.displayTarget.setSelectionRange(position, position);
+      display.setSelectionRange(position, position);
     } catch {
       // Some hosts disallow selection on certain input states; the value is
       // already correct, so a failed caret restore is non-fatal.
@@ -794,10 +826,12 @@ export class CurrencyInputController extends Controller<HTMLElement> {
   /** Writes the normalized value to the field, the SR span, and the empty hook. */
   #write(value: number | null): void {
     const isEmpty = value === null;
-    if (this.hasFieldTarget) this.fieldTarget.value = isEmpty ? "" : String(value);
-    if (this.hasSrValueTarget) {
-      this.srValueTarget.textContent = isEmpty ? "" : this.#accessible.format(value);
-    }
+    this.#fields.show((field) => {
+      field.value = isEmpty ? "" : String(value);
+    });
+    this.#srValues.show((span) => {
+      span.textContent = isEmpty ? "" : this.#accessible.format(value);
+    });
     this.element.toggleAttribute(`data-${this.identifier}-empty`, isEmpty);
   }
 
@@ -857,13 +891,14 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    * last committed.
    */
   #resync(): void {
-    if (!this.hasDisplayTarget) return;
+    const display = this.#display;
+    if (!display) return;
     const unsettled = this.#trackUnsettled(false);
     if (this.#renderedDisplay === null) return;
     const value =
       unsettled || this.#composition.isComposing()
         ? this.#lastValue
-        : this.#scan(this.displayTarget.value).value;
+        : this.#scan(display.value).value;
     this.#write(value);
   }
 
@@ -886,8 +921,8 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    */
   #trackUnsettled(arriving: boolean): boolean {
     this.#forgetUnsettledOwner();
-    if (!this.hasDisplayTarget) return false;
-    const display = this.displayTarget;
+    const display = this.#display;
+    if (!display) return false;
     const returned = display === this.#departed;
     if (returned) this.#departed = null;
     if (
@@ -913,11 +948,8 @@ export class CurrencyInputController extends Controller<HTMLElement> {
 
   /** Pending text and rounding belong to one display, never its successor. */
   #forgetUnsettledOwner(): void {
-    if (
-      this.#unsettled !== null &&
-      this.hasDisplayTarget &&
-      this.#unsettled !== this.displayTarget
-    ) {
+    const display = this.#display;
+    if (this.#unsettled !== null && display && this.#unsettled !== display) {
       if (this.#formatHeld?.display === this.#unsettled) this.#formatHeld = null;
       this.#unsettled = null;
     }
@@ -964,8 +996,8 @@ export class CurrencyInputController extends Controller<HTMLElement> {
    */
   #owed(composed: EventTarget | null): boolean {
     if (this.#declarationsHeld) return true;
-    if (!this.hasDisplayTarget) return false;
-    const display = this.displayTarget;
+    const display = this.#display;
+    if (!display) return false;
     return (
       display !== this.#renderedDisplay ||
       (display !== composed && !this.#showsOwnRendering(display))

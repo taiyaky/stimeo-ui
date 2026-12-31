@@ -2,22 +2,33 @@
     consumer authored while the button is disabled. The busy ↔ ready transition
     goes to the shared stimeo--announcer your app seats once, in its layout,
     where it is read without moving focus; aria-busy stays state the reader can
-    query, not a notification. demo.js dispatches turbo:submit-start and
-    turbo:submit-end around a simulated request. %>
+    query, not a notification.
+    demos--submit-once is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/submit_once.
+    Save it as app/javascript/controllers/demos/submit_once_controller.js.
+    It dispatches turbo:submit-start and turbo:submit-end around a simulated request,
+    and the button stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
 <% announce_start = t("components.submit_once.demo.announce_start") %>
 <% announce_ready = t("components.submit_once.demo.announce_ready") %>
 <% submit_label = t("components.submit_once.demo.submit") %>
 <% busy_label = t("components.submit_once.demo.busy") %>
 <div class="submit-once-demo">
   <form
-    data-controller="stimeo--submit-once"
+    data-controller="stimeo--submit-once demos--submit-once"
+    data-action="submit->demos--submit-once#save
+                 stimeo--submit-once:end->demos--submit-once#enable"
+    data-stimeo--submit-once-restore-focus-value="true"
     data-stimeo--submit-once-announce-text-value="<%= announce_start %>"
     data-stimeo--submit-once-announce-ready-text-value="<%= announce_ready %>">
     <label class="submit-once-demo__field">
       <span><%= t("components.submit_once.demo.label") %></span>
-      <input type="text" name="title" class="submit-once-demo__input">
+      <input type="text" name="title" class="demo-input submit-once-demo__input">
     </label>
-    <button type="submit" class="demo-trigger" data-stimeo--submit-once-target="submit">
+    <button type="submit" class="demo-trigger" disabled autocomplete="off"
+            data-stimeo--submit-once-target="submit"
+            data-demos--submit-once-target="submit"
+            data-action="turbo:morph-element->demos--submit-once#enable">
       <span data-stimeo--submit-once-target="idle"><%= submit_label %></span>
       <span data-stimeo--submit-once-target="busy" hidden><%= busy_label %></span>
     </button>

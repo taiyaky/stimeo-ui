@@ -8,6 +8,7 @@ import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link DropdownController}, run in happy-dom (browserless).
@@ -17,15 +18,17 @@ import { flushMicrotasks, tick } from "./helpers/timing";
 describe("DropdownController", () => {
   let application: Application;
 
-  beforeEach(async () => {
-    document.body.innerHTML = `
+  const page = (menuAttributes = "") => `
       <div data-controller="stimeo--dropdown">
         <button data-stimeo--dropdown-target="trigger"
                 aria-expanded="false"
                 data-action="stimeo--dropdown#toggle">Menu</button>
-        <div data-stimeo--dropdown-target="menu"><a href="#">Item</a></div>
+        <div data-stimeo--dropdown-target="menu" ${menuAttributes}><a href="#">Item</a></div>
       </div>
       <a href="#" id="outside">outside</a>`;
+
+  beforeEach(async () => {
+    document.body.innerHTML = page();
     application = Application.start();
     application.register("stimeo--dropdown", DropdownController);
     await tick();
@@ -322,12 +325,13 @@ describe("DropdownController", () => {
 
   // --- Disconnect teardown check --------
 
-  it("properly disconnects without errors even when the menu is open", () => {
+  it("properly disconnects without errors even when the menu is open", async () => {
     trigger().click();
     expect(menu().hidden).toBe(false);
 
     // Direct invocation makes listener removal deterministic without waiting for MutationObserver.
     controller().disconnect();
+    await flushMicrotasks();
 
     document.body.click();
     expect(menu().hidden).toBe(false);
@@ -336,64 +340,54 @@ describe("DropdownController", () => {
     expect(menu().hidden).toBe(false);
   });
 
-  // --- A morph that keeps the elements ---
+  // --- A morph ---
 
-  describe("a morph that keeps the elements", () => {
-    /** Puts the server's markup back on the trigger and the menu, as Turbo's morph does. */
-    const morph = () => {
-      for (const element of [trigger(), menu()]) {
-        for (const name of element.getAttributeNames()) {
-          if (name.endsWith("-lease")) element.removeAttribute(name);
-        }
-      }
-      menu().removeAttribute("hidden");
-      menu().removeAttribute("id");
-      trigger().setAttribute("aria-expanded", "false");
-      trigger().removeAttribute("aria-controls");
-      root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+  describe("a morph", () => {
+    /** The server's markup, with `attributes` on the menu: none names it, and none hides it. */
+    const page = (attributes = "") => {
+      const rendered = root().cloneNode(false) as HTMLElement;
+      rendered.innerHTML = `
+        <button data-stimeo--dropdown-target="trigger" aria-expanded="false"
+                data-action="stimeo--dropdown#toggle">Menu</button>
+        <div ${attributes} data-stimeo--dropdown-target="menu"><a href="#">Item</a></div>`;
+      return rendered;
     };
+    const morph = () => morphElement(root(), page());
 
-    it("keeps a closed dropdown closed and its trigger naming the menu", async () => {
-      const events = captureStateEvents("stimeo--dropdown");
-      morph();
-      await flushMicrotasks();
+    it.each([
+      ["closed", 0],
+      ["open", 1],
+    ])(
+      "leaves a menu without an id closed that was %s, and its trigger naming it",
+      async (_, clicks) => {
+        for (let click = 0; click < clicks; click += 1) trigger().click();
+        const events = captureStateEvents("stimeo--dropdown");
 
-      expect(menu().hidden).toBe(true);
-      expect(trigger().getAttribute("aria-expanded")).toBe("false");
-      expect(menu().id).not.toBe("");
-      expect(trigger().getAttribute("aria-controls")).toBe(menu().id);
-      expect(events.seen).toEqual([]);
-      events.stop();
-    });
+        morph();
+        await flushMicrotasks();
 
-    it("keeps an open dropdown open and described", async () => {
+        expect(menu().hidden).toBe(true);
+        expect(trigger().getAttribute("aria-expanded")).toBe("false");
+        expect(menu().id).not.toBe("");
+        expect(trigger().getAttribute("aria-controls")).toBe(menu().id);
+        expect(events.seen).toEqual([]);
+        events.stop();
+      },
+    );
+
+    it("keeps a menu open that has come for the one the user opened", async () => {
+      const named = () => page('id="menu" hidden');
+      root().replaceWith(named());
+      await tick();
       trigger().click();
-      expect(menu().hidden).toBe(false);
-      const events = captureStateEvents("stimeo--dropdown");
-
-      morph();
-      await flushMicrotasks();
-
-      expect(menu().hidden).toBe(false);
-      expect(trigger().getAttribute("aria-expanded")).toBe("true");
-      expect(events.seen).toEqual([]);
-      events.stop();
-      keyboardPress(document.activeElement as HTMLElement, "Escape");
-      expect(menu().hidden).toBe(true);
-    });
-
-    it("preserves the transferred open state through a morph", async () => {
-      trigger().click();
-      const old = menu();
-      old.remove();
-      controller().menuTargetDisconnected(old);
-      const arrived = document.createElement("div");
-      arrived.setAttribute("data-stimeo--dropdown-target", "menu");
+      menu().remove();
+      await tick();
+      const arrived = query("#menu", named());
       root().append(arrived);
-      controller().menuTargetConnected();
+      await tick();
       expect(arrived.hidden).toBe(false);
 
-      morph();
+      morphElement(root(), named());
       await flushMicrotasks();
 
       expect(menu()).toBe(arrived);
@@ -401,24 +395,24 @@ describe("DropdownController", () => {
       expect(trigger().getAttribute("aria-expanded")).toBe("true");
     });
 
-    it("repairs nothing when no menu is left", async () => {
-      const old = menu();
-      old.remove();
-      controller().menuTargetDisconnected(old);
+    it("shows the server's markup once the controller has disconnected", async () => {
+      controller().disconnect();
+      morph();
+      await flushMicrotasks();
+
+      expect(menu().hidden).toBe(false);
+    });
+
+    it("writes nothing when no menu is left", async () => {
+      menu().remove();
       await tick();
 
-      root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      const rendered = root().cloneNode(true) as HTMLElement;
+      morphElement(root(), rendered);
       await flushMicrotasks();
 
       expect(trigger().getAttribute("aria-expanded")).toBe("false");
       expect(root().querySelector("[data-stimeo--dropdown-target='menu']")).toBeNull();
-    });
-
-    it("stops repairing once disconnected", async () => {
-      controller().disconnect();
-      morph();
-      await flushMicrotasks();
-      expect(menu().hidden).toBe(false);
     });
   });
 
@@ -430,6 +424,12 @@ describe("DropdownController", () => {
    * leaves in a later task — carries that state, silently.
    */
   describe("a trigger or a menu that takes over", () => {
+    // The server names the menu, which tells one it renders later to be the same item.
+    beforeEach(async () => {
+      document.body.innerHTML = page('id="served"');
+      await tick();
+    });
+
     /** A server-rendered copy of the trigger that still reads closed and names no menu. */
     const staleTrigger = (): HTMLButtonElement => {
       const copy = trigger().cloneNode(true) as HTMLButtonElement;
@@ -437,10 +437,11 @@ describe("DropdownController", () => {
       copy.removeAttribute("aria-controls");
       return copy;
     };
-    /** A server-rendered copy of the menu with `hidden` as given and no id. */
-    const staleMenu = (hidden: boolean): HTMLElement => {
+    /** A server-rendered copy of the menu with `hidden` as given: the same item by its id. */
+    const staleMenu = (hidden: boolean, id = menu().id): HTMLElement => {
       const copy = menu().cloneNode(true) as HTMLElement;
       copy.removeAttribute("id");
+      if (id) copy.id = id;
       copy.hidden = hidden;
       return copy;
     };
@@ -522,10 +523,12 @@ describe("DropdownController", () => {
     });
 
     it("points the aria-controls it supplied at the menu that takes over", async () => {
-      const successor = staleMenu(true);
+      const successor = staleMenu(true, "");
+      const former = menu().id;
       menu().replaceWith(successor);
       await tick();
 
+      expect(successor.id).not.toBe(former);
       expect(successor.id).toMatch(/^stimeo--dropdown-menu-/);
       expect(trigger().getAttribute("aria-controls")).toBe(successor.id);
     });

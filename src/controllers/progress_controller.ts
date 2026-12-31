@@ -1,19 +1,25 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { AttributeLease } from "../utils/attribute_lease";
 import { eventNumber, type NumericValueEvent } from "../utils/coerce";
+import { DetachGate } from "../utils/detach_gate";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { clampRange, rangeFraction } from "../utils/range";
+import { StylePropertyLease } from "../utils/style_property_lease";
 import { TemplateAttributeLease } from "../utils/template_attribute_lease";
 
 export type { NumericValueEvent } from "../utils/coerce";
+
+/** The custom property that carries the value as a share of its range. */
+const RATIO = "--stimeo--progress-ratio";
 
 /**
  * Headless progress-bar behavior backed by the WAI-ARIA `progressbar` role.
  *
  * Markup contract (identifier: `stimeo--progress`):
- *   <div data-controller="stimeo--progress" role="progressbar"
+ *   <div id="upload" data-controller="stimeo--progress" role="progressbar"
  *        aria-label="Upload" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
  *        data-stimeo--progress-value-value="0"
  *        data-action="progress:set->stimeo--progress#setValue">
@@ -34,12 +40,31 @@ export type { NumericValueEvent } from "../utils/coerce";
  * `aria-valuenow` (per ARIA) so assistive tech treats the bar as indeterminate
  * rather than reading a stale value; the consumer animates the indeterminate look off
  * `data-state="indeterminate"`.
+ *
+ * **A Turbo morph leaves the value `setValue` brought** while the element keeps an authored `id` or
+ * `data-value`, all present keys match, and the server repeats its declaration. Once the server
+ * changes `value` or `indeterminate`, both are shown as it has them, silently, and so is what it
+ * renders on an element with neither identity key.
  */
 export class ProgressController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
   readonly #numbers = new NumberValueReader();
 
-  readonly #valueText = new TemplateAttributeLease<HTMLElement>("aria-valuetext", this.identifier);
+  readonly #valueText = new TemplateAttributeLease<HTMLElement>("aria-valuetext", this);
+
+  /** Owns the `value` Value that `setValue()` writes. */
+  readonly #value = new AttributeLease<HTMLElement>(`data-${this.identifier}-value-value`, this);
+  /** Owns the `indeterminate` Value that `setValue()` takes off. */
+  readonly #indeterminate = new AttributeLease<HTMLElement>(
+    `data-${this.identifier}-indeterminate-value`,
+    this,
+  );
+  /** Own what the element shows of the value. */
+  readonly #min = new AttributeLease<HTMLElement>("aria-valuemin", this);
+  readonly #max = new AttributeLease<HTMLElement>("aria-valuemax", this);
+  readonly #now = new AttributeLease<HTMLElement>("aria-valuenow", this);
+  readonly #state = new AttributeLease<HTMLElement>("data-state", this);
+  readonly #fraction = new StylePropertyLease(RATIO, this);
 
   static override targets = ["bar"];
   static override values = {
@@ -75,21 +100,39 @@ export class ProgressController extends Controller<HTMLElement> {
    * repaint on its own.
    */
   readonly #repaint = new MorphRenderWatcher(() => {
+    this.#followServer();
     this.#render();
   });
 
+  /** What the server had rendered for the two Values when `setValue()` wrote them. */
+  #declared: string | null = null;
+
   override connect(): void {
     this.#repaint.observe(this.element);
+    this.#followServer();
     this.#render();
   }
 
   /**
    * Closes the window in which a queued repaint may still run, and returns
-   * `aria-valuetext` to the authored value unless the page wrote its own meanwhile.
+   * `aria-valuetext` to the authored value unless the page wrote its own meanwhile. An element
+   * that stays without the identifier gets back all the rest as well.
    */
   override disconnect(): void {
     this.#repaint.disconnect();
     this.#valueText.release(this.element);
+    if (!this.element.isConnected || !DetachGate.isDetached(this)) return;
+    this.#fraction.return(this.element);
+    for (const lease of [
+      this.#value,
+      this.#indeterminate,
+      this.#min,
+      this.#max,
+      this.#now,
+      this.#state,
+    ]) {
+      lease.return(this.element);
+    }
   }
 
   /**
@@ -102,8 +145,9 @@ export class ProgressController extends Controller<HTMLElement> {
     const next = eventNumber(event);
     if (next === null) return;
     const value = this.#clamp(next);
-    this.valueValue = value;
-    this.indeterminateValue = false;
+    this.#value.write(this.element, String(value));
+    this.#indeterminate.write(this.element, "false");
+    this.#declared = this.#serverPair;
     this.#render();
     this.dispatch("change", { detail: { value, ratio: this.#ratio } });
     if (value >= this.#safeMax) {
@@ -112,6 +156,23 @@ export class ProgressController extends Controller<HTMLElement> {
         fillTemplate(this.announceTextValue, { value, percent: Math.round(this.#ratio * 100) }),
       );
     }
+  }
+
+  /** What the server rendered last for the two Values `setValue()` writes. */
+  get #serverPair(): string {
+    const pair = [this.#value, this.#indeterminate].map((lease) => lease.served(this.element));
+    return JSON.stringify(pair);
+  }
+
+  /**
+   * Gives both Values back once the server has rendered either anew: how far a task is and whether
+   * that is known are one answer, and half of the page's with half of the server's is nobody's.
+   */
+  #followServer(): void {
+    if (this.#declared === null || this.#declared === this.#serverPair) return;
+    this.#declared = null;
+    this.#value.return(this.element);
+    this.#indeterminate.return(this.element);
   }
 
   /** Repaints when application code (or a Turbo morph) changes `indeterminate` at runtime. */
@@ -155,24 +216,24 @@ export class ProgressController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #render(): void {
-    this.element.setAttribute("aria-valuemin", String(this.#safeMin));
-    this.element.setAttribute("aria-valuemax", String(this.#safeMax));
+    this.#min.write(this.element, String(this.#safeMin));
+    this.#max.write(this.element, String(this.#safeMax));
 
     if (this.indeterminateValue) {
-      this.element.removeAttribute("aria-valuenow");
+      this.#now.write(this.element, null);
       // `aria-valuetext` outranks `aria-valuenow` for assistive tech, so a text
       // this controller derived from a value would announce the very number the
       // indeterminate state drops.
       this.#valueText.render(this.element, this.valueTextValue, null);
-      this.element.style.removeProperty("--stimeo--progress-ratio");
-      this.element.setAttribute("data-state", "indeterminate");
+      this.#fraction.write(this.element, null);
+      this.#state.write(this.element, "indeterminate");
       return;
     }
 
     const value = this.#clamp(this.#safeValue);
-    this.element.setAttribute("aria-valuenow", String(value));
-    this.element.style.setProperty("--stimeo--progress-ratio", String(this.#ratio));
-    this.element.setAttribute("data-state", "determinate");
+    this.#now.write(this.element, String(value));
+    this.#fraction.write(this.element, String(this.#ratio));
+    this.#state.write(this.element, "determinate");
     this.#applyValueText(value);
   }
 

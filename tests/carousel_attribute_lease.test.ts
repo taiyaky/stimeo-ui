@@ -2,8 +2,10 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CarouselController } from "../src/controllers/carousel_controller";
 import { AttributeLease } from "../src/utils/attribute_lease";
+import { byId } from "./helpers/dom";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 const markup = `
   <div id="source"><section id="carousel" data-controller="stimeo--carousel">
@@ -69,6 +71,73 @@ describe("Carousel target attribute leases", () => {
     expect(slide.hasAttribute("inert")).toBe(true);
     expect(picker.getAttribute("aria-selected")).toBe("authored-one");
     expect(picker.getAttribute("tabindex")).toBe("7");
+  });
+
+  it("hands focus to the slide that comes back on screen when the controller identifier leaves", async () => {
+    document.body.innerHTML = `
+      <button>Outside</button>
+      <section id="carousel" data-controller="stimeo--carousel">
+        <div data-stimeo--carousel-target="viewport">
+          <div data-stimeo--carousel-target="slide"><button id="first">One</button></div>
+          <div data-stimeo--carousel-target="slide" hidden><button id="second">Two</button></div>
+        </div>
+      </section>`;
+    application = Application.start();
+    application.register("stimeo--carousel", CarouselController);
+    await tick();
+    const root = document.getElementById("carousel") as HTMLElement;
+    const carousel = application.getControllerForElementAndIdentifier(root, "stimeo--carousel");
+    (carousel as CarouselController).next();
+    document.getElementById("second")?.focus();
+    expect(document.activeElement?.id).toBe("second");
+
+    root.removeAttribute("data-controller");
+    await tick();
+
+    expect(document.activeElement?.id).toBe("first");
+  });
+
+  it.each([
+    ["the inner one, then the outer one", ["outer", ""], [[], [], [], ["hidden"]]],
+    ["both at once", [""], [[], [], [], ["hidden"]]],
+    [
+      "the outer one alone",
+      ["inner"],
+      [[], ["data-state=active"], ["data-state=inactive", "hidden", "inert"], ["hidden"]],
+    ],
+  ])("gives the slides back as a morph takes the identifier off %s", async (_, renders, left) => {
+    const slide = (id: string, content: string, attributes = "") =>
+      `<div id="${id}" data-stimeo--carousel-target="slide" ${attributes}>${content}</div>`;
+    const render = (carousels: string) => {
+      const [outer, inner] = ["outer", "inner"].map((id) =>
+        carousels.includes(id) ? `id="${id}" data-controller="stimeo--carousel"` : `id="${id}"`,
+      );
+      const page = document.createElement("main");
+      page.innerHTML = `<section ${outer}>
+        ${slide("one", `<section ${inner}>${slide("a", "A")}${slide("b", "B")}</section>`)}
+        ${slide("two", "Two", "hidden")}</section>`;
+      return page;
+    };
+    const page = render("outer inner");
+    document.body.replaceChildren(page);
+    application = Application.start();
+    application.register("stimeo--carousel", CarouselController);
+    await tick();
+    const shown = () =>
+      ["one", "a", "b", "two"].map((id) =>
+        ["data-state", "hidden", "inert"]
+          .filter((name) => byId(id).hasAttribute(name))
+          .map((name) => [name, byId(id).getAttribute(name)].filter(Boolean).join("=")),
+      );
+
+    for (const carousels of renders) {
+      morphElement(page, render(carousels));
+      await tick();
+      // The slides of the inner carousel are the outer one's once that alone is left.
+      if (carousels === "outer") expect(byId("a").hidden).toBe(true);
+    }
+
+    expect(shown()).toEqual(left);
   });
 
   it("returns leases written to a new pair before target callbacks observe it", async () => {

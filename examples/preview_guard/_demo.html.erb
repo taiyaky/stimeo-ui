@@ -1,8 +1,16 @@
-<%# demo.js sets data-turbo-preview on <html> for 1.5 seconds to simulate a cached
-    preview during a Turbo application visit. While the preview is visible, the guard
-    replaces the balance with its placeholder (—) and hides the timestamp in place. %>
-<div class="preview-guard-demo">
-  <button type="button" class="demo-trigger" data-preview-guard-demo-toggle>
+<%# While Turbo shows a cached preview during an application visit, the guard replaces
+    the balance with its placeholder (—) and hides the timestamp in place.
+    demos--preview-guard is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/preview_guard.
+    Save it as app/javascript/controllers/demos/preview_guard_controller.js.
+    It sets data-turbo-preview on <html> for 1.5 seconds to simulate such a preview, and
+    its button stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
+<div class="preview-guard-demo" data-controller="demos--preview-guard">
+  <button type="button" class="demo-trigger" disabled autocomplete="off"
+          data-demos--preview-guard-target="button"
+          data-action="click->demos--preview-guard#preview
+                       turbo:morph-element->demos--preview-guard#enable">
     <%= t("components.preview_guard.demo.toggle") %>
   </button>
 

@@ -1,4 +1,7 @@
 import { Controller } from "@hotwired/stimulus";
+import { DetachGate } from "../utils/detach_gate";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { StylePropertyLease } from "../utils/style_property_lease";
 
 const DEFAULT_RATIO = "1 / 1";
 const RATIO_PROPERTY = "--stimeo--aspect-ratio";
@@ -23,7 +26,9 @@ const CSS_NUMBER_PATTERN = /^[+-]?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?$/;
  * Behavior only. The value accepts the CSS `<ratio>` forms `"16/9"` and a bare
  * number string (`"1.5"`); it is normalized to `"w / h"` (or the number) and an
  * unparseable value falls back to the default `1 / 1` rather than writing garbage
- * into the custom property. The reflection re-runs when the value changes.
+ * into the custom property. The reflection re-runs when the value changes, and after a Turbo
+ * morph, whose server knows nothing of the property. An element that stays on the page without
+ * the identifier gets its own declaration back.
  */
 export class AspectRatioController extends Controller<HTMLElement> {
   static override values = {
@@ -32,9 +37,33 @@ export class AspectRatioController extends Controller<HTMLElement> {
 
   declare ratioValue: string;
 
-  /** Applies the ratio on connect and whenever the value changes. */
+  /** Owns the custom property on the element. */
+  readonly #ratio = new StylePropertyLease(RATIO_PROPERTY, this);
+  /** Applies the ratio again on what a morph brought. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#apply());
+
+  override connect(): void {
+    this.#morphs.observe(this.element);
+    this.#apply();
+  }
+
+  override disconnect(): void {
+    this.#morphs.disconnect();
+    if (this.element.isConnected && DetachGate.isDetached(this)) this.#ratio.return(this.element);
+  }
+
+  /** Follows a value that changes. */
   ratioValueChanged(): void {
-    this.element.style.setProperty(RATIO_PROPERTY, this.#normalizeRatio(this.ratioValue));
+    this.#apply();
+  }
+
+  /**
+   * Writes the ratio the value declares now.
+   *
+   * @stimeoRenderRoot
+   */
+  #apply(): void {
+    this.#ratio.write(this.element, this.#normalizeRatio(this.ratioValue));
   }
 
   /**

@@ -1,7 +1,8 @@
 import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
 import { setAttributeIfChanged } from "../utils/attribute_write";
-import { commitField, writeField } from "../utils/field_mirror";
+import { commitField, mirrorValue, writeField } from "../utils/field_mirror";
+import { HeldTarget } from "../utils/held_target";
 import { isRtl } from "../utils/logical_scroll";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
@@ -78,10 +79,10 @@ const DEFAULT_MAX = 100;
  * last published. When a Value the page changes at runtime — a Turbo morph or
  * application code — moves the published pair, `reconcile` reports it once per
  * batch with the same detail, so a consumer can tell its user's move from the
- * page's. Connecting reports neither. A move handled before a page write to
- * either end is repainted reads the written pair, so its `change` covers the
- * write as well, and a move that ends on the pair last published reports
- * nothing. An event dispatched from script runs every listener with no
+ * page's. Connecting reports neither, except a pair that a morph changed as it
+ * moved the slider. A move handled before a page write to either end is
+ * repainted reads the written pair, so its `change` covers the write as well,
+ * and a move that ends on the pair last published reports nothing. An event dispatched from script runs every listener with no
  * microtask between them, so a write made just before it, or by a listener
  * that runs ahead of the range slider, is handled that way. An event the
  * browser dispatches runs microtasks between the listeners it calls
@@ -113,6 +114,9 @@ export class RangeSliderController extends Controller<HTMLElement> {
   readonly #numbers = new NumberValueReader();
 
   readonly #fieldWrites = new WeakMap<HTMLInputElement, number>();
+  /** The form fields that submit the pair, and the earlier ones still held. */
+  readonly #startFields = new HeldTarget(this, "startField", () => this.startFieldTargets);
+  readonly #endFields = new HeldTarget(this, "endField", () => this.endFieldTargets);
 
   readonly #moves = new MoveCounter();
   #move = 0;
@@ -137,18 +141,11 @@ export class RangeSliderController extends Controller<HTMLElement> {
   static actions = ["onKeydown", "onPointerDown"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly trackTarget: HTMLElement;
-  declare readonly startThumbTarget: HTMLElement;
+  declare readonly trackTargets: HTMLElement[];
   declare readonly startThumbTargets: HTMLElement[];
-  declare readonly endThumbTarget: HTMLElement;
   declare readonly endThumbTargets: HTMLElement[];
-  declare readonly startFieldTarget: HTMLInputElement;
-  declare readonly endFieldTarget: HTMLInputElement;
-  declare readonly hasTrackTarget: boolean;
-  declare readonly hasStartThumbTarget: boolean;
-  declare readonly hasEndThumbTarget: boolean;
-  declare readonly hasStartFieldTarget: boolean;
-  declare readonly hasEndFieldTarget: boolean;
+  declare readonly startFieldTargets: HTMLInputElement[];
+  declare readonly endFieldTargets: HTMLInputElement[];
   declare minValue: number;
   declare maxValue: number;
   declare stepValue: number;
@@ -160,28 +157,43 @@ export class RangeSliderController extends Controller<HTMLElement> {
   #drag: RangeSliderDrag | null = null;
 
   /**
-   * The pair last published: taken on connect, then moved by each user commit
-   * and by each repaint that reports a page-driven move.
+   * The pair last published: taken on connect, unless a morph moved the slider,
+   * then moved by each user commit and by each repaint that reports a page-driven
+   * move.
    */
   #settled: RangePair = { start: DEFAULT_MIN, end: DEFAULT_MAX };
 
+  /** The track a press is measured on. */
+  readonly #tracks = new HeldTarget(this, "track", () => this.trackTargets);
+  /** The thumbs that show the pair, and the earlier ones still held. */
+  readonly #startThumbs = new HeldTarget(this, "startThumb", () => this.startThumbTargets);
+  readonly #endThumbs = new HeldTarget(this, "endThumb", () => this.endThumbTargets);
+
   /** The current track owns direction; incomplete markup falls back to the root. */
   get #directionElement(): HTMLElement {
-    return this.hasTrackTarget ? this.trackTarget : this.element;
+    return this.#tracks.resolve() ?? this.element;
   }
 
   /**
    * Collapses a morph that swaps render inputs into one repaint, and refuses the
    * pass Stimulus delivers before `connect()`.
    */
-  readonly #repaint = new MorphRenderWatcher(() => this.#render());
+  readonly #repaint = new MorphRenderWatcher(() => this.#render(), { acrossMoves: true });
 
   /**
    * Renders the normalized, ordered pair without writing it back, and takes it
-   * as the baseline, so connecting reports nothing.
+   * as the baseline, so connecting reports nothing. As a morph moves the slider,
+   * both are left to the pass it resumes.
    */
   override connect(): void {
+    this.#tracks.connect();
+    this.#startThumbs.connect();
+    this.#endThumbs.connect();
+    this.#startFields.connect();
+    this.#endFields.connect();
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    if (isResuming) return;
     this.#settled = this.#currentPair(this.#effectiveRange);
     this.#render();
   }
@@ -217,38 +229,48 @@ export class RangeSliderController extends Controller<HTMLElement> {
     this.#repaint.schedule();
   }
 
-  /** Hydrates a replacement start thumb and restores live-drag focus ownership. */
+  /**
+   * Hydrates a replacement start thumb, and gives it a live drag of that end that has no thumb
+   * left, also when it is the dragged one that comes back. One that waits behind another is
+   * left alone until it is the first.
+   */
   startThumbTargetConnected(thumb: HTMLElement): void {
+    if (thumb !== this.#startThumbs.resolve()) return;
     const range = this.#effectiveRange;
     const pair = this.#currentPair(range);
     this.#renderStartThumb(thumb, pair, range);
     this.#renderFractions(pair, range);
-    if (this.#drag?.kind === "start" && this.#drag.thumb === null) {
-      this.#drag.thumb = thumb;
-      thumb.focus();
-    }
+    if (this.#drag?.kind === "start" && this.#drag.left) this.#handOver(this.#drag, thumb);
     this.#repaint.schedule();
   }
 
   /**
-   * Drops a stale start-thumb reference without orphaning the track gesture, and
-   * brings the start thumb that stays to the current pair.
+   * Brings the start thumb that stays to the current pair, and gives it a live drag of the one
+   * that left. It hears of no arrival when it already waited behind that one.
    */
   startThumbTargetDisconnected(thumb: HTMLElement): void {
-    if (this.#drag?.kind === "start" && this.#drag.thumb === thumb) this.#drag.thumb = null;
+    this.#startThumbs.depart(thumb);
+    if (this.#drag?.thumb === thumb) {
+      const next = this.#startThumbs.resolve();
+      if (next) {
+        const range = this.#effectiveRange;
+        this.#renderStartThumb(next, this.#currentPair(range), range);
+        this.#handOver(this.#drag, next);
+      } else {
+        this.#drag.left = true;
+      }
+    }
     this.#repaint.schedule();
   }
 
-  /** Hydrates a replacement end thumb and restores live-drag focus ownership. */
+  /** Hydrates a replacement end thumb as {@link startThumbTargetConnected} does a start one. */
   endThumbTargetConnected(thumb: HTMLElement): void {
+    if (thumb !== this.#endThumbs.resolve()) return;
     const range = this.#effectiveRange;
     const pair = this.#currentPair(range);
     this.#renderEndThumb(thumb, pair, range);
     this.#renderFractions(pair, range);
-    if (this.#drag?.kind === "end" && this.#drag.thumb === null) {
-      this.#drag.thumb = thumb;
-      thumb.focus();
-    }
+    if (this.#drag?.kind === "end" && this.#drag.left) this.#handOver(this.#drag, thumb);
     this.#repaint.schedule();
   }
 
@@ -258,7 +280,8 @@ export class RangeSliderController extends Controller<HTMLElement> {
   }
 
   /** Brings the start field that stays to the current pair when an earlier one leaves. */
-  startFieldTargetDisconnected(): void {
+  startFieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#startFields.depart(field);
     this.#repaint.schedule();
   }
 
@@ -268,28 +291,43 @@ export class RangeSliderController extends Controller<HTMLElement> {
   }
 
   /** Brings the end field that stays to the current pair when an earlier one leaves. */
-  endFieldTargetDisconnected(): void {
+  endFieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#endFields.depart(field);
     this.#repaint.schedule();
   }
 
-  /**
-   * Drops a stale end-thumb reference without orphaning the track gesture, and
-   * brings the end thumb that stays to the current pair.
-   */
+  /** Treats an end thumb that left as {@link startThumbTargetDisconnected} does a start one. */
   endThumbTargetDisconnected(thumb: HTMLElement): void {
-    if (this.#drag?.kind === "end" && this.#drag.thumb === thumb) this.#drag.thumb = null;
+    this.#endThumbs.depart(thumb);
+    if (this.#drag?.thumb === thumb) {
+      const next = this.#endThumbs.resolve();
+      if (next) {
+        const range = this.#effectiveRange;
+        this.#renderEndThumb(next, this.#currentPair(range), range);
+        this.#handOver(this.#drag, next);
+      } else {
+        this.#drag.left = true;
+      }
+    }
     this.#repaint.schedule();
+  }
+
+  /** Takes hold of the track a pointer is measured on when it arrives. */
+  trackTargetConnected(): void {
+    this.#tracks.resolve();
   }
 
   /** Ends a gesture whose geometry target disappeared or ceased being a target. */
   trackTargetDisconnected(track: HTMLElement): void {
+    this.#tracks.depart(track);
     if (this.#drag?.track === track) this.#endDrag();
   }
 
   /**
    * Keyboard stepping for whichever thumb is focused (the action's element). The
    * end it moves is read from that element among every start and end thumb, so a
-   * thumb that coexists behind an earlier one answers its keys too.
+   * thumb that coexists behind an earlier one answers its keys too, and so does one
+   * whose target attribute is away just then.
    */
   onKeydown(event: KeyboardEvent): void {
     if (isReservedArrowChord(event)) return;
@@ -302,8 +340,8 @@ export class RangeSliderController extends Controller<HTMLElement> {
     )
       return;
     const thumb = event.currentTarget as HTMLElement;
-    const isStart = this.startThumbTargets.includes(thumb);
-    const isEnd = this.endThumbTargets.includes(thumb);
+    const isStart = this.#startThumbs.ownerOf(thumb) !== null;
+    const isEnd = this.#endThumbs.ownerOf(thumb) !== null;
     const effectiveRange = this.#effectiveRange;
     const pair = this.#currentPair(effectiveRange);
     let kind: RangeThumb;
@@ -365,16 +403,10 @@ export class RangeSliderController extends Controller<HTMLElement> {
 
   /** Begins a pointer drag on the track, moving the thumb nearest the press. */
   onPointerDown(event: PointerEvent): void {
-    if (
-      event.button !== 0 ||
-      this.#drag ||
-      !this.hasTrackTarget ||
-      !this.hasStartThumbTarget ||
-      !this.hasEndThumbTarget
-    ) {
-      return;
-    }
-    const track = this.trackTarget;
+    const track = this.#tracks.resolve();
+    const startThumb = this.#startThumbs.resolve();
+    const endThumb = this.#endThumbs.resolve();
+    if (event.button !== 0 || this.#drag || !track || !startThumb || !endThumb) return;
     // Resolve the direction once for the whole gesture: reading it per move
     // would query computed style on every frame, and a drag that flipped
     // mid-gesture would be incoherent anyway.
@@ -385,17 +417,13 @@ export class RangeSliderController extends Controller<HTMLElement> {
 
     // Pick the nearer thumb. An ordinary midpoint tie stays deterministic on
     // start; an overlapped pair uses the press direction so it can expand.
-    // Only read a target getter behind its has*Target guard — Stimulus throws
-    // when an absent target is accessed.
     const pair = this.#currentPair(this.#effectiveRange);
     const kind = this.#nearestThumb(value, pair);
-    let thumb: HTMLElement;
-    if (kind === "start") thumb = this.startThumbTarget;
-    else thumb = this.endThumbTarget;
+    const thumb = kind === "start" ? startThumb : endThumb;
     this.#moveThumb(kind, value);
     thumb.focus();
 
-    const drag: RangeSliderDrag = { pointer: null, track, thumb, kind };
+    const drag: RangeSliderDrag = { pointer: null, track, thumb, left: false, kind };
     drag.pointer = new OwnedPointerSession(event, track, {
       move: (move) => {
         if (!track.isConnected) {
@@ -519,29 +547,19 @@ export class RangeSliderController extends Controller<HTMLElement> {
    */
   #mirrorFields(pair: RangePair): [HTMLInputElement, string, number][] {
     const fields: [HTMLInputElement, string, number][] = [];
-    if (this.hasStartFieldTarget) {
-      const field = this.startFieldTarget;
-      const value = String(pair.start);
-      if (this.#writeField(field, value))
-        fields.push([field, value, this.#fieldWrites.get(field) ?? 0]);
-    }
-    if (this.hasEndFieldTarget) {
-      const field = this.endFieldTarget;
-      const value = String(pair.end);
-      if (this.#writeField(field, value))
-        fields.push([field, value, this.#fieldWrites.get(field) ?? 0]);
-    }
+    const mirror = (held: HeldTarget<HTMLInputElement>, value: string) => {
+      const field = mirrorValue(held, value, (each) => this.#writeField(each, value));
+      if (field) fields.push([field, value, this.#fieldWrites.get(field) ?? 0]);
+    };
+    mirror(this.#startFields, String(pair.start));
+    mirror(this.#endFields, String(pair.end));
     return fields;
   }
 
   /** Reflects one normalized pair onto both thumbs and CSS properties. */
   #renderPair(pair: RangePair, range: SteppedRange): void {
-    if (this.hasStartThumbTarget) {
-      this.#renderStartThumb(this.startThumbTarget, pair, range);
-    }
-    if (this.hasEndThumbTarget) {
-      this.#renderEndThumb(this.endThumbTarget, pair, range);
-    }
+    this.#startThumbs.show((thumb) => this.#renderStartThumb(thumb, pair, range));
+    this.#endThumbs.show((thumb) => this.#renderEndThumb(thumb, pair, range));
     this.#renderFractions(pair, range);
   }
 
@@ -595,6 +613,18 @@ export class RangeSliderController extends Controller<HTMLElement> {
     const min = this.#safeMin;
     const authoredMax = this.#safeMax;
     return { min, max: Math.max(min, authoredMax), step: this.#safeStep, base: min };
+  }
+
+  /**
+   * Moves a live drag onto `thumb`, and the focus with it, unless the user has taken that to
+   * another element than the thumb the drag was on.
+   */
+  #handOver(drag: RangeSliderDrag, thumb: HTMLElement): void {
+    const { activeElement, body } = thumb.ownerDocument;
+    const focused = activeElement === body || activeElement === drag.thumb;
+    drag.thumb = thumb;
+    drag.left = false;
+    if (focused) thumb.focus({ preventScroll: true });
   }
 
   /** Ends the current pointer session without dispatching another change. */
@@ -672,6 +702,9 @@ interface RangePair {
 interface RangeSliderDrag {
   pointer: OwnedPointerSession | null;
   readonly track: HTMLElement;
-  thumb: HTMLElement | null;
+  /** The thumb the drag is on. It can have left with none to follow it. */
+  thumb: HTMLElement;
+  /** Whether its thumb left with none to take its place, so the next first one takes it. */
+  left: boolean;
   readonly kind: RangeThumb;
 }

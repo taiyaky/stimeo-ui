@@ -1,43 +1,53 @@
 <%# Markup for the pagination demo.
     Built on nav + aria-label and aria-current="page", the library handles current-page
     management, boundary control of the prev/next buttons, and firing the change event.
-    Data fetching and URL rewriting are the consumer's (here demo.js just updates the
-    results area). %>
-<nav
-  class="pagination"
-  data-controller="stimeo--pagination"
-  aria-label="<%= t("components.pagination.demo.label") %>"
-  data-stimeo--pagination-page-value="1"
-  data-stimeo--pagination-total-value="5">
-  <button
-    type="button"
-    class="pagination__button"
-    data-stimeo--pagination-target="prev"
-    data-action="click->stimeo--pagination#prev">
-    <%= t("components.pagination.demo.prev") %>
-  </button>
-  <% (1..5).each do |page| %>
+    Data fetching and URL rewriting are the consumer's (here demos--pagination just updates
+    the results area). The id keeps the page the user moved to across a Turbo morph.
+    demos--pagination is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/pagination.
+    Save it as app/javascript/controllers/demos/pagination_controller.js. %>
+<div data-controller="demos--pagination"
+     data-action="stimeo--pagination:change->demos--pagination#showPage
+                  stimeo--pagination:reconcile->demos--pagination#showPage"
+     data-demos--pagination-status-value="<%= t("components.pagination.demo.status_template") %>">
+  <nav
+    id="pagination-results"
+    class="pagination"
+    data-controller="stimeo--pagination"
+    aria-label="<%= t("components.pagination.demo.label") %>"
+    data-stimeo--pagination-page-value="1"
+    data-stimeo--pagination-total-value="5">
     <button
       type="button"
-      class="pagination__button pagination__page"
-      data-page="<%= page %>"
-      <%= "aria-current=\"page\"".html_safe if page == 1 %>
-      data-stimeo--pagination-target="page"
-      data-action="click->stimeo--pagination#select"><%= page %></button>
-  <% end %>
-  <button
-    type="button"
-    class="pagination__button"
-    data-stimeo--pagination-target="next"
-    data-action="click->stimeo--pagination#next">
-    <%= t("components.pagination.demo.next") %>
-  </button>
-</nav>
+      class="pagination__button"
+      data-stimeo--pagination-target="prev"
+      data-action="click->stimeo--pagination#prev">
+      <%= t("components.pagination.demo.prev") %>
+    </button>
+    <% (1..5).each do |page| %>
+      <button
+        type="button"
+        class="pagination__button pagination__page"
+        data-page="<%= page %>"
+        <%= "aria-current=\"page\"".html_safe if page == 1 %>
+        data-stimeo--pagination-target="page"
+        data-demos--pagination-target="page"
+        data-action="click->stimeo--pagination#select"><%= page %></button>
+    <% end %>
+    <button
+      type="button"
+      class="pagination__button"
+      data-stimeo--pagination-target="next"
+      data-action="click->stimeo--pagination#next">
+      <%= t("components.pagination.demo.next") %>
+    </button>
+  </nav>
 
-<p
-  class="pagination__status"
-  data-pagination-status
-  data-template="<%= t("components.pagination.demo.status_template") %>"
-  aria-live="polite">
-  <%= t("components.pagination.demo.initial_status", page: 1, total: 5) %>
-</p>
+  <p
+    class="pagination__status"
+    data-demos--pagination-target="status"
+    data-action="turbo:morph-element->demos--pagination#updatePage"
+    aria-live="polite"><%= t(
+      "components.pagination.demo.initial_status", page: 1, total: 5
+    ) %></p>
+</div>

@@ -37,14 +37,14 @@ const CONTENT_RECORD = "content";
  * while guarded — survives, and a fresh `connect()` clears a `data-preview-hidden` it
  * finds already on the element. A placeholder also records the markup it displaced on
  * the element as `data-<identifier>-content` (a JSON string), and the `visibility` lease
- * leaves its own record, so a copy of the element taken while guarded — a page Turbo
- * restores from its cache — gets its content or its `visibility` back from the fresh
- * `connect()` that finds them. Nothing comes down on `turbo:before-cache`,
- * which Turbo also dispatches on pages that stay (a state-less `popstate`, a refresh of
- * a cached URL), where the preview is still on screen; nor on `disconnect()`, so an
- * in-page move keeps the guard instead of flashing the stale value between the two
- * lifecycle calls — and the instance that comes back re-forms it rather than reading
- * the hook as someone else's leftover.
+ * leaves its own record, so a copy of the element taken while guarded gets its content or
+ * its `visibility` back: from the fresh `connect()` on a page Turbo restores from its
+ * cache, or after a morph rendered the copy into an element whose guard is down. Nothing
+ * comes down on `turbo:before-cache`, which Turbo also dispatches on pages that stay (a
+ * state-less `popstate`, a refresh of a cached URL), where the preview is still on screen;
+ * nor on `disconnect()`, so an in-page move keeps the guard instead of flashing the stale
+ * value between the two lifecycle calls — and the instance that comes back re-forms it
+ * rather than reading the hook as someone else's leftover.
  *
  * Focus is only ever handed back, never taken: an element that held focus when the guard
  * went up gets it back on show, and focus resting anywhere else is left alone.
@@ -57,7 +57,7 @@ export class PreviewGuardController extends Controller<HTMLElement> {
 
   declare placeholderValue: string;
 
-  readonly #visibility = new StylePropertyLease("visibility", this.identifier);
+  readonly #visibility = new StylePropertyLease("visibility", this);
 
   #observer: MutationObserver | null = null;
   #connected = false;
@@ -71,6 +71,7 @@ export class PreviewGuardController extends Controller<HTMLElement> {
   #focused: HTMLElement | null = null;
 
   readonly #morphRender = new MorphRenderWatcher(() => {
+    if (!this.#hidden) this.#clearCopiedGuard();
     this.#sync();
     if (this.#hidden) this.#reguard();
   });
@@ -89,9 +90,7 @@ export class PreviewGuardController extends Controller<HTMLElement> {
     if (this.#hidden) {
       this.#reguard();
     } else {
-      if (this.element.hasAttribute("data-preview-hidden")) this.#restoreRecordedContent();
-      this.#visibility.return(this.element);
-      TRANSIENT.reset(this.element);
+      this.#clearCopiedGuard();
     }
     if (typeof MutationObserver !== "undefined") {
       this.#observer = new MutationObserver(() => this.#sync());
@@ -149,6 +148,16 @@ export class PreviewGuardController extends Controller<HTMLElement> {
       this.element.textContent = this.placeholderValue;
     }
     this.element.setAttribute("data-preview-hidden", "true");
+  }
+
+  /**
+   * Takes down the guard a copy of the page carries, which this instance never put up: the
+   * element is on a page restored from the cache, or a morph rendered it from such a copy.
+   */
+  #clearCopiedGuard(): void {
+    if (this.element.hasAttribute("data-preview-hidden")) this.#restoreRecordedContent();
+    this.#visibility.return(this.element);
+    TRANSIENT.reset(this.element);
   }
 
   /** The record of the content a placeholder displaced, in this controller's namespace. */
@@ -248,6 +257,6 @@ export class PreviewGuardController extends Controller<HTMLElement> {
     const target = this.#focused;
     this.#focused = null;
     if (!target?.isConnected || document.activeElement !== document.body) return;
-    target.focus();
+    target.focus({ preventScroll: true });
   }
 }

@@ -2,20 +2,25 @@ import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { hasModifierChord, isReservedArrowChord, logicalArrowStep } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
-import { setAttributeIfChanged } from "../utils/attribute_write";
 import { DetachGate } from "../utils/detach_gate";
 import { ownerIndex } from "../utils/event_owner";
+import { isFocusWithin } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { HoverRecheck } from "../utils/hover_recheck";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { prefersReducedMotion } from "../utils/reduced_motion";
+import { leavePlaces, retreatFocus } from "../utils/retreat_focus";
 import { RovingTabindex, rovingMove } from "../utils/roving_tabindex";
 import { SafeInterval } from "../utils/safe_timeout";
 import { type StateReason, stateReasonFor } from "../utils/state_reason";
 import { StateRegions } from "../utils/state_regions";
+import { SurfaceLease } from "../utils/surface_lease";
 import { targetSelector } from "../utils/target_selector";
 
 /** Advance delay used when `interval` is not a finite positive number. */
@@ -37,7 +42,7 @@ const OBSERVED_ATTRIBUTES = ["aria-selected", "data-state", "hidden"];
  *
  * Markup contract (identifier: `stimeo--carousel`):
  *   <section data-controller="stimeo--carousel" aria-roledescription="carousel"
- *            aria-label="Featured"
+ *            aria-label="Featured" id="featured"
  *            data-stimeo--carousel-autoplay-value="false"
  *            data-stimeo--carousel-interval-value="5000"
  *            data-stimeo--carousel-loop-value="true">
@@ -46,13 +51,15 @@ const OBSERVED_ATTRIBUTES = ["aria-selected", "data-state", "hidden"];
  *       <span aria-hidden="true" data-stimeo--carousel-target="offLabel">▶</span>
  *     </button>
  *     <div data-stimeo--carousel-target="viewport">
- *       <div role="tabpanel" data-stimeo--carousel-target="slide">…</div>
- *       <div role="tabpanel" data-stimeo--carousel-target="slide" hidden inert>…</div>
+ *       <div id="slide-1" role="tabpanel" data-stimeo--carousel-target="slide">…</div>
+ *       <div id="slide-2" role="tabpanel" data-stimeo--carousel-target="slide"
+ *            hidden inert>…</div>
  *     </div>
  *     <button data-stimeo--carousel-target="prev">‹</button>
  *     <button data-stimeo--carousel-target="next">›</button>
  *     <div role="tablist" data-stimeo--carousel-target="pickerList">
- *       <button role="tab" data-stimeo--carousel-target="picker"></button>
+ *       <button id="dot-1" role="tab" data-stimeo--carousel-target="picker"></button>
+ *       <button id="dot-2" role="tab" data-stimeo--carousel-target="picker"></button>
  *     </div>
  *   </section>
  *
@@ -104,6 +111,13 @@ const OBSERVED_ATTRIBUTES = ["aria-selected", "data-state", "hidden"];
  * `{ index, total, reason }`. `stimeo--carousel:reconcile` carries `{ index, total }`
  * when the controller re-derives the position itself, whether a target came or went or
  * a retained element's state attributes were rewritten in place.
+ *
+ * **A Turbo morph leaves the slide, the picker in the Tab order and the rotation the user chose**,
+ * while the server renders what it rendered before: the slides and pickers are told apart by
+ * authored `id` or `data-value`, and the rotation needs one of those keys on the controller
+ * element. All present keys must match. A slide the server newly renders as current
+ * (`data-state="active"`, or `aria-selected="true"` on its picker) is followed and reported as
+ * `reconcile`. Slides and pickers with neither key follow the server.
  */
 export class CarouselController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -145,11 +159,8 @@ export class CarouselController extends Controller<HTMLElement> {
 
   declare readonly slideTargets: HTMLElement[];
   declare readonly pickerTargets: HTMLElement[];
-  declare readonly pickerListTarget: HTMLElement;
-  declare readonly hasPickerListTarget: boolean;
-  declare readonly viewportTarget: HTMLElement;
+  declare readonly pickerListTargets: HTMLElement[];
   declare readonly viewportTargets: HTMLElement[];
-  declare readonly hasViewportTarget: boolean;
   declare readonly prevTargets: HTMLElement[];
   declare readonly nextTargets: HTMLElement[];
   declare readonly playToggleTargets: HTMLElement[];
@@ -159,34 +170,67 @@ export class CarouselController extends Controller<HTMLElement> {
   declare intervalValue: number;
   declare loopValue: boolean;
 
-  readonly #slideState = new AttributeLease<HTMLElement>("data-state", this.identifier);
-  readonly #slideHidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
-  readonly #slideInert = new AttributeLease<HTMLElement>("inert", this.identifier);
-  readonly #pickerSelected = new AttributeLease<HTMLElement>("aria-selected", this.identifier);
-  readonly #pickerTabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
+  /** Owns the `autoplay` Value the toggle writes. */
+  readonly #declared = new AttributeLease<HTMLElement>(
+    `data-${this.identifier}-autoplay-value`,
+    this,
+  );
+  /** Owns the `playing`/`paused` hook on the controller element. */
+  readonly #running = new AttributeLease<HTMLElement>("data-state", this);
+  readonly #slideState = new AttributeLease<HTMLElement>("data-state", this);
+  readonly #slideHidden = new SurfaceLease(this, (slide) => retreatFocus(slide, null));
+  readonly #slideInert = new AttributeLease<HTMLElement>("inert", this);
+  /** The slides, each counted until its departure is delivered. */
+  readonly #slides = new HeldTargets(
+    this,
+    "slide",
+    () => this.slideTargets,
+    (slide) => {
+      this.#slideHidden.return(slide);
+      this.#slideState.return(slide);
+      this.#slideInert.return(slide);
+    },
+  );
+  readonly #pickerSelected = new AttributeLease<HTMLElement>("aria-selected", this);
+  readonly #pickerTabindex = new AttributeLease<HTMLElement>("tabindex", this);
   readonly #roving = new RovingTabindex(
     () => this.pickerTargets,
     (picker, tabindex) => {
       this.#pickerTabindex.write(picker, String(tabindex));
     },
   );
-  readonly #reconcileTargets = new MorphRenderWatcher(() => this.#reconcileTargetSet());
+  readonly #reconcileTargets = new MorphRenderWatcher(() => this.#reconcileTargetSet(), {
+    acrossMoves: true,
+  });
+  /** Where the focus goes from a picker that a morph takes. */
+  readonly #pickerFocus = new ItemFocus(() => this.pickerTargets, {
+    stopAt: (picker) => this.#focusPicker(this.pickerTargets.indexOf(picker), false),
+  });
   readonly #intervals = new SafeInterval();
   /** Unreachable step controls and the toggle of a carousel that cannot rotate. */
-  readonly #ariaDisabled = new AttributeLease<HTMLElement>("aria-disabled", this.identifier);
+  readonly #ariaDisabled = new AttributeLease<HTMLElement>("aria-disabled", this);
   /** The play toggle's pressed state, a pure output of the rotation intent. */
-  readonly #ariaPressed = new AttributeLease<HTMLElement>("aria-pressed", this.identifier);
+  readonly #ariaPressed = new AttributeLease<HTMLElement>("aria-pressed", this);
   /** The slide container's live-region politeness, which tracks the rotation. */
-  readonly #ariaLive = new AttributeLease<HTMLElement>("aria-live", this.identifier);
+  readonly #ariaLive = new AttributeLease<HTMLElement>("aria-live", this);
   /** Pairs with {@link CarouselController.#ariaLive}: only the changed slide is read. */
-  readonly #ariaAtomic = new AttributeLease<HTMLElement>("aria-atomic", this.identifier);
+  readonly #ariaAtomic = new AttributeLease<HTMLElement>("aria-atomic", this);
+  /** The slide container that is the live region, and the earlier ones still held. */
+  readonly #viewports = new HeldTarget(
+    this,
+    "viewport",
+    () => this.viewportTargets,
+    (viewport) => {
+      this.#ariaLive.return(viewport);
+      this.#ariaAtomic.return(viewport);
+    },
+  );
+  /** The row of pickers, whose writing direction the arrow keys follow. */
+  readonly #pickerLists = new HeldTarget(this, "pickerList", () => this.pickerListTargets);
   /** The label pair a play toggle may carry, one half per rotation state. */
   readonly #labels = new StateRegions(
-    {
-      whenTrue: () => this.onLabelTargets,
-      whenFalse: () => this.offLabelTargets,
-    },
-    this.identifier,
+    { whenTrue: () => this.onLabelTargets, whenFalse: () => this.offLabelTargets },
+    this,
   );
   /** Tells an in-page move, which keeps the rotation, from a real detach. */
   readonly #gate = new DetachGate();
@@ -211,6 +255,8 @@ export class CarouselController extends Controller<HTMLElement> {
   #connected = false;
   /** Index of the visible slide. */
   #index = 0;
+  /** The picker the arrow keys moved the Tab stop to, while the slide stays the same. */
+  #tabStop: HTMLElement | null = null;
   /** The visible slide element, which identifies it across a changing target set. */
   #activeSlide: HTMLElement | null = null;
   /** Slide count at the last resolved state, so a changed total is reportable. */
@@ -253,23 +299,36 @@ export class CarouselController extends Controller<HTMLElement> {
    * instance as `disconnect()` then `connect()` — keeps the pointer suspension it had,
    * `:hover` reading true adds one, and either waits for the next pointer movement to
    * be confirmed or lifted. A rotation the move carried is still running, so the edges
-   * are judged against it. The attribute observer starts after the first render so the
-   * controller's own opening writes are not fed back to it.
+   * are judged against it. As a morph moves the carousel, the slide and the rotation are
+   * left to the pass it resumes, which reports a slide that changed with the move. The
+   * attribute observer starts after the first render so the controller's own opening
+   * writes are not fed back to it.
    */
   override connect(): void {
     const moved = this.#gate.pending;
     this.#gate.cancel();
+    this.#slides.connect();
+    this.#viewports.connect();
+    this.#pickerLists.connect();
     this.#pointerPaused = (moved && this.#pointerPaused) || this.element.matches(":hover");
     if (this.#pointerPaused) this.#pointer.wait(this.element);
-    this.#focusPaused = this.element.contains(document.activeElement);
+    this.#focusPaused = isFocusWithin(this.element);
     this.#hiddenPaused = document.visibilityState === "hidden";
     this.#motionHold = prefersReducedMotion();
-    this.#index = this.#resolveIndex();
-    this.#render({ focus: false });
-    this.#total = this.slideTargets.length;
-    this.#syncTimer();
     this.#connected = true;
+    if (!this.#reconcileTargets.isResuming(this.element)) {
+      this.#activeSlide = null;
+      this.#index = this.#resolveIndex();
+      this.#render({ focus: false });
+      // A listener of a modal closed there can turn the controller off.
+      if (!this.#connected) return;
+      this.#total = this.#slides.all.length;
+      this.#syncTimer();
+      // So can a listener of the `play` it reports.
+      if (!this.#connected) return;
+    }
     this.#reconcileTargets.observe(this.element);
+    this.#pickerFocus.observe(this.element);
 
     this.#listeners.add(this.element, "click", this.#onClick);
     this.#listeners.add(this.element, "keydown", this.#onKeydown);
@@ -299,9 +358,9 @@ export class CarouselController extends Controller<HTMLElement> {
     this.#observer?.disconnect();
     this.#observer = null;
     this.#reconcileTargets.disconnect();
+    this.#pickerFocus.disconnect();
     this.#focusPaused = false;
     this.#hiddenPaused = false;
-    this.#activeSlide = null;
     this.#returnLeases();
     if (
       !(this.element.getAttribute("data-controller") ?? "").split(/\s+/).includes(this.identifier)
@@ -341,12 +400,7 @@ export class CarouselController extends Controller<HTMLElement> {
 
   /** Re-clamps the active index after a slide is removed. */
   slideTargetDisconnected(slide: HTMLElement): void {
-    queueMicrotask(() => {
-      if (this.slideTargets.includes(slide)) return;
-      this.#slideState.return(slide);
-      this.#slideHidden.return(slide);
-      this.#slideInert.return(slide);
-    });
+    this.#slides.depart(slide);
     this.#reconcileTargets.schedule();
   }
 
@@ -360,11 +414,18 @@ export class CarouselController extends Controller<HTMLElement> {
    * `disconnect()`, and republishes it on the viewport that stays.
    */
   viewportTargetDisconnected(viewport: HTMLElement): void {
-    if (!this.viewportTargets.includes(viewport)) {
-      this.#ariaLive.return(viewport);
-      this.#ariaAtomic.return(viewport);
-    }
+    this.#viewports.depart(viewport);
     this.#reconcileTargets.schedule();
+  }
+
+  /** Takes hold of the row of pickers when it arrives. */
+  pickerListTargetConnected(): void {
+    this.#pickerLists.resolve();
+  }
+
+  /** Lets go of a row of pickers that no longer resolves as the target. */
+  pickerListTargetDisconnected(list: HTMLElement): void {
+    this.#pickerLists.depart(list);
   }
 
   /**
@@ -613,7 +674,7 @@ export class CarouselController extends Controller<HTMLElement> {
     if (!this.#canAutoplay()) return;
     const next = !this.#intent;
     this.#motionHold = false;
-    this.autoplayValue = next;
+    this.#declared.write(this.element, String(next));
     this.#syncTimer();
   }
 
@@ -633,11 +694,8 @@ export class CarouselController extends Controller<HTMLElement> {
       case "ArrowLeft":
       case "ArrowUp": {
         event.preventDefault();
-        const step = logicalArrowStep(
-          event.key,
-          this.hasPickerListTarget ? this.pickerListTarget : this.element,
-        );
-        this.#roving.setActive(rovingMove(current, length, step, "wrap"), { focus: true });
+        const step = logicalArrowStep(event.key, this.#pickerLists.resolve() ?? this.element);
+        this.#focusPicker(rovingMove(current, length, step, "wrap"));
         return;
       }
       // A chorded Home/End is a document-level shortcut (`Control+Home` scrolls
@@ -645,15 +703,21 @@ export class CarouselController extends Controller<HTMLElement> {
       case "Home":
         if (hasModifierChord(event)) return;
         event.preventDefault();
-        this.#roving.setActive(0, { focus: true });
+        this.#focusPicker(0);
         return;
       case "End":
         if (hasModifierChord(event)) return;
         event.preventDefault();
-        this.#roving.setActive(length - 1, { focus: true });
+        this.#focusPicker(length - 1);
         return;
       default:
     }
+  }
+
+  /** Moves focus and the Tab stop to the picker at `index`, which selects nothing. */
+  #focusPicker(index: number, focus = true): void {
+    this.#tabStop = this.pickerTargets[index] ?? null;
+    this.#roving.setActive(index, { focus });
   }
 
   /**
@@ -664,10 +728,28 @@ export class CarouselController extends Controller<HTMLElement> {
    * special-cased in two places that could disagree.
    */
   #step(delta: number): number {
-    const total = this.slideTargets.length;
+    const total = this.#slides.all.length;
     const next = this.#resolveIndex() + delta;
     if (this.loopValue) return (next + total) % total;
     return Math.min(total - 1, Math.max(0, next));
+  }
+
+  /**
+   * Where focus goes from a slide that is left: a step control that leads on, else the picker of
+   * the slide shown. The slide itself takes none, which would have it read ahead of its turn.
+   */
+  get #controls(): (HTMLElement | undefined)[] {
+    const last = this.#slides.all.length - 1;
+    return [
+      ...(this.loopValue || this.#index < last ? this.nextTargets : []),
+      ...(this.loopValue || this.#index > 0 ? this.prevTargets : []),
+      this.pickerTargets[this.#index],
+    ];
+  }
+
+  /** Every slide but the one at `index`: what is off screen while that one is the active slide. */
+  #slidesBut(index: number): HTMLElement[] {
+    return this.#slides.all.filter((_, i) => i !== index);
   }
 
   /**
@@ -677,7 +759,7 @@ export class CarouselController extends Controller<HTMLElement> {
    * position, which is also where a non-numeric step from that empty set lands.
    */
   #clampToSlides(index: number): number {
-    const last = this.slideTargets.length - 1;
+    const last = this.#slides.all.length - 1;
     if (last < 0) return 0;
     return Math.min(last, Math.max(0, index));
   }
@@ -689,10 +771,11 @@ export class CarouselController extends Controller<HTMLElement> {
    */
   #select(index: number, { focus }: { focus: boolean }, reason: StateReason = "user"): void {
     const target = this.#clampToSlides(index);
-    const total = this.slideTargets.length;
+    const total = this.#slides.all.length;
     const changed = target !== this.#index || total !== this.#total;
     this.#index = target;
     this.#total = total;
+    this.#tabStop = null;
     const token = changed ? this.#moves.record() : null;
     this.#render({ focus });
     // Re-evaluate autoplay after every move so reaching the non-looping end stops
@@ -713,8 +796,9 @@ export class CarouselController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #render({ focus }: { focus: boolean }): void {
-    this.#activeSlide = this.slideTargets[this.#index] ?? null;
-    this.slideTargets.forEach((slide, i) => {
+    leavePlaces(this.#slidesBut(this.#index), this.#controls);
+    this.#activeSlide = this.#slides.all[this.#index] ?? null;
+    this.#slides.all.forEach((slide, i) => {
       const active = i === this.#index;
       this.#slideState.write(slide, active ? "active" : "inactive");
       this.#slideHidden.write(slide, active ? null : "");
@@ -731,12 +815,13 @@ export class CarouselController extends Controller<HTMLElement> {
       this.#pickerSelected.write(picker, i === pickerIndex ? "true" : "false");
     });
     this.#syncStepControls();
-    this.#roving.setActive(pickerIndex, { focus });
+    const stop = this.pickerTargets.indexOf(this.#tabStop as HTMLElement);
+    this.#roving.setActive(stop === -1 ? pickerIndex : stop, { focus });
   }
 
   /** Marks the step control a non-looping carousel has no slide left to reach. */
   #syncStepControls(): void {
-    const last = this.slideTargets.length - 1;
+    const last = this.#slides.all.length - 1;
     const atStart = !this.loopValue && this.#index <= 0;
     const atEnd = !this.loopValue && this.#index >= last;
     for (const button of this.prevTargets) {
@@ -750,6 +835,9 @@ export class CarouselController extends Controller<HTMLElement> {
   /**
    * Resolves which slide is current from the strongest evidence available.
    *
+   * What the server newly renders as current — a slide's `data-state`, then a picker's
+   * `aria-selected` — comes before what this controller wrote on the elements the morph left.
+   *
    * A single `data-state="active"` is unambiguous and wins, which is what restores
    * the visible slide after a Turbo cache restore even with no pickers present.
    * Competing claims — a slide inserted already marked active — are settled by the
@@ -758,10 +846,19 @@ export class CarouselController extends Controller<HTMLElement> {
    * decides, first in DOM order; failing that the previous position is kept.
    */
   #resolveIndex(): number {
-    const slides = this.slideTargets;
+    const slides = this.#slides.all;
+    const isActive = (slide: HTMLElement) => slide.getAttribute("data-state") === "active";
+    const isPicked = (picker: HTMLElement) => picker.getAttribute("aria-selected") === "true";
+    const rendered = slides.findIndex((it) => isActive(it) && this.#slideState.displaced(it));
+    if (rendered !== -1) return rendered;
+    const picked = this.pickerTargets.findIndex(
+      (it) => isPicked(it) && this.#pickerSelected.displaced(it),
+    );
+    if (picked !== -1) return this.#clampToSlides(picked);
+
     const claims: number[] = [];
     slides.forEach((slide, index) => {
-      if (slide.getAttribute("data-state") === "active") claims.push(index);
+      if (isActive(slide)) claims.push(index);
     });
     if (claims.length > 1 && this.#activeSlide !== null) {
       const live = slides.indexOf(this.#activeSlide);
@@ -770,9 +867,7 @@ export class CarouselController extends Controller<HTMLElement> {
     const claimed = claims[0];
     if (claimed !== undefined) return claimed;
 
-    const selected = this.pickerTargets.findIndex(
-      (picker) => picker.getAttribute("aria-selected") === "true",
-    );
+    const selected = this.pickerTargets.findIndex(isPicked);
     return this.#clampToSlides(selected === -1 ? this.#index : selected);
   }
 
@@ -781,7 +876,8 @@ export class CarouselController extends Controller<HTMLElement> {
     const previousIndex = this.#index;
     const previousTotal = this.#total;
     this.#index = this.#resolveIndex();
-    this.#total = this.slideTargets.length;
+    this.#total = this.#slides.all.length;
+    if (this.#index !== previousIndex) this.#tabStop = null;
     const changed = this.#index !== previousIndex || this.#total !== previousTotal;
     const token = changed ? this.#moves.record() : null;
     this.#render({ focus: false });
@@ -800,7 +896,7 @@ export class CarouselController extends Controller<HTMLElement> {
 
   /** Whether autoplay has anywhere left to advance to. */
   #canAutoplay(): boolean {
-    const total = this.slideTargets.length;
+    const total = this.#slides.all.length;
     if (total <= 1) return false;
     return this.loopValue || this.#index < total - 1;
   }
@@ -844,16 +940,16 @@ export class CarouselController extends Controller<HTMLElement> {
     // is every consumer on a Turbo restore, where the controller reconnects before
     // the page's own scripts run again — would miss the transition it arrived in
     // the middle of, so the same state is published as a hook it can read.
-    setAttributeIfChanged(this.element, "data-state", shouldRun ? "playing" : "paused");
+    this.#running.write(this.element, shouldRun ? "playing" : "paused");
     for (const toggle of this.playToggleTargets) {
       this.#ariaPressed.write(toggle, pressed ? "true" : "false");
       this.#ariaDisabled.write(toggle, canAutoplay ? null : "true");
       this.#labels.reflect(toggle, pressed);
     }
-    if (this.hasViewportTarget) {
-      this.#ariaLive.write(this.viewportTarget, shouldRun ? "off" : "polite");
-      this.#ariaAtomic.write(this.viewportTarget, "false");
-    }
+    this.#viewports.show((viewport) => {
+      this.#ariaLive.write(viewport, shouldRun ? "off" : "polite");
+      this.#ariaAtomic.write(viewport, "false");
+    });
     if (shouldRun !== wasRunning) {
       if (shouldRun) this.dispatch("play");
       else this.dispatch("pause");
@@ -863,15 +959,19 @@ export class CarouselController extends Controller<HTMLElement> {
   /**
    * Ends the rotation once the controller has really left. A carousel still in
    * the document hears the end — `pause`, and `data-state="paused"` — so no `play`
-   * it reported is left without one; a detached tree keeps the markup it had.
+   * it reported is left without one; a detached tree keeps the markup it had. Once the
+   * identifier is gone, `data-state` goes back to the author after that.
    */
   #endRun(): void {
     const wasRunning = this.#timerId !== null;
     this.#intervals.clearAll();
     this.#timerId = null;
-    if (!wasRunning || !this.element.isConnected) return;
-    setAttributeIfChanged(this.element, "data-state", "paused");
-    this.dispatch("pause");
+    if (!this.element.isConnected) return;
+    if (wasRunning) {
+      this.#running.write(this.element, "paused");
+      this.dispatch("pause");
+    }
+    if (DetachGate.isDetached(this)) this.#running.return(this.element);
   }
 
   /** Hands every leased attribute back to the value the consumer authored. */
@@ -882,14 +982,20 @@ export class CarouselController extends Controller<HTMLElement> {
     this.#ariaAtomic.returnAll();
   }
 
-  /** Returns slide and picker state after the controller itself has left its scope. */
+  /**
+   * Returns slide and picker state after the controller itself has left its scope, on the slides
+   * of a nested carousel that left before it too, which Stimulus reports no departure of. `inert`
+   * goes first: hiding the slide with focus hands it to a slide that comes back on screen.
+   */
   #returnTargetLeases(): void {
+    this.#declared.return(this.element);
+    this.#slideInert.returnAll();
     this.#slideState.returnAll();
     this.#slideHidden.returnAll();
-    this.#slideInert.returnAll();
     this.#pickerSelected.returnAll();
     this.#pickerTabindex.returnAll();
   }
+
   /** Current `interval` declaration resolved against its numeric contract. */
   get #safeInterval(): number {
     return this.#numbers.read(

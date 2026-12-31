@@ -5,6 +5,7 @@ import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { describeTargetGap, firstTarget, gapCases, type Part } from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /**
@@ -46,6 +47,62 @@ describe("EmptyStateController", () => {
     list().appendChild(li);
     await tick();
   };
+  /** Stops the controller at the sixth call, so a render that answers itself ends. */
+  const upToSix = () => {
+    let calls = 0;
+    return () => {
+      calls += 1;
+      if (calls === 6) application.stop();
+      return calls;
+    };
+  };
+
+  it("counts once per change when the list is the controller's own element", async () => {
+    document.body.innerHTML = `
+      <ul data-controller="stimeo--empty-state" data-stimeo--empty-state-target="list"
+          data-stimeo--empty-state-item-selector-value=".item"></ul>`;
+    application = Application.start();
+    application.register("stimeo--empty-state", EmptyStateController);
+    await tick();
+    const count = upToSix();
+    let written = 0;
+    const writes = new MutationObserver((records) => {
+      for (const _ of records) written = count();
+    });
+    writes.observe(root(), { attributes: true, attributeFilter: ["data-count"] });
+
+    await addItem();
+    await tick();
+    writes.disconnect();
+
+    expect(root().dataset.count).toBe("1");
+    expect(written).toBe(1);
+  });
+
+  it("leaves the empty state it shows inside the list out of the count", async () => {
+    document.body.innerHTML = `
+      <div data-controller="stimeo--empty-state"
+           data-stimeo--empty-state-item-selector-value="li:not([hidden])">
+        <ul data-stimeo--empty-state-target="list">
+          <li data-stimeo--empty-state-target="empty" hidden>No items</li>
+        </ul>
+      </div>`;
+    application = Application.start();
+    application.register("stimeo--empty-state", EmptyStateController);
+    await tick();
+    const count = upToSix();
+    let changes = 0;
+    root().addEventListener("stimeo--empty-state:change", () => {
+      changes = count();
+    });
+
+    await tick();
+    await tick();
+
+    expect(empty().hidden).toBe(false);
+    expect(changes).toBe(0);
+  });
+
   const removeLast = async () => {
     list().lastElementChild?.remove();
     await tick();
@@ -613,5 +670,60 @@ describe("EmptyStateController", () => {
     await mount("");
     const speech = await captureSpeech({ container: empty(), steps: 1 });
     expect(speech).toEqual(["paragraph", "No items"]);
+  });
+});
+
+const fills = (inner: string) => () => {
+  firstTarget<HTMLElement>("empty-state", "list").innerHTML = inner;
+};
+const emptyState = (part: Part) => `
+  <ul ${part("list")}><li>One</li></ul>
+  <p ${part("empty")} hidden>No items</p>`;
+describeTargetGap(
+  gapCases("empty-state", EmptyStateController, emptyState, "", {
+    list: {
+      open: fills(""),
+      close: fills("<li>One</li>"),
+      attributes: ["hidden"],
+      former: "own",
+      carries: true,
+    },
+    empty: { open: fills(""), close: fills("<li>One</li>"), attributes: ["hidden"] },
+  }),
+);
+
+describe("a list with content behind another one", () => {
+  let application: Application;
+
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.innerHTML = "";
+  });
+
+  it("is hidden once another one has taken its place, and shown again when that one leaves", async () => {
+    document.body.innerHTML = `<div data-controller="stimeo--empty-state">${emptyState(
+      (name, id = name) => `id="${id}" data-stimeo--empty-state-target="${name}"`,
+    )}</div>`;
+    application = Application.start();
+    application.register("stimeo--empty-state", EmptyStateController);
+    await tick();
+    const former = document.getElementById("list") as HTMLElement;
+    const next = former.cloneNode(false) as HTMLElement;
+    next.id = "next";
+
+    former.before(next);
+    await tick();
+    expect(former.hidden).toBe(true);
+    expect(document.getElementById("empty")?.hidden).toBe(false);
+
+    next.append(document.createElement("li"));
+    await tick();
+    expect(next.hidden).toBe(false);
+    expect(former.hidden).toBe(true);
+
+    next.remove();
+    await tick();
+    expect(former.hidden).toBe(false);
+    expect(document.getElementById("empty")?.hidden).toBe(true);
   });
 });

@@ -8,6 +8,7 @@ import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents, type StateEventCapture } from "./helpers/state_events";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link SeparatorController}: the `separator` role
@@ -247,6 +248,7 @@ describe("SeparatorController", () => {
     expect(separator().getAttribute("data-stimeo--separator-value-value")).toBe("50");
 
     application.unload("stimeo--separator");
+    await flushMicrotasks();
 
     expect(separator().getAttribute("role")).toBe("presentation");
     expect(separator().getAttribute("tabindex")).toBe("-1");
@@ -254,6 +256,198 @@ describe("SeparatorController", () => {
     expect(separator().getAttribute("aria-valuemin")).toBe("20");
     expect(separator().getAttribute("aria-valuemax")).toBe("80");
     expect(separator().getAttribute("aria-valuenow")).toBe("50");
+    for (const name of ["orientation", "min", "max", "value"]) {
+      expect(separator().hasAttribute(`data-stimeo--separator-${name}-value`)).toBe(false);
+    }
+  });
+
+  describe("range ARIA the server renders without a Value", () => {
+    const page = (aria: string) => `
+      <div id="size" data-controller="stimeo--separator" aria-label="Resize" ${aria}
+           data-stimeo--separator-focusable-value="true"
+           data-action="keydown->stimeo--separator#onKeydown"></div>`;
+    const range = 'aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80"';
+    const morph = async (html: string) => {
+      const rendered = document.createElement("div");
+      rendered.innerHTML = html;
+      morphElement(separator(), query("div", rendered));
+      await flushMicrotasks();
+    };
+    const shown = () =>
+      ["orientation", "valuemin", "valuemax", "valuenow"].map((name) =>
+        separator().getAttribute(`aria-${name}`),
+      );
+
+    it("is taken in again, one attribute at a time, where a morph brings another", async () => {
+      await start(page(`${range} aria-valuenow="50"`));
+      key("ArrowRight");
+
+      await morph(
+        page(
+          'aria-orientation="vertical" aria-valuemin="20" aria-valuemax="60" aria-valuenow="50"',
+        ),
+      );
+      expect(shown()).toEqual(["vertical", "20", "60", "51"]);
+      await morph(
+        page(
+          'aria-orientation="horizontal" aria-valuemin="30" aria-valuemax="60" aria-valuenow="40"',
+        ),
+      );
+
+      expect(shown()).toEqual(["horizontal", "30", "60", "40"]);
+    });
+
+    it("gives way to the default where a morph takes it away, until one brings it back", async () => {
+      await start(page(`${range} aria-valuenow="50"`));
+
+      await morph(page(""));
+      expect(shown()).toEqual(["horizontal", "0", "100", "0"]);
+      await morph(page(`${range} aria-valuenow="70"`));
+
+      expect(shown()).toEqual(["vertical", "20", "80", "70"]);
+    });
+
+    it.each([
+      ["a position", 'aria-valuenow="50"', ["horizontal", "0", "100", "50"]],
+      ["an orientation", 'aria-orientation="vertical"', ["vertical", "0", "100", "0"]],
+      ["a whole range", `${range} aria-valuenow="50"`, ["vertical", "20", "80", "50"]],
+    ])("is taken in where a morph brings %s for the first time", async (_, aria, expected) => {
+      await start(page(""));
+      expect(shown()).toEqual(["horizontal", "0", "100", "0"]);
+
+      await morph(page(aria));
+
+      expect(shown()).toEqual(expected);
+    });
+
+    it("is taken in beside a position the user moved", async () => {
+      await start(page('aria-valuenow="50"'));
+      key("ArrowUp");
+
+      await morph(page('aria-valuemax="200" aria-valuenow="50"'));
+
+      expect(shown()).toEqual(["horizontal", "0", "200", "51"]);
+    });
+
+    it("is taken in again where nothing tells a morph that the item is the same", async () => {
+      const unnamed = (aria: string) => page(aria).replace('id="size"', "");
+      await start(unnamed(`${range} aria-valuenow="50"`));
+      const reported = vi.fn();
+      separator().addEventListener("stimeo--separator:reconcile", reported);
+
+      await morph(unnamed(`${range} aria-valuenow="50"`));
+      expect(shown()).toEqual(["vertical", "20", "80", "50"]);
+      expect(reported).not.toHaveBeenCalled();
+      key("ArrowRight");
+      expect(shown()).toEqual(["vertical", "20", "80", "51"]);
+      await morph(unnamed(`${range} aria-valuenow="50"`));
+
+      expect(shown()).toEqual(["vertical", "20", "80", "50"]);
+      expect(reported).toHaveBeenCalledOnce();
+    });
+
+    it("gives way to a Value a morph declares", async () => {
+      await start(page(`${range} aria-valuenow="50"`));
+
+      await morph(page(`${range} aria-valuenow="40" data-stimeo--separator-value-value="70"`));
+      expect(shown()).toEqual(["vertical", "20", "80", "70"]);
+      await morph(page(`${range} aria-valuenow="30" data-stimeo--separator-value-value="70"`));
+
+      expect(shown()).toEqual(["vertical", "20", "80", "70"]);
+    });
+
+    it("stays out of a Value the page declares itself", async () => {
+      const declared = 'data-stimeo--separator-value-value="50"';
+      await start(page(declared));
+
+      await morph(page(`${declared} aria-valuenow="70"`));
+
+      expect(shown()).toEqual(["horizontal", "0", "100", "50"]);
+    });
+
+    const declared = (value: number) => page(`data-stimeo--separator-value-value="${value}"`);
+    it.each([
+      ["at once", [], 1],
+      ["after it declared the same again", [declared(50)], 1],
+      ["after it declared another", [declared(50), declared(60)], 2],
+      ["and goes on declaring none", [page("")], 1],
+    ])(
+      "is not read from what the separator published once the server stops declaring a Value, %s",
+      async (_, before, reports) => {
+        await start(declared(50));
+        key("ArrowUp");
+        expect(shown()).toEqual(["horizontal", "0", "100", "51"]);
+        const reported = vi.fn();
+        separator().addEventListener("stimeo--separator:reconcile", reported);
+
+        for (const html of [...before, page("")]) await morph(html);
+
+        expect(shown()).toEqual(["horizontal", "0", "100", "0"]);
+        expect(separator().hasAttribute("data-stimeo--separator-value-value")).toBe(false);
+        expect(reported).toHaveBeenCalledTimes(reports);
+      },
+    );
+
+    const both = (value: number, aria: number) =>
+      page(`data-stimeo--separator-value-value="${value}" aria-valuenow="${aria}"`);
+    const rendered = (aria: number) => page(`aria-valuenow="${aria}"`);
+    describe.each([
+      ["with an id", (html: string) => html],
+      ["without an id", (html: string) => html.replace('id="size"', "")],
+    ])("once the server stops declaring a Value, on an element %s", (_, named) => {
+      it.each([
+        ["renders the ARIA it rendered before", [both(50, 50), rendered(50)], 50],
+        ["renders the ARIA it rendered before, which is not the Value", [both(50, 60)], 60],
+        ["renders ARIA for the first time", [declared(50), rendered(50)], 50],
+        ["renders ARIA as before a Value it declared meanwhile", [rendered(50), both(50, 60)], 60],
+      ])("is read from the server where it %s", async (_, before, expected) => {
+        for (const isMoved of [false, true]) {
+          await start(named(before[0] ?? ""));
+          if (isMoved) key("ArrowUp");
+
+          for (const html of [...before.slice(1), rendered(expected)]) await morph(named(html));
+
+          expect(shown(), `moved: ${isMoved}`).toEqual(["horizontal", "0", "100", `${expected}`]);
+          disconnectAndStopApplication(application);
+        }
+      });
+    });
+
+    it("is not read from what the separator published once a script removes a Value", async () => {
+      await start(page(`${range} aria-valuenow="50"`));
+
+      separator().removeAttribute("data-stimeo--separator-value-value");
+      await tick();
+
+      expect(shown()).toEqual(["vertical", "20", "80", "20"]);
+    });
+  });
+
+  it("keeps the value the user set on a page restored from the cache through a morph", async () => {
+    const html = `
+      <div id="size" data-controller="stimeo--separator" aria-label="Resize"
+           data-stimeo--separator-focusable-value="true" data-stimeo--separator-value-value="50"
+           data-action="keydown->stimeo--separator#onKeydown"></div>`;
+    await start(html);
+    key("ArrowUp");
+    application = await restoreFromCache(application, (restored) => {
+      restored.register("stimeo--separator", SeparatorController);
+    });
+    expect(separator().getAttribute("aria-valuenow")).toBe("51");
+    const rendered = document.createElement("div");
+    rendered.innerHTML = html;
+
+    morphElement(separator(), query("div", rendered));
+    await flushMicrotasks();
+    expect(separator().getAttribute("aria-valuenow")).toBe("51");
+
+    const element = separator();
+    element.remove();
+    await tick();
+    expect(element.hasAttribute("role")).toBe(false);
+    document.body.append(element);
+    await tick();
+    expect(element.getAttribute("aria-valuenow")).toBe("51");
   });
 
   it("defaults the orientation when neither input spelling is authored", async () => {
@@ -429,10 +623,21 @@ describe("SeparatorController", () => {
     expect(separator().getAttribute("data-stimeo--separator-value-value")).toBe("NaN");
   });
 
-  it("does not hydrate non-finite authored ARIA into Values", async () => {
+  it("does not hydrate an orientation ARIA does not define", async () => {
+    await start(`
+      <div data-controller="stimeo--separator" aria-orientation="diagonal"></div>`);
+
+    expect(separator().getAttribute("aria-orientation")).toBe("horizontal");
+    expect(separator().hasAttribute("data-stimeo--separator-orientation-value")).toBe(false);
+  });
+
+  it.each([
+    ["non-finite", ["Infinity", "-Infinity", "Infinity"]],
+    ["blank", ["", " ", ""]],
+  ])("does not hydrate %s authored ARIA into Values", async (_, [min, max, now]) => {
     await start(`
       <div data-controller="stimeo--separator" aria-label="Resize"
-           aria-valuemin="Infinity" aria-valuemax="-Infinity" aria-valuenow="Infinity"
+           aria-valuemin="${min}" aria-valuemax="${max}" aria-valuenow="${now}"
            data-stimeo--separator-focusable-value="true"
            data-action="keydown->stimeo--separator#onKeydown"></div>`);
 
@@ -505,6 +710,7 @@ describe("SeparatorController", () => {
     expect(separator().getAttribute("role")).toBe("separator");
 
     application.unload("stimeo--separator");
+    await flushMicrotasks();
 
     expect(separator().getAttribute("role")).toBe("presentation");
     expect(separator().getAttribute("tabindex")).toBe("-1");

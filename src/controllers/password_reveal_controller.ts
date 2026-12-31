@@ -1,6 +1,8 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import type { NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { SafeTimeout } from "../utils/safe_timeout";
@@ -26,7 +28,7 @@ function maskCopyOf(type: AttributeLease<HTMLInputElement>, input: HTMLInputElem
  *
  * Markup contract (identifier: `stimeo--password-reveal`):
  *   <div data-controller="stimeo--password-reveal">
- *     <input type="password" aria-label="Password"
+ *     <input id="password" type="password" aria-label="Password"
  *            data-stimeo--password-reveal-target="input">
  *     <button type="button" aria-pressed="false" aria-label="Show password"
  *             data-stimeo--password-reveal-target="toggle"
@@ -81,6 +83,12 @@ function maskCopyOf(type: AttributeLease<HTMLInputElement>, input: HTMLInputElem
  * Turbo renders every visit into the same document and a copy can come back while the
  * page being left holds no reveal toggle. It touches only the incoming page, never the
  * live one. A reconnect of the same instance (an in-page move) keeps the reveal.
+ *
+ * A Turbo morph leaves the field as the user left it, and a running `autoHide` delay, while the
+ * server renders the `type` it rendered before, except where Turbo dispatched `turbo:before-cache`
+ * first. The field must keep an authored `id` or `data-value`, with all present keys unchanged.
+ * Another server `type`, a different identity, or neither identity key makes the field follow the
+ * server's masking state silently.
  */
 export class PasswordRevealController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -97,14 +105,10 @@ export class PasswordRevealController extends Controller<HTMLElement> {
   static actions = ["toggle"] as const;
   static events = ["toggle"] as const;
 
-  declare readonly inputTarget: HTMLInputElement;
   declare readonly inputTargets: HTMLInputElement[];
-  declare readonly toggleTarget: HTMLElement;
   declare readonly toggleTargets: HTMLElement[];
   declare readonly onLabelTargets: HTMLElement[];
   declare readonly offLabelTargets: HTMLElement[];
-  declare readonly hasInputTarget: boolean;
-  declare readonly hasToggleTarget: boolean;
 
   declare autoHideValue: number;
 
@@ -131,21 +135,42 @@ export class PasswordRevealController extends Controller<HTMLElement> {
 
   /** Owns `hidden` on the label pair the toggle button carries. */
   readonly #labels = new StateRegions(
-    {
-      whenTrue: () => this.onLabelTargets,
-      whenFalse: () => this.offLabelTargets,
-    },
-    this.identifier,
+    { whenTrue: () => this.onLabelTargets, whenFalse: () => this.offLabelTargets },
+    this,
   );
 
   /** Borrows `aria-pressed` on the toggle button, to give back when it stops being one. */
-  readonly #pressed = new AttributeLease<HTMLElement>("aria-pressed", this.identifier);
+  readonly #pressed = new AttributeLease<HTMLElement>("aria-pressed", this);
+
+  /** Borrows `data-state` on the controller element. */
+  readonly #state = new AttributeLease<HTMLElement>("data-state", this);
 
   /** Borrows `type` on the field, to give back when an element stops being the input. */
-  readonly #type = new AttributeLease<HTMLInputElement>("type", this.identifier);
+  readonly #type = new AttributeLease<HTMLInputElement>("type", this);
+
+  /** The field the toggle drives and the button that shows its state, and the earlier ones. */
+  readonly #inputs = new HeldTarget(
+    this,
+    "input",
+    () => this.inputTargets,
+    (input) => this.#type.return(input),
+  );
+  readonly #toggles = new HeldTarget(
+    this,
+    "toggle",
+    () => this.toggleTargets,
+    (toggle) => {
+      this.#pressed.return(toggle);
+      this.#labels.release(toggle);
+    },
+  );
 
   /** Holds the `turbo:before-cache` listener that masks the field from connect to disconnect. */
   readonly #listeners = new ListenerSet();
+  /** Describes the state again once after a morph, and re-times a field the server moved. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle());
+  /** The state the timer was set for last. */
+  #timed = false;
 
   /**
    * Whether this instance has connected before. A reconnect is an in-page move or a
@@ -156,11 +181,14 @@ export class PasswordRevealController extends Controller<HTMLElement> {
 
   override connect(): void {
     this.#connected = true;
+    this.#inputs.connect();
+    this.#toggles.connect();
     if (!this.#lived) this.#maskCopy();
     this.#lived = true;
     const visible = this.#isVisible;
     this.#reflect(visible);
     this.#listeners.add(document, "turbo:before-cache", this.#rewindToMasked);
+    this.#morphs.observe(this.element);
     PasswordRevealController.#maskRendersInto(this.element.ownerDocument, this.identifier);
     // Reconnecting onto an already revealed field inherits the promise the
     // declaration made: without re-arming, the re-mask would never arrive.
@@ -171,6 +199,10 @@ export class PasswordRevealController extends Controller<HTMLElement> {
     this.#connected = false;
     this.#timers.clearAll();
     this.#listeners.dispose();
+    this.#morphs.disconnect();
+    if (this.element.isConnected && !this.scope.containsElement(this.element)) {
+      this.#state.return(this.element);
+    }
   }
 
   /**
@@ -199,7 +231,7 @@ export class PasswordRevealController extends Controller<HTMLElement> {
    * masked and arm a re-mask that outlives the controller.
    */
   inputTargetDisconnected(input: HTMLInputElement): void {
-    if (!this.inputTargets.includes(input)) this.#type.return(input);
+    this.#inputs.depart(input);
     if (!this.#connected) return;
     const visible = this.#isVisible;
     this.#reflect(visible);
@@ -217,10 +249,7 @@ export class PasswordRevealController extends Controller<HTMLElement> {
    * element on the page — and, while connected, describes the state to the button that stays.
    */
   toggleTargetDisconnected(toggle: HTMLElement): void {
-    if (!this.toggleTargets.includes(toggle)) {
-      this.#pressed.return(toggle);
-      this.#labels.release(toggle);
-    }
+    this.#toggles.depart(toggle);
     if (this.#connected) this.#reflect(this.#isVisible);
   }
 
@@ -239,14 +268,22 @@ export class PasswordRevealController extends Controller<HTMLElement> {
     this.#setVisible(!this.#isVisible);
   }
 
+  /** Describes the state the field has after a morph, whose timer goes on where it is the same. */
+  #settle(): void {
+    const visible = this.#isVisible;
+    this.#reflect(visible);
+    if (visible !== this.#timed) this.#arm(visible);
+  }
+
   /** Whether the input is currently revealed (`type="text"`). */
   get #isVisible(): boolean {
-    return this.hasInputTarget && this.inputTarget.type === "text";
+    return this.#inputs.resolve()?.type === "text";
   }
 
   /** Masks the field of a copy of a page an earlier instance revealed; see {@link maskCopyOf}. */
   #maskCopy(): void {
-    if (this.hasInputTarget) maskCopyOf(this.#type, this.inputTarget);
+    const input = this.#inputs.current;
+    if (input) maskCopyOf(this.#type, input);
   }
 
   /**
@@ -266,7 +303,9 @@ export class PasswordRevealController extends Controller<HTMLElement> {
     if (masked.has(identifier)) return;
     masked.add(identifier);
     PasswordRevealController.#maskedRenders.set(document, masked);
-    const type = new AttributeLease<HTMLInputElement>("type", identifier);
+    // @stimeoFollowsServer It writes on the page about to be rendered, where no controller is
+    // connected yet.
+    const type = new AttributeLease<HTMLInputElement>("type", null, { owner: identifier });
     document.addEventListener("turbo:before-render", (event: Event): void => {
       const body = (event as CustomEvent<{ newBody?: unknown }>).detail?.newBody;
       if (!(body instanceof Element)) return;
@@ -280,8 +319,8 @@ export class PasswordRevealController extends Controller<HTMLElement> {
 
   /** Switches the masked/revealed state, preserving focus and caret. */
   #setVisible(visible: boolean): void {
-    if (!this.hasInputTarget) return;
-    const input = this.inputTarget;
+    const input = this.#inputs.resolve();
+    if (!input) return;
 
     // Only the input's *own* focus is restored across the type change; if the
     // toggle button (keyboard) holds focus, it is left untouched.
@@ -289,7 +328,7 @@ export class PasswordRevealController extends Controller<HTMLElement> {
     const selectionStart = input.selectionStart;
     const selectionEnd = input.selectionEnd;
 
-    this.#type.write(input, visible ? "text" : "password");
+    this.#writeType(visible ? "text" : "password");
 
     if (restoreInputFocus) {
       input.focus();
@@ -312,6 +351,7 @@ export class PasswordRevealController extends Controller<HTMLElement> {
   /** Schedules the auto re-mask for a revealed field, replacing any pending one. */
   #arm(visible: boolean): void {
     this.#timers.clearAll();
+    this.#timed = visible;
     const delay = this.#autoHideDelay;
     if (visible && delay > 0) {
       this.#timers.set(() => this.#setVisible(false), delay);
@@ -338,19 +378,25 @@ export class PasswordRevealController extends Controller<HTMLElement> {
    */
   readonly #rewindToMasked = (): void => {
     this.#timers.clearAll();
-    if (!this.hasInputTarget) return;
-    this.#type.write(this.inputTarget, "password");
+    this.#writeType("password");
     this.#reflect(false);
   };
 
+  /** Writes `type` on the field the toggle drives, and masks an earlier one as its author did. */
+  #writeType(type: "text" | "password"): void {
+    this.#inputs.show((input, isCurrent) => {
+      if (isCurrent) this.#type.write(input, type);
+      else this.#type.return(input);
+    });
+  }
+
   /** Reflects the visible state onto `aria-pressed`, `data-state` and the labels. */
   #reflect(visible: boolean): void {
-    if (this.hasToggleTarget) {
-      const toggle = this.toggleTarget;
+    this.#toggles.show((toggle) => {
       this.#pressed.write(toggle, visible ? "true" : "false");
       this.#labels.reflect(toggle, visible);
-    }
-    this.element.setAttribute("data-state", visible ? "visible" : "hidden");
+    });
+    this.#state.write(this.element, visible ? "visible" : "hidden");
   }
   /** Current `autoHide` declaration resolved against its numeric contract. */
   get #safeAutoHide(): number {

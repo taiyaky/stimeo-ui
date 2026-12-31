@@ -1,7 +1,8 @@
 import { toFiniteNumber } from "../utils/coerce";
 import { compileRegExp, parseJsonObject } from "../utils/declared_value";
 import { decodeNumberValue, matchesNumberBounds } from "../utils/number_bounds";
-import { erbElements, erbRanges, neutralizeErb } from "./erb";
+import { parseStringList } from "../utils/string_list";
+import { erbElements, erbRanges, neutralizeErb, unreadOutputs } from "./erb";
 import {
   type AttributeToken,
   actionDescriptors,
@@ -9,6 +10,7 @@ import {
   controllerIdentifiers,
   controllerIdentifierTokens,
   dasherize,
+  decodeCharacterReferences,
   isStimeoDataAttr,
   parseTargetAttr,
   parseValueAttr,
@@ -27,6 +29,7 @@ import {
   type DiagnosticSeverity,
   type DocumentCondition,
   type ElementCondition,
+  type ExpectedActionRule,
   type HostRequirement,
   type HostSelector,
   type Manifest,
@@ -89,7 +92,8 @@ function nearestHost(
  *   Literal Values must also satisfy their declared semantic constraints and
  *   statically decidable cross-Value relationships.
  * - **Stage 2 (structure):** required targets must be present within their
- *   controller scope, and targets must have an owning controller.
+ *   controller scope, targets must have an owning controller, and an action the
+ *   component depends on must be wired somewhere in the scope.
  * - **Stage 3 (accessibility):** ARIA the controller relies on but does not set
  *   itself (e.g. a dialog's `role`/`aria-modal`/name) must be present on the
  *   relevant target, with the expected value (alternative groups via `or`), and
@@ -97,7 +101,8 @@ function nearestHost(
  *   Sibling passes extend it: **keyboard prerequisites** (declared targets must
  *   be focusable), **managed-aria** (author-futile attributes the controller
  *   owns draw warnings), **composition** (value alignment with a co-located
- *   companion), **required companions** (a delegated-to controller must be
+ *   companion), **event conflicts** (an event that runs an action undoing the press
+ *   it comes from), **required companions** (a delegated-to controller must be
  *   present at all), **target declarations** (markup carrying a pattern's role
  *   must be a declared target — the one rule family that reads
  *   attribute → target rather than the reverse), **cardinality** (set-level
@@ -133,7 +138,7 @@ function nearestHost(
 export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const ranges = erbRanges(source);
-  const tree = parseHtml(neutralizeErb(source), erbElements(source), ranges);
+  const tree = parseHtml(neutralizeErb(source), erbElements(source), ranges, unreadOutputs(source));
   const known = manifest.controllers;
   const knownIdentifiers = Object.keys(known);
 
@@ -169,7 +174,7 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
       (a) => a.name === `data-${identifier}-${dasherize(when.value)}-value`,
     );
     if (hostAttr && isDynamicValue(hostAttr)) return null;
-    const raw = hostAttr ? hostAttr.value : when.default;
+    const raw = hostAttr ? readValue(scope, hostAttr) : when.default;
     const effective =
       when.type === "boolean" ? String(!(raw === "0" || raw.toLowerCase() === "false")) : raw;
     return when.equals.includes(effective);
@@ -261,8 +266,9 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
 
   /**
    * Elements that may carry wiring the checker cannot name: a helper whose
-   * `data:` option is not a literal hash, and markup whose `data-controller`
-   * value is ERB-generated. Either one can host a controller or declare a
+   * `data:` option is not a literal hash, markup whose `data-controller` value is
+   * ERB-generated, and markup that writes no `data-controller` but takes attributes
+   * from ERB in its start tag. Each can host a controller or declare a
    * target that never reaches the tree, which makes an *absence* around it
    * undecidable rather than wrong — so the structural diagnostics that rest on
    * absence drop to warnings instead of failing a build over markup nobody can
@@ -294,6 +300,8 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
     identifier: string,
   ): boolean => {
     for (const node of unresolved) {
+      // An element holds one attribute per name, so the target it declares is the only one.
+      if (!node.opaque && hasAttr(node, `data-${identifier}-target`)) continue;
       if (isSelfOrDescendantOf(node, container) && findOwner(node, identifier) === scope)
         return true;
     }
@@ -303,6 +311,91 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
         return true;
     }
     return false;
+  };
+
+  /**
+   * Whether the action of `rule` may be wired in this scope where the file does not
+   * show it: a generated `data-action`, a start tag or helper with attributes nobody
+   * can list, or content the file does not show. What stands inside the target the
+   * action reveals is left out, because nothing there can be pressed before it runs.
+   * Where the rule is about the buttons of some targets, such content counts only
+   * inside them: a partial elsewhere is another part of the page.
+   */
+  const wiringMayBeUnread = (
+    scope: ElementNode,
+    identifier: string,
+    rule: ExpectedActionRule,
+  ): boolean => {
+    const byName = targetNodes.get(scope)?.get(identifier);
+    const revealed = (rule.reveals && byName?.get(rule.reveals)) || [];
+    const holders = rule.whenButtonIn?.flatMap((name) => byName?.get(name) ?? []);
+    const mayRenderWiring = (node: ElementNode): boolean =>
+      mayHoldMore(node) &&
+      !revealed.includes(node) &&
+      (holders === undefined || holders.some((holder) => isSelfOrDescendantOf(node, holder)));
+    let unread = false;
+    const visit = (node: ElementNode): void => {
+      if (unread || findOwner(node, identifier) !== scope) return;
+      if (revealed.some((target) => isDescendantOf(node, target))) return;
+      const action = node.attrs.find((attr) => attr.name === "data-action");
+      unread =
+        node.opaque ||
+        node.hasUnreadAttributes ||
+        (action !== undefined && isDynamicValue(action)) ||
+        mayRenderWiring(node);
+    };
+    visit(scope);
+    walk(scope, visit);
+    return unread;
+  };
+
+  /**
+   * Whether pressing the element runs only what the page wires to it: a button that
+   * neither follows a link nor submits a form. A submit button counts once it is
+   * certain to stand outside a form; a generated `type` or `role` never does.
+   */
+  const isPlainButton = (node: ElementNode): boolean => {
+    const read = (name: string): string | null | undefined => {
+      const attr = node.attrs.find((candidate) => candidate.name === name);
+      if (!attr) return undefined;
+      return isDynamicValue(attr) ? null : attr.value.trim().toLowerCase();
+    };
+    const type = read("type");
+    if (node.tag === "button" || node.tag === "input") {
+      if (type === null) return false;
+      if (type === "button" || type === "reset") return true;
+      if (node.tag === "input" && type !== "submit" && type !== "image") return false;
+      if (read("form") !== undefined) return false;
+      // A helper around it may be the form, and so may output the tree has no node for.
+      if (nearestHost(node, [{ tag: "form" }]) !== null) return false;
+      for (let current = node.parent; current; current = current.parent) {
+        if (current.hasUnreadContent) return false;
+      }
+      return true;
+    }
+    return read("role") === "button" && read("href") === undefined;
+  };
+
+  /** The first button of a scope's `names` targets that no ignore covers, with its target. */
+  const findButtonIn = (
+    scope: ElementNode,
+    identifier: string,
+    names: readonly string[],
+    code: DiagnosticCode,
+  ): { button: ElementNode; target: string } | undefined => {
+    for (const target of names) {
+      for (const holder of targetNodes.get(scope)?.get(identifier)?.get(target) ?? []) {
+        let button: ElementNode | undefined;
+        const visit = (node: ElementNode): void => {
+          if (button || !isPlainButton(node) || findOwner(node, identifier) !== scope) return;
+          if (!suppressed(node, code)) button = node;
+        };
+        visit(holder);
+        walk(holder, visit);
+        if (button) return { button, target };
+      }
+    }
+    return undefined;
   };
 
   /** Whether `node` or one of its ancestors is unresolved. */
@@ -327,26 +420,17 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
   /** Target *elements* per scope/identifier/target name, for stage-3 ARIA checks. */
   const targetNodes = new Map<ElementNode, Map<string, Map<string, ElementNode[]>>>();
   /** Action methods wired within each scope, with the event that triggers them. */
-  const wiredActions = new Map<
-    ElementNode,
-    Map<string, Array<{ element: ElementNode; method: string; eventType: string }>>
-  >();
+  const wiredActions = new Map<ElementNode, Map<string, WiredAction[]>>();
 
-  const recordAction = (
-    owner: ElementNode,
-    identifier: string,
-    element: ElementNode,
-    method: string,
-    eventType: string,
-  ): void => {
+  const recordAction = (owner: ElementNode, identifier: string, action: WiredAction): void => {
     let byId = wiredActions.get(owner);
     if (!byId) {
       byId = new Map();
       wiredActions.set(owner, byId);
     }
     const found = byId.get(identifier);
-    if (found) found.push({ element, method, eventType });
-    else byId.set(identifier, [{ element, method, eventType }]);
+    if (found) found.push(action);
+    else byId.set(identifier, [action]);
   };
 
   const recordPresence = (owner: ElementNode, identifier: string, target: string): void => {
@@ -460,7 +544,10 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
 
   walk(tree, (node) => {
     const declaredController = node.attrs.find((a) => a.name === "data-controller");
-    if (node.opaque || (declaredController && isDynamicValue(declaredController))) {
+    if (
+      node.opaque ||
+      (declaredController ? isDynamicValue(declaredController) : node.hasUnreadAttributes)
+    ) {
       unresolved.add(node);
     }
     if (declarationAttrs.size > 0 && node.attrs.some((a) => declarationAttrs.has(a.name))) {
@@ -642,7 +729,7 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
               );
             } else if (!isDynamicValue(attr)) {
               const constraint = declaredConstraint(controller, parsed.valueToken);
-              if (constraint && !valueSatisfiesConstraint(attr.value, constraint)) {
+              if (constraint && !valueSatisfiesConstraint(readValue(node, attr), constraint)) {
                 // Numeric decoding ignores surrounding whitespace, so the trimmed
                 // literal is what the runtime reads. A String contract compares the
                 // attribute verbatim, which makes the padding the reason it failed —
@@ -680,11 +767,22 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
           methodStart,
           eventType,
           eventStart,
+          global,
+          self,
         } of actionDescriptors(attr.value, host)) {
           const controller = known[identifier];
           if (controller && method.length > 0) {
             const owner = findOwner(node, identifier);
-            if (owner) recordAction(owner, identifier, node, method, eventType);
+            if (owner) {
+              recordAction(owner, identifier, {
+                element: node,
+                attr,
+                method,
+                eventType,
+                global,
+                self,
+              });
+            }
           }
           // Stimulus fills the event in from the element, and refuses to bind at
           // all when the element has none to give. The descriptor reads as wired
@@ -1160,7 +1258,8 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
           : (targetNodes.get(node)?.get(identifier)?.get(rule.target) ?? []);
       for (const element of elements) {
         const actionAttr = element.attrs.find((attr) => attr.name === "data-action");
-        if (element.opaque || (actionAttr && isDynamicValue(actionAttr))) continue;
+        if (element.opaque) continue;
+        if (actionAttr ? isDynamicValue(actionAttr) : element.hasUnreadAttributes) continue;
         const satisfied = wired.some(
           (action) =>
             action.element === element &&
@@ -1212,6 +1311,28 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
     }
   }
 
+  // --- Stage 2d: actions nothing in the scope runs -------------------------
+  // The counterpart of 2b for an action any element may run: no element is named, so
+  // the scope is judged as a whole, and a rule about the buttons of some targets reports
+  // the button. An absence is evidence only where the wiring could be read, and a script
+  // may call the method, so the level is a warning.
+  for (const { node, identifier, controller } of scopes) {
+    const wired = wiredActions.get(node)?.get(identifier) ?? [];
+    for (const rule of controller.expectedActions ?? []) {
+      if (wired.some((action) => action.method === rule.action)) continue;
+      if (wiringMayBeUnread(node, identifier, rule)) continue;
+      let at = node;
+      let message = `Nothing in this scope wires "${rule.action}" of "${identifier}".`;
+      if (rule.whenButtonIn) {
+        const held = findButtonIn(node, identifier, rule.whenButtonIn, "unwired-action");
+        if (!held) continue;
+        at = held.button;
+        message = `The "${held.target}" target of "${identifier}" holds a button, and nothing in this scope wires "${rule.action}".`;
+      }
+      report(at, "unwired-action", "warning", message, at, rule.suggestion);
+    }
+  }
+
   // --- Stage 3: accessibility (ARIA) per scope -----------------------------
   for (const { node, identifier, controller } of scopes) {
     for (const req of controller.a11y) {
@@ -1254,6 +1375,8 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
       const elements = targetNodes.get(node)?.get(identifier)?.get(req.target) ?? [];
       for (const el of elements) {
         if (!hasReadableMarkup(el)) continue;
+        const tabindex = el.attrs.find((a) => a.name === "tabindex");
+        if (tabindex ? isDynamicValue(tabindex) : el.hasUnreadAttributes) continue;
         if (!isFocusable(el, reach)) {
           const problem =
             reach === "tab"
@@ -1428,6 +1551,52 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
     }
   }
 
+  // --- Stage 3: events that undo the action they run ------------------------
+  // The wiring is judged from the part that dispatches the event: which descriptors its
+  // event reaches, and whether its Values make that a conflict. A generated Value or
+  // event list, attributes nobody can list and a partly generated descriptor all leave
+  // it undecided. One descriptor is reported once, however many emitters it hears.
+  const conflicting = new Set<WiredAction>();
+  for (const { node: emitter, identifier, controller } of scopes) {
+    for (const rule of controller.eventConflicts ?? []) {
+      if (emitter.opaque || emitter.hasUnreadAttributes) continue;
+      if (conditionHolds(emitter, identifier, rule.when) !== true) continue;
+      const { value, anyOf } = rule.whenListed;
+      const declared = emitter.attrs.find(
+        (a) => a.name === `data-${identifier}-${dasherize(value)}-value`,
+      );
+      if (declared && isDynamicValue(declared)) continue;
+      const listed = parseStringList(declared ? readValue(emitter, declared) : "", anyOf);
+      if (!listed.some((name) => anyOf.includes(name))) continue;
+
+      const event = `${identifier}:${rule.event}`;
+      const targets = targetNodes.get(emitter)?.get(identifier);
+      const exempt = rule.exceptInside.flatMap((name) => targets?.get(name) ?? []);
+      for (const [receiver, byId] of wiredActions) {
+        if (exempt.some((region) => isSelfOrDescendantOf(receiver, region))) continue;
+        for (const [receiverId, methods] of Object.entries(rule.runs)) {
+          for (const action of byId.get(receiverId) ?? []) {
+            if (action.eventType !== event || !methods.includes(action.method)) continue;
+            if (isDynamicValue(action.attr) || conflicting.has(action)) continue;
+            const reached = action.self
+              ? action.element === emitter
+              : action.global || isSelfOrDescendantOf(emitter, action.element);
+            if (!reached) continue;
+            conflicting.add(action);
+            report(
+              action.element,
+              "composition-mismatch",
+              "warning",
+              `"${event}" runs "${action.method}" of "${receiverId}" while "${rule.when.value}" of "${identifier}" is ${list(rule.when.equals)}.`,
+              action.attr,
+              rule.suggestion,
+            );
+          }
+        }
+      }
+    }
+  }
+
   // --- Stage 3: required companion controllers -----------------------------
   // The mirror image of the composition pass: that one guards *how* a
   // co-located companion is configured and stays silent when it was never
@@ -1447,7 +1616,7 @@ export function checkSource(source: string, manifest: Manifest): Diagnostic[] {
         // already name the companion.
         if (el.opaque) continue;
         const declared = el.attrs.find((a) => a.name === "data-controller");
-        if (declared && isDynamicValue(declared)) continue;
+        if (declared ? isDynamicValue(declared) : el.hasUnreadAttributes) continue;
         if (declared && controllerIdentifiers(declared.value).includes(rule.controller)) continue;
         report(
           el,
@@ -1731,7 +1900,7 @@ function describeStringConstraint(
  * difference, because the two call for opposite fixes.
  */
 const UNRESOLVED_TARGET_HINT =
-  "Part of this scope is rendered by a helper or a non-literal data: hash, so the target may exist at runtime.";
+  "Part of this scope is rendered by a helper, a non-literal data: hash or generated attributes, so the target may exist at runtime.";
 /** See {@link UNRESOLVED_TARGET_HINT}. */
 const UNRESOLVED_HOST_HINT =
   "Generated attributes on the target element or an ancestor may declare the controller at runtime.";
@@ -1748,11 +1917,48 @@ function hasReadableMarkup(el: ElementNode): boolean {
 }
 
 /**
+ * The value the page's attribute holds. A helper escapes its string on output, so only
+ * markup holds character references.
+ */
+function readValue(el: ElementNode, attr: ParsedAttr): string {
+  return el.origin === "markup" ? decodeCharacterReferences(attr.value) : attr.value;
+}
+
+/** The Value whose address the lazy-frame controller hands to its frame. */
+const LAZY_FRAME_URL = "data-stimeo--lazy-frame-url-value";
+
+/**
+ * Whether elements the file does not show may stand in `el`: ERB output renders them, or
+ * a Turbo frame fetches them.
+ */
+function mayHoldMore(el: ElementNode): boolean {
+  return (
+    el.hasUnreadContent ||
+    el.attrs.some(
+      ({ name }) => name === LAZY_FRAME_URL || (name === "src" && el.tag === "turbo-frame"),
+    )
+  );
+}
+
+/**
  * Where a diagnostic is anchored in the source: an attribute (position of the
  * attribute name) or an element (position of the tag's `<`). Knowing which of
  * the two it is lets {@link push} derive the anchored token's length.
  */
 type Anchor = ParsedAttr | ElementNode;
+
+/** One `data-action` descriptor, as wired to an action of the scope that owns it. */
+interface WiredAction {
+  readonly element: ElementNode;
+  /** The `data-action` attribute that spells it. */
+  readonly attr: ParsedAttr;
+  readonly method: string;
+  readonly eventType: string;
+  /** Whether it listens on the window or the document. */
+  readonly global: boolean;
+  /** Whether it takes only events dispatched on {@link element}. */
+  readonly self: boolean;
+}
 
 /** Suppression-aware diagnostic sink bound to a source's ignore declarations. */
 type Reporter = (
@@ -1839,6 +2045,8 @@ function checkA11y(
   }
 
   if (!anyPresent) {
+    // Attributes the start tag takes from ERB may supply any of these.
+    if (el.hasUnreadAttributes) return;
     // The verb tracks the level: saying "requires" for ARIA's *recommended*
     // names would misreport the contract in the one line most readers act on.
     const verb = severity === "warning" ? "recommends" : "requires";

@@ -6,6 +6,7 @@ import { captureFieldCommits } from "./helpers/field_commits";
 import { keyEvent, press } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 const markup = (attrs = "", { alpha = false } = {}) => `
@@ -1504,7 +1505,7 @@ describe("ColorPickerController", () => {
     it("fills a hex input that stays after an earlier one leaves with the color moved meanwhile", async () => {
       await start('data-stimeo--color-picker-value-value="#ff0000"');
       const { original, successor } = await addHexSuccessor();
-      expect(successor.value).toBe("#ff0000");
+      expect(successor.value).toBe("");
       press(slider("hue"), "ArrowRight");
       expect(original.value).toBe("#ff0400");
       original.remove();
@@ -1589,6 +1590,20 @@ describe("ColorPickerController", () => {
       expect(original.value).toBe("#00ff00");
     });
 
+    it("reads a color committed while the attribute is away and another hex input is first", async () => {
+      await start('data-stimeo--color-picker-value-value="#ff0000"');
+      const { original, successor } = await addHexSuccessor();
+
+      gap.withoutAttribute(original, "data-stimeo--color-picker-target", () =>
+        commitIn(original, "#0F0"),
+      );
+      await tick();
+
+      expect(field().value).toBe("#00ff00");
+      expect(original.value).toBe("#00ff00");
+      expect(successor.value).toBe("#00ff00");
+    });
+
     it("restores the last valid color into the hex input an invalid entry was committed in", async () => {
       await start('data-stimeo--color-picker-value-value="#ff0000"');
       const { original, successor } = await addHexSuccessor();
@@ -1658,6 +1673,7 @@ describe("ColorPickerController", () => {
     const typeUncommitted = (text: string) => {
       hex().focus();
       hex().value = text;
+      hex().dispatchEvent(new InputEvent("input", { bubbles: true }));
     };
 
     /** Every `change` and `reconcile` the root dispatches, as `type value`. */
@@ -1714,9 +1730,6 @@ describe("ColorPickerController", () => {
       input.setAttribute("aria-label", "Hex color");
       input.setAttribute("data-stimeo--color-picker-target", "hex");
       root().append(input);
-      // The callback Stimulus makes for the inserted input is also called here
-      // directly, so the input is filled before the tick below.
-      picker.hexTargetConnected(input);
       await tick();
       expect(input.value).toBe("#ff0400");
 
@@ -1762,7 +1775,7 @@ describe("ColorPickerController", () => {
       later.value = "";
       first.after(later);
       await tick();
-      expect(later.value).toBe("#ff0000");
+      expect(later.value).toBe("");
       typeUncommitted("#12");
 
       const added = await addSliderAndRepaint();
@@ -1895,4 +1908,21 @@ describe("ColorPickerController", () => {
       expect(commits.seen).toEqual([]);
     });
   });
+});
+
+/** What ColorPickerController writes, or reads, while the token of one of its targets is briefly away. */
+describe("ColorPickerController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "color-picker",
+      ColorPickerController,
+      (part) => `
+    <div ${part("slider", "hue")} role="slider" tabindex="0" aria-label="Hue" data-channel="hue"
+         data-action="keydown->stimeo--color-picker#onKeydown"></div>
+    <input ${part("hex")} aria-label="Hex">
+    <input ${part("field")} type="hidden">`,
+      'data-stimeo--color-picker-value-value="#ff0000"',
+      { hex: gap.mirrored(".value", gap.keys("PageUp", "hue"), gap.keys("PageDown", "hue")) },
+    ),
+  ]);
 });

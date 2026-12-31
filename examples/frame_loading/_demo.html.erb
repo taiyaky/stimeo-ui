@@ -1,14 +1,28 @@
-<%# The reload button simulates a frame request with turbo:before-fetch-request
-    and turbo:frame-load. The controller updates aria-busy and data-frame-loading,
-    shows the skeleton and makes the content inert while loading.
-    Loading and ready messages go to the shared announcer. %>
-<div class="frame-demo">
-  <button type="button" class="demo-trigger" data-frame-demo-reload>
+<%# The controller updates aria-busy and data-frame-loading, shows the skeleton and
+    makes the content inert while loading.
+    Loading and ready messages go to the shared announcer.
+    demos--frame-loading is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/frame_loading.
+    Save it as app/javascript/controllers/demos/frame_loading_controller.js.
+    It simulates a frame request with turbo:before-fetch-request and turbo:frame-load,
+    and the buttons stay disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling them early on a reload. %>
+<div
+  class="frame-demo"
+  data-controller="demos--frame-loading"
+  data-demos--frame-loading-runs-value="0"
+  data-demos--frame-loading-result-template-value="<%=
+    t("components.frame_loading.demo.action_result") %>">
+  <button type="button" class="demo-trigger" disabled autocomplete="off"
+          data-demos--frame-loading-target="button"
+          data-action="click->demos--frame-loading#reload
+                       turbo:morph-element->demos--frame-loading#enable">
     <%= t("components.frame_loading.demo.reload") %>
   </button>
   <div
     class="frame-demo__frame"
     data-controller="stimeo--frame-loading"
+    data-demos--frame-loading-target="frame"
     data-stimeo--frame-loading-min-duration-value="600"
     data-stimeo--frame-loading-announce-text-value="<%=
       t("components.frame_loading.demo.announce_loading") %>"
@@ -25,11 +39,15 @@
       <button
         type="button"
         class="demo-trigger"
-        data-frame-demo-action
-        data-result-template="<%= t("components.frame_loading.demo.action_result") %>">
+        disabled
+        autocomplete="off"
+        data-demos--frame-loading-target="button"
+        data-action="click->demos--frame-loading#run
+                     turbo:morph-element->demos--frame-loading#enable">
         <%= t("components.frame_loading.demo.action") %>
       </button>
-      <span class="frame-demo__result" data-frame-demo-result role="status"></span>
+      <span class="frame-demo__result" role="status"
+            data-demos--frame-loading-target="result"></span>
     </div>
   </div>
 </div>

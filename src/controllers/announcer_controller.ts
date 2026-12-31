@@ -1,5 +1,6 @@
 import { Controller } from "@hotwired/stimulus";
 import { announcesAfterFocus } from "../utils/announce";
+import { uniqueId } from "../utils/aria_ids";
 import { DetachGate } from "../utils/detach_gate";
 import { KeyedTimers } from "../utils/keyed_timers";
 import { ListenerSet } from "../utils/listener_set";
@@ -8,6 +9,7 @@ import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_boun
 import { NumberValueReader } from "../utils/number_value";
 import { OwnedText } from "../utils/owned_text";
 import { SafeTimeout } from "../utils/safe_timeout";
+import { targetSelector } from "../utils/target_selector";
 
 /** The two politeness levels this controller keeps a region for. */
 const LEVELS = ["polite", "assertive"] as const;
@@ -90,7 +92,12 @@ const ANNOUNCED = "announced";
  * **One region per politeness receives messages.** The controller uses the
  * first authored target when present and a generated stand-in otherwise. It
  * retires the stand-in when an authored target is present and replaces a
- * stand-in removed by a morph without waiting for the next message.
+ * stand-in taken off the page without waiting for the next message.
+ *
+ * **A Turbo morph leaves a message its time.** The server's HTML has neither the stand-ins nor
+ * the text of an authored region, and a message taken away in the task it was written in is
+ * never spoken. A morph leaves the stand-ins alone, and an authored region until its message
+ * is cleared; what the server changed on that region arrives with the next morph.
  */
 export class AnnouncerController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -116,6 +123,20 @@ export class AnnouncerController extends Controller<HTMLElement> {
 
   declare clearAfterValue: number;
   declare dedupeReannounceValue: boolean;
+
+  /**
+   * Keeps the regions from the morphs that would take a message away. One that takes the
+   * controller off its element has done so by now, and nothing would clear the message then.
+   */
+  readonly #onBeforeMorph = (event: Event): void => {
+    if (DetachGate.isDetached(this)) return;
+    const region = event.target as HTMLElement;
+    const { newElement } = (event as CustomEvent<{ newElement?: Element }>).detail;
+    const kept = newElement
+      ? this.#regionTimers.has(region) && this.#isSameRegion(region, newElement)
+      : [...this.#generated.values()].includes(region);
+    if (kept) event.preventDefault();
+  };
 
   /** Drain timers, which belong to a politeness level rather than to a region. */
   readonly #timers = new SafeTimeout();
@@ -193,6 +214,7 @@ export class AnnouncerController extends Controller<HTMLElement> {
     this.#hostWatch.observe(this.element, { childList: true });
     this.#listeners.add(this.element, "stimeo--announcer:announce", this.#onAnnounceEvent);
     this.#listeners.add(window, "stimeo--announcer:announce", this.#onAnnounceEvent);
+    this.#listeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
   }
 
   /** Tears everything down once the element is really detached. */
@@ -257,6 +279,15 @@ export class AnnouncerController extends Controller<HTMLElement> {
     return created;
   }
 
+  /** Whether the server still renders `region` for the politeness it has. */
+  #isSameRegion(region: HTMLElement, rendered: Element): boolean {
+    return LEVELS.some((level) =>
+      [region, rendered].every((element) =>
+        element.matches(targetSelector(this.identifier, level)),
+      ),
+    );
+  }
+
   /** Whether the consumer supplied a target for `level`. */
   #hasTargetFor(level: Level): boolean {
     return level === "assertive" ? this.hasAssertiveTarget : this.hasPoliteTarget;
@@ -268,6 +299,8 @@ export class AnnouncerController extends Controller<HTMLElement> {
     region.setAttribute("aria-live", level);
     region.setAttribute("aria-atomic", "true");
     region.setAttribute(this.#standIn, "");
+    // Without an `id` of its own, a morph renders an element of the server's into this one.
+    region.id ||= uniqueId(this.identifier);
     visuallyHide(region);
     this.element.appendChild(region);
     return region;

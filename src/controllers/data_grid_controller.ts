@@ -4,11 +4,16 @@ import { announce } from "../utils/announce";
 import { isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
-import { commitField, writeFields } from "../utils/field_mirror";
+import { commitField, mirrorValues } from "../utils/field_mirror";
+import { innermostAround } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { INTERACTIVE_HOST_SELECTOR, isInteractiveHost } from "../utils/interactive_host";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
+import { focusedItem } from "../utils/roving_tabindex";
 import type { StateReason } from "../utils/state_reason";
 import { targetSelector } from "../utils/target_selector";
 
@@ -92,7 +97,8 @@ function nextSortDirection(current: string): SortDirection {
  * collapses it. One batch of such changes reports once, and only when the
  * selected rows or the values they submit differ from the selection last settled
  * — on connect, by a toggle (a user's choice or a `toggleSelect()` call), or by
- * the previous `reconcile` — so connecting reports nothing.
+ * the previous `reconcile` — so connecting reports nothing, except a selection
+ * that a morph changed as it moved the grid.
  *
  * With a `fields` target the selected rows are mirrored into `name`d hidden
  * inputs so the selection can be submitted and read server-side — one per
@@ -173,26 +179,41 @@ export class DataGridController extends Controller<HTMLElement> {
   declare readonly cellTargets: HTMLElement[];
   declare readonly selectedLabelTargets: HTMLElement[];
   declare readonly deselectedLabelTargets: HTMLElement[];
-  declare readonly fieldsTarget: HTMLElement;
-  declare readonly hasFieldsTarget: boolean;
+  declare readonly fieldsTargets: HTMLElement[];
   declare selectionValue: string;
   declare nameValue: string;
   declare formValue: string;
 
   readonly #listeners = new ListenerSet();
-  readonly #group = this.#lease("aria-label");
-  readonly #refs = this.#lease("aria-describedby");
-  readonly #description = this.#lease("aria-description");
+  /** The container that submits the selected rows, and the earlier ones still held. */
+  readonly #fieldSets = new HeldTarget(this, "fields", () => this.fieldsTargets);
+  /** The words a row's selection is announced with. */
+  readonly #selectedLabels = new HeldTarget(this, "selectedLabel", () => this.selectedLabelTargets);
+  readonly #deselectedLabels = new HeldTarget(
+    this,
+    "deselectedLabel",
+    () => this.deselectedLabelTargets,
+  );
+  readonly #group = new AttributeLease<HTMLElement>("aria-label", this);
+  readonly #refs = new AttributeLease<HTMLElement>("aria-describedby", this);
+  readonly #description = new AttributeLease<HTMLElement>("aria-description", this);
   #entry: HTMLElement | null = null;
-  readonly #selected = this.#lease("aria-selected");
-  readonly #tabindex = this.#lease("tabindex");
-  readonly #sort = this.#lease("aria-sort");
-  readonly #multi = this.#lease("aria-multiselectable");
-
-  /** Each borrowed attribute records its owner under the registered identifier. */
-  #lease(attribute: string): AttributeLease<HTMLElement> {
-    return new AttributeLease(attribute, this.identifier);
-  }
+  /** @stimeoFollowsServer The selection is a form value, read back from the rows. */
+  readonly #selected = new AttributeLease<HTMLElement>("aria-selected", this, {
+    afterMorph: "server",
+  });
+  /** A morph that took it off the cell in focus would drop the focus to the page. */
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
+  /** @stimeoFollowsServer The rows are in the order the server rendered them in. */
+  readonly #sort = new AttributeLease<HTMLElement>("aria-sort", this, { afterMorph: "server" });
+  /** The headers in document order; one that leaves gets its own sort direction back. */
+  readonly #headers = new HeldTargets(
+    this,
+    "columnHeader",
+    () => this.columnHeaderTargets,
+    (header) => this.#sort.return(header),
+  );
+  readonly #multi = new AttributeLease<HTMLElement>("aria-multiselectable", this);
 
   /**
    * Collapses the target callbacks, Value changes and observed row writes of one
@@ -203,12 +224,21 @@ export class DataGridController extends Controller<HTMLElement> {
    * the whole grid once per authored cell on mount and once per streamed cell
    * afterwards — quadratic in the cell count both times.
    */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileRows());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileRows(), { acrossMoves: true });
+  /** The column of the cell that had the focus as the last morph began. */
+  #column = 0;
+  /** Where the focus goes from a cell that a morph takes: the same column of the next row. */
+  readonly #cellFocus = new ItemFocus((focused) => this.#columnOf(focused), {
+    stopAt: (cell) => this.#setActiveCell(cell),
+  });
   /** Watches the row attributes a page can rewrite in place; set while connected. */
   readonly #observer = new AuthoredMutationWatcher((records) => {
     if (this.#concernsRows(records)) this.#reconcile.schedule();
   });
-  /** The selection last settled: on connect, by a toggle, or by a reported pass. */
+  /**
+   * The selection last settled: on connect, unless a morph moved the grid, by a toggle, or by a
+   * reported pass.
+   */
   #settled: Selection = new Map();
 
   /**
@@ -218,13 +248,19 @@ export class DataGridController extends Controller<HTMLElement> {
    * The whole baseline runs here rather than in the Value callbacks: Stimulus
    * delivers those before `connect()`, where the pass is refused, and a
    * re-attached element reuses its cached context, whose value observer does not
-   * fire again.
+   * fire again. As a morph moves the grid, the baseline is left to the pass it
+   * resumes, which compares with the selection last settled.
    */
   override connect(): void {
     const group = this.element.parentElement;
     if (group) this.#group.return(group);
-    this.#settled = this.#restoreBaseline();
+    this.#headers.connect();
+    this.#fieldSets.connect();
+    this.#selectedLabels.connect();
+    this.#deselectedLabels.connect();
+    if (!this.#reconcile.isResuming(this.element)) this.#settled = this.#restoreBaseline();
     this.#reconcile.observe(this.element);
+    this.#cellFocus.observe(this.element);
     this.#observer.observe(this.element, { subtree: true, attributes: OBSERVED_ATTRIBUTES });
     this.#listeners.add(this.element, "focusin", this.#enter);
     this.#listeners.add(this.element, "focusout", this.#clearEntry);
@@ -234,6 +270,7 @@ export class DataGridController extends Controller<HTMLElement> {
   override disconnect(): void {
     this.#generation += 1;
     this.#reconcile.disconnect();
+    this.#cellFocus.disconnect();
     this.#observer.disconnect();
     this.#listeners.dispose();
     this.#clearEntry();
@@ -251,8 +288,9 @@ export class DataGridController extends Controller<HTMLElement> {
    * an unrelated row arriving does not throw the user's position away — the cell
    * this controller gave it keeps it while it still carries it, even when an
    * arriving cell brings its own `tabindex="0"` ahead of it in the grid; only when
-   * no cell holds it — the grid is fresh, or the holder was removed — does the
-   * first navigable cell take over. Without that fallback a grid whose active row
+   * no cell holds it — the grid is fresh, or the holder was removed — does another
+   * take over: the cell the user is on, else the first one that is tabbable, else
+   * the first navigable cell. Without that fallback a grid whose active row
    * is removed keeps every cell at `-1` and drops out of the Tab sequence
    * entirely.
    */
@@ -260,7 +298,9 @@ export class DataGridController extends Controller<HTMLElement> {
     const cells = this.#matrix().flat();
     const holder = this.#stop;
     const kept = holder?.tabIndex === 0 && cells.includes(holder);
-    const active = (kept ? holder : cells.find((cell) => cell.tabIndex === 0)) ?? cells[0];
+    const active = kept
+      ? holder
+      : (focusedItem(cells) ?? cells.find((cell) => cell.tabIndex === 0) ?? cells[0]);
     if (active) this.#setActiveCell(active, false, cells);
     this.#multi.write(this.element, this.selectionValue === "multiple" ? "true" : null);
     const pageWrote = this.#pageWrote();
@@ -273,6 +313,9 @@ export class DataGridController extends Controller<HTMLElement> {
 
   /** Settle before dispatch so a synchronous subscriber starts from the published selection. */
   #reconcileRows(): void {
+    // An element a morph makes a plain one holds what the server rendered. Its departure can be
+    // reported after this pass, which would fill it first.
+    this.#fieldSets.connect();
     const selection = this.#restoreBaseline();
     if (sameSelection(selection, this.#settled)) return;
     this.#settled = selection;
@@ -304,8 +347,29 @@ export class DataGridController extends Controller<HTMLElement> {
   }
 
   /** Brings the fields container that stays to the current selection when an earlier one leaves. */
-  fieldsTargetDisconnected(): void {
+  fieldsTargetDisconnected(fields: HTMLElement): void {
+    this.#fieldSets.depart(fields);
     this.#reconcile.schedule();
+  }
+
+  /** Takes hold of the words for a selected row when they arrive. */
+  selectedLabelTargetConnected(): void {
+    this.#selectedLabels.resolve();
+  }
+
+  /** Lets go of words for a selected row that no longer resolve as the target. */
+  selectedLabelTargetDisconnected(label: HTMLElement): void {
+    this.#selectedLabels.depart(label);
+  }
+
+  /** Takes hold of the words for a deselected row when they arrive. */
+  deselectedLabelTargetConnected(): void {
+    this.#deselectedLabels.resolve();
+  }
+
+  /** Lets go of words for a deselected row that no longer resolve as the target. */
+  deselectedLabelTargetDisconnected(label: HTMLElement): void {
+    this.#deselectedLabels.depart(label);
   }
 
   /** Re-establishes the baselines for a row added after connect. */
@@ -341,9 +405,7 @@ export class DataGridController extends Controller<HTMLElement> {
 
   /** Re-establishes the tab stop when a header leaves the grid. */
   columnHeaderTargetDisconnected(header: HTMLElement): void {
-    if (!this.scope.containsElement(header) || !this.columnHeaderTargets.includes(header)) {
-      this.#sort.return(header);
-    }
+    this.#headers.depart(header);
     this.#releaseTab(header);
     this.#reconcile.schedule();
   }
@@ -394,7 +456,7 @@ export class DataGridController extends Controller<HTMLElement> {
 
   /** A state cue belongs to the cell entered from another row, including a Tab return. */
   readonly #enter = ({ target, relatedTarget }: FocusEvent): void => {
-    const label = this.selectedLabelTargets[0];
+    const label = this.#selectedLabels.resolve();
     if (
       !label?.textContent?.trim() ||
       !(target instanceof HTMLElement) ||
@@ -446,7 +508,7 @@ export class DataGridController extends Controller<HTMLElement> {
     )
       return;
     const target = host?.closest<HTMLElement>(targetSelector(this.identifier, name));
-    const targets = name === "row" ? this.rowTargets : this.columnHeaderTargets;
+    const targets = name === "row" ? this.rowTargets : this.#headers.all;
     if (!target || !targets.includes(target)) return;
     if (name === "row") {
       if (event && host instanceof HTMLElement && this.#control(event, host)) return;
@@ -536,7 +598,7 @@ export class DataGridController extends Controller<HTMLElement> {
    *   cycles does not depend on it.
    */
   #activate(cell: HTMLElement): void {
-    if (this.columnHeaderTargets.includes(cell)) {
+    if (this.#headers.includes(cell)) {
       this.#cycleSort(cell);
       return;
     }
@@ -548,7 +610,7 @@ export class DataGridController extends Controller<HTMLElement> {
   /** Cycles a header's sort on keyboard activation and emits `sort`. */
   #cycleSort(header: HTMLElement, reason?: StateReason): void {
     const direction = nextSortDirection(header.getAttribute("aria-sort") ?? "none");
-    for (const other of this.columnHeaderTargets) {
+    for (const other of this.#headers.all) {
       this.#sort.write(other, other === header ? direction : "none");
     }
     if (reason) this.#setActiveCell(header);
@@ -600,9 +662,9 @@ export class DataGridController extends Controller<HTMLElement> {
       row.getAttribute("aria-selected") !== String(!selected)
     )
       return;
-    const label = (
-      selected ? this.deselectedLabelTargets : this.selectedLabelTargets
-    )[0]?.textContent?.trim();
+    const label = (selected ? this.#deselectedLabels : this.#selectedLabels)
+      .resolve()
+      ?.textContent?.trim();
     if (!label) return;
     const grid = this.element as HTMLElement & { ariaNotify?(text: string): void };
     const group = grid.parentElement;
@@ -665,12 +727,10 @@ export class DataGridController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #mirrorFields(selection: Selection, notify: boolean): void {
-    if (!this.hasFieldsTarget) return;
     const values = [...selection.values()].filter((value): value is string => value !== undefined);
     const options = { name: this.nameValue, form: this.formValue };
-    if (writeFields(this.fieldsTarget, values, options) && notify) {
-      commitField(this.fieldsTarget);
-    }
+    const fields = mirrorValues(this.#fieldSets, values, options);
+    if (fields && notify) commitField(fields);
   }
 
   /**
@@ -692,9 +752,22 @@ export class DataGridController extends Controller<HTMLElement> {
     if (focus) cell.focus();
   }
 
+  /**
+   * The cells of one column, a row that is shorter answering with its last: the column that
+   * `focused` is in, or without it the one asked for last.
+   */
+  #columnOf(focused?: Element): HTMLElement[] {
+    const matrix = this.#matrix();
+    if (focused) {
+      const cell = innermostAround(matrix.flat(), focused) as HTMLElement;
+      this.#column = matrix.find((cells) => cells.includes(cell))?.indexOf(cell) ?? 0;
+    }
+    return matrix.map((cells) => cells[this.#column] ?? (cells.at(-1) as HTMLElement));
+  }
+
   /** The grid as rows of navigable cells, derived from each `role="row"`. */
   #matrix(): HTMLElement[][] {
-    const navigable = new Set<HTMLElement>([...this.columnHeaderTargets, ...this.cellTargets]);
+    const navigable = new Set<HTMLElement>([...this.#headers.all, ...this.cellTargets]);
     const rows = Array.from(this.element.querySelectorAll<HTMLElement>("[role='row']"));
     return rows
       .map((row) =>

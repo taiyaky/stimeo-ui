@@ -3,10 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TagsInputController } from "../src/controllers/tags_input_controller";
 import { announcesAfterFocus } from "../src/utils/announce";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { query } from "./helpers/dom";
 import { captureFieldCommits } from "./helpers/field_commits";
 import { press as keyboardPress, keyEvent } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
+import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 const tagTemplate = `
@@ -322,6 +325,7 @@ describe("TagsInputController", () => {
     root().style.direction = "rtl";
     input().style.direction = "ltr";
     row.removeAttribute("data-stimeo--tags-input-target");
+    await tick();
     input().value = "";
 
     expect(keyboardPress(input(), "ArrowRight").defaultPrevented).toBe(true);
@@ -651,9 +655,10 @@ describe("TagsInputController", () => {
     await mount();
     const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
-      root().querySelector("[data-stimeo--tags-input-target='fields']")?.remove();
+      const container = query("[data-stimeo--tags-input-target='fields']", root());
+      container.remove();
       await tick();
-      expect(() => controller().fieldsTargetDisconnected()).not.toThrow();
+      expect(() => controller().fieldsTargetDisconnected(container)).not.toThrow();
       await tick();
       expect(errors).not.toHaveBeenCalled();
     } finally {
@@ -1118,6 +1123,50 @@ describe("TagsInputController", () => {
     expect(reconciles).toEqual([]);
   });
 
+  describe("a listener of the focus move out of a row that goes behind", () => {
+    const chip = (value: string) =>
+      `<li role="listitem" data-value="${value}" data-stimeo--tags-input-target="tag">
+        <span data-stimeo--tags-input-target="label">${value}</span>
+        <button type="button" aria-label="Remove ${value}"
+                data-stimeo--tags-input-target="remove">×</button></li>`;
+    const pressRemove = (value: string) =>
+      query<HTMLButtonElement>(`[data-value="${value}"] button`).click();
+
+    it.each<[string, () => unknown, [string, string[]]]>([
+      ["does nothing", () => {}, ["reconcile", ["x", "y"]]],
+      ["presses a remove button", () => pressRemove("x"), ["change", ["y"]]],
+      ["presses Backspace", () => keyboardPress(input(), "Backspace"), ["change", ["x"]]],
+      ["adds a tag with Enter", () => type("z", "Enter"), ["change", ["x", "y", "z"]]],
+      [
+        "adds back a tag the page took out",
+        () => {
+          query('[data-value="y"]').remove();
+          type("y", "Enter");
+        },
+        ["reconcile", ["x", "y"]],
+      ],
+    ])("%s: the tags are reported once, as they are", async (_, act, report) => {
+      await mount();
+      type("first", "Enter");
+      query<HTMLButtonElement>('[data-value="first"] button').focus();
+      const listener = vi.fn(() => void act());
+      input().addEventListener("focus", listener, { once: true });
+      const reports = captureStateEvents("stimeo--tags-input", ["change", "reconcile"]);
+
+      query('[data-stimeo--tags-input-target="tags"]').insertAdjacentHTML(
+        "beforebegin",
+        `<ul role="list" aria-label="Tags" data-stimeo--tags-input-target="tags">
+          ${chip("x")}${chip("y")}</ul>`,
+      );
+      await tick();
+      reports.stop();
+
+      expect(listener).toHaveBeenCalledOnce();
+      expect(reports.seen.map(({ name, detail }) => [name, detail.tags])).toEqual([report]);
+      expect(fields().map((field) => field.value)).toEqual(report[1]);
+    });
+  });
+
   it("ignores key handling while the input target is absent", async () => {
     await mount();
     const detached = input();
@@ -1414,4 +1463,38 @@ ${selfRemove}
       ]);
     });
   });
+});
+
+/** What TagsInputController writes, or reads, while the token of one of its targets is briefly away. */
+describe("TagsInputController with a target that is briefly not one", () => {
+  const adds = () => {
+    gap.firstTarget("tags-input", "input").value = "a";
+    keyboardPress(gap.firstTarget("tags-input", "input"), "Enter");
+  };
+  const removes = () => gap.firstTarget("tags-input", "remove").click();
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "tags-input",
+      TagsInputController,
+      (part) => `
+    <ul ${part("tags")} aria-label="Tags"></ul>
+    <input ${part("input")} aria-label="Add" data-action="keydown->stimeo--tags-input#onKeydown">
+    <div ${part("fields")}></div>
+    <template ${part("tagTemplate")}>
+      <li data-stimeo--tags-input-target="tag">
+        <span data-stimeo--tags-input-target="label"></span>
+        <button type="button" aria-label="Remove {label}"
+                data-stimeo--tags-input-target="remove">×</button>
+      </li>
+    </template>`,
+      'data-stimeo--tags-input-name-value="tags[]"',
+      {
+        tags: gap.read(adds, removes),
+        input: gap.read(adds, removes),
+        tagTemplate: gap.read(adds, removes),
+        fields: gap.submitted(adds, removes),
+      },
+    ),
+  ]);
 });

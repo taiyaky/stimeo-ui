@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScrollAreaController } from "../src/controllers/scroll_area_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { FontEvents, withDocumentFonts as withFonts } from "./helpers/font_events";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
@@ -12,34 +13,6 @@ const markup = (inner = "") => `
        data-stimeo--scroll-area-orientation-value="vertical">
     <div data-stimeo--scroll-area-target="viewport" aria-label="Log output">${inner}</div>
   </div>`;
-
-/** Controllable ResizeObserver double: records what it observes and reports on demand. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-
-  disconnect(): void {
-    this.observed.clear();
-  }
-
-  trigger(): void {
-    this.#callback([], this);
-  }
-}
 
 /** Installs a counted native font event source for the duration of `run`. */
 const withDocumentFonts = async (run: (fonts: FontEvents) => Promise<void>): Promise<void> => {
@@ -197,7 +170,282 @@ describe("ScrollAreaController", () => {
     await start(markup(`<a href="#deep">deep link</a>`));
     layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
     expect(root().getAttribute("data-overflow")).toBe("true");
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("keeps a newly editable viewport in the Tab order and preserves an authored override", async () => {
+    await start(markup('<button type="button">Jump</button>'));
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    viewport().setAttribute("contenteditable", "");
+    await tick();
     expect(viewport().hasAttribute("tabindex")).toBe(false);
+
+    viewport().removeAttribute("contenteditable");
+    await tick();
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    viewport().setAttribute("tabindex", "2");
+    viewport().replaceChildren();
+    await tick();
+    expect(viewport().getAttribute("tabindex")).toBe("2");
+    viewport().setAttribute("tabindex", "-1");
+    controller()?.disconnect();
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("returns a restored negative tabindex when the viewport no longer overflows", async () => {
+    await start(markup('<button type="button">Action</button>'));
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    application = await restoreFromCache(application, (restored) =>
+      restored.register("stimeo--scroll-area", ScrollAreaController),
+    );
+    expect(viewport().hasAttribute("tabindex")).toBe(false);
+    expect(viewport().hasAttribute("data-stimeo--scroll-area-tabindex-loan")).toBe(false);
+  });
+
+  it("returns a restored zero tabindex when a descendant now supplies the Tab stop", async () => {
+    await start(markup());
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().getAttribute("tabindex")).toBe("0");
+    application = await restoreFromCache(application, (restored) => {
+      for (const [key, value] of Object.entries({
+        scrollHeight: 800,
+        clientHeight: 200,
+        scrollTop: 0,
+      })) {
+        Object.defineProperty(viewport(), key, { configurable: true, value });
+      }
+      viewport().innerHTML = '<button type="button">Action</button>';
+      restored.register("stimeo--scroll-area", ScrollAreaController);
+    });
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    controller()?.disconnect();
+    expect(viewport().hasAttribute("tabindex")).toBe(false);
+    expect(viewport().hasAttribute("data-stimeo--scroll-area-tabindex-loan")).toBe(false);
+  });
+
+  it.each([
+    ["keeps", "-1", '<button type="button">Action</button>'],
+    ["turns into zero", "0", "<p>Text</p>"],
+  ])("%s a restored negative tabindex to match the restored content", async (_, reach, content) => {
+    await start(markup('<button type="button">Action</button>'));
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    application = await restoreFromCache(application, (restored) => {
+      for (const [key, value] of Object.entries({
+        scrollHeight: 800,
+        clientHeight: 200,
+        scrollTop: 0,
+      })) {
+        Object.defineProperty(viewport(), key, { configurable: true, value });
+      }
+      viewport().innerHTML = content;
+      restored.register("stimeo--scroll-area", ScrollAreaController);
+    });
+    expect(viewport().getAttribute("tabindex")).toBe(reach);
+    controller()?.disconnect();
+    expect(viewport().hasAttribute("tabindex")).toBe(false);
+    expect(viewport().hasAttribute("data-stimeo--scroll-area-tabindex-loan")).toBe(false);
+  });
+
+  it("names the region by overflow and name alone while the Tab stop moves", async () => {
+    await start(markup());
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    const state = () => [viewport().getAttribute("role"), viewport().getAttribute("tabindex")];
+    expect(state()).toEqual(["region", "0"]);
+
+    viewport().innerHTML = '<button type="button">Action</button>';
+    await tick();
+    expect(state()).toEqual(["region", "-1"]);
+
+    viewport().removeAttribute("aria-label");
+    await tick();
+    expect(state()).toEqual([null, "-1"]);
+
+    viewport().setAttribute("aria-label", "Log output");
+    await tick();
+    expect(state()).toEqual(["region", "-1"]);
+
+    Object.defineProperty(viewport(), "scrollHeight", { configurable: true, value: 150 });
+    window.dispatchEvent(new Event("resize"));
+    expect(state()).toEqual([null, null]);
+  });
+
+  it("does not rewrite the region role when only the Tab stop moves", async () => {
+    await start(markup());
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    const writes: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) writes.push(record.attributeName ?? "");
+    });
+    observer.observe(viewport(), { attributes: true });
+    viewport().innerHTML = '<button type="button">Action</button>';
+    await tick();
+    observer.disconnect();
+    expect(writes).toContain("tabindex");
+    expect(writes).not.toContain("role");
+  });
+
+  it.each([
+    ["a viewport of its own", markup()],
+    [
+      "a viewport that is the host",
+      `<div data-controller="stimeo--scroll-area"
+            data-stimeo--scroll-area-target="viewport" aria-label="Log output"></div>`,
+    ],
+  ])("measures once when it lends the role and the Tab stop, on %s", async (_name, html) => {
+    await start(html);
+    await tick();
+    const queries = vi.spyOn(viewport(), "querySelectorAll");
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().getAttribute("role")).toBe("region");
+    const passes = queries.mock.calls.length;
+    expect(passes).toBeGreaterThan(0);
+    await tick();
+    expect(queries).toHaveBeenCalledTimes(passes);
+
+    layout({ scrollHeight: 150, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().hasAttribute("role")).toBe(false);
+    queries.mockClear();
+    await tick();
+    expect(queries).not.toHaveBeenCalled();
+  });
+
+  it("answers a Tab stop a descendant gains in the turn the viewport is lent one", async () => {
+    await start(`
+      <div data-controller="stimeo--scroll-area">
+        <div data-stimeo--scroll-area-target="viewport" aria-label="Log output"><p>Line</p></div>
+      </div>
+    `);
+    await tick();
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().getAttribute("tabindex")).toBe("0");
+    viewport().querySelector("p")?.setAttribute("tabindex", "0");
+    await tick();
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+  });
+
+  describe("a press", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    const press = (target: Element, type = "mousedown") =>
+      target.dispatchEvent(new MouseEvent(type, { bubbles: true }));
+    /** Starts with an overflowing viewport holding `content`. */
+    const scrolling = async (content: string, attributes = "") => {
+      await start(`
+        <div data-controller="stimeo--scroll-area">
+          <div data-stimeo--scroll-area-target="viewport" aria-label="Log output" ${attributes}>
+            <p>Line</p>${content}
+          </div>
+        </div>
+      `);
+      layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+      return viewport().querySelector("p") as HTMLElement;
+    };
+
+    it.each(["pointerdown", "pointerup", "mousedown"])(
+      "finds no focusable region beside a descendant Tab stop, from %s to the next frame",
+      async (type) => {
+        const line = await scrolling("<button>Action</button>");
+        line.addEventListener(type, (event) => event.stopPropagation());
+        expect(viewport().getAttribute("tabindex")).toBe("-1");
+        const frames = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+        press(line, type);
+        expect(viewport().hasAttribute("tabindex")).toBe(false);
+        line.textContent = "A line the page writes for the press";
+        await tick();
+        expect(viewport().hasAttribute("tabindex")).toBe(false);
+        expect(frames).toHaveBeenCalledTimes(1);
+        frames.mock.calls[0]?.[0](0);
+        expect(viewport().getAttribute("tabindex")).toBe("-1");
+        expect(viewport().getAttribute("role")).toBe("region");
+      },
+    );
+
+    it("puts no mouse-button listener on the region, which would announce it as clickable", async () => {
+      await scrolling("");
+      controller()?.disconnect();
+      const added = vi.spyOn(viewport(), "addEventListener");
+      controller()?.connect();
+      const types = added.mock.calls.map(([type]) => type);
+      expect(types).toContain("scroll");
+      expect(types.filter((type) => ["click", "mousedown", "mouseup"].includes(type))).toEqual([]);
+    });
+
+    it("ignores a press outside the region", async () => {
+      await scrolling("<button>Action</button>");
+      const outside = document.createElement("p");
+      document.body.append(outside);
+      press(outside);
+      expect(viewport().getAttribute("tabindex")).toBe("-1");
+    });
+
+    it("measures once for the events of one press", async () => {
+      const line = await scrolling("<button>Action</button>");
+      vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+      const queries = vi.spyOn(viewport(), "querySelectorAll");
+      press(line, "pointerdown");
+      const passes = queries.mock.calls.length;
+      expect(passes).toBeGreaterThan(0);
+      press(line, "mousedown");
+      expect(queries).toHaveBeenCalledTimes(passes);
+    });
+
+    it.each([
+      ["a lent Tab stop", "", "", "0"],
+      ["an authored tabindex", "<button>Action</button>", 'tabindex="-1"', "-1"],
+    ])("leaves %s in place", async (_name, content, attributes, value) => {
+      press(await scrolling(content, attributes));
+      expect(viewport().getAttribute("tabindex")).toBe(value);
+      await frame();
+      expect(viewport().getAttribute("tabindex")).toBe(value);
+    });
+
+    it("lends nothing after the controller disconnects", async () => {
+      press(await scrolling("<button>Action</button>"));
+      controller()?.disconnect();
+      await frame();
+      expect(viewport().hasAttribute("tabindex")).toBe(false);
+      press(viewport());
+      await frame();
+      expect(viewport().hasAttribute("tabindex")).toBe(false);
+    });
+
+    it("does not reach a viewport that takes the place of the pressed one", async () => {
+      const line = await scrolling("<button>Action</button>");
+      const requested = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(7);
+      const cancelled = vi.spyOn(window, "cancelAnimationFrame");
+      press(line);
+      requested.mockRestore();
+      const next = detachedViewport(
+        { "aria-label": "Next log" },
+        { scrollHeight: 800, clientHeight: 200, scrollTop: 0 },
+      );
+      next.innerHTML = "<button>Action</button>";
+      viewport().replaceWith(next);
+      await tick();
+      expect(next.getAttribute("tabindex")).toBe("-1");
+      expect(cancelled).toHaveBeenCalledWith(7);
+    });
+  });
+
+  it("keeps an authored role beside a descendant Tab stop", async () => {
+    await start(`
+      <div data-controller="stimeo--scroll-area">
+        <div data-stimeo--scroll-area-target="viewport" role="log" aria-label="Log output">
+          <button type="button">Action</button>
+        </div>
+      </div>
+    `);
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    expect(viewport().getAttribute("role")).toBe("log");
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    controller()?.disconnect();
+    expect(viewport().getAttribute("role")).toBe("log");
   });
 
   it("lends a Tab stop when the checked radio of a descendant's group is outside", async () => {
@@ -222,8 +470,8 @@ describe("ScrollAreaController", () => {
     await start(`<input type="radio" name="delivery" checked>${markup(inner)}`);
     layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
 
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
-    expect(viewport().hasAttribute("role")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    expect(viewport().getAttribute("role")).toBe("region");
   });
 
   it("updates the radio loan on native selection changes and stops on disconnect", async () => {
@@ -240,8 +488,8 @@ describe("ScrollAreaController", () => {
 
     inside.checked = true;
     inside.dispatchEvent(new Event("change", { bubbles: true }));
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
-    expect(viewport().hasAttribute("role")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    expect(viewport().getAttribute("role")).toBe("region");
 
     outside.checked = true;
     outside.dispatchEvent(new Event("change", { bubbles: true }));
@@ -300,8 +548,8 @@ describe("ScrollAreaController", () => {
     const inside = document.getElementById("inside-radio") as HTMLInputElement;
     inside.name = "other";
     await tick();
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
-    expect(viewport().hasAttribute("role")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    expect(viewport().getAttribute("role")).toBe("region");
 
     inside.name = "delivery";
     viewport().removeAttribute("aria-label");
@@ -325,7 +573,7 @@ describe("ScrollAreaController", () => {
     await start(markup(candidate));
     layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
 
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
   });
 
   it.each([
@@ -336,6 +584,207 @@ describe("ScrollAreaController", () => {
     layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
 
     expect(viewport().getAttribute("tabindex")).toBe("0");
+  });
+
+  /**
+   * An ancestor can take every control inside away from Tab — `inert`, a disabled `fieldset`,
+   * CSS `visibility` — without a mutation or a new size inside the viewport.
+   */
+  describe("an ancestor that takes the content away from Tab", () => {
+    const overflowing = { scrollHeight: 800, clientHeight: 200, scrollTop: 0 };
+    const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+    const tabindex = () => viewport().getAttribute("tabindex");
+
+    /** Counts the full measurement passes from here on, by their reads of the geometry. */
+    const countPasses = () => {
+      const pass = vi.fn(() => overflowing.scrollHeight);
+      Object.defineProperty(viewport(), "scrollHeight", { configurable: true, get: pass });
+      return pass;
+    };
+
+    it.each([
+      ["a control inside", "<button>Save</button>", "-1"],
+      ["nothing to stop on", "<p>Text</p>", "0"],
+    ])("keeps the Tab stop it settled with %s while inert", async (_name, content, settled) => {
+      await start(`<div id="page">${markup(content)}</div>`);
+      layout(overflowing);
+      expect(tabindex()).toBe(settled);
+
+      byId("page").inert = true;
+      layout(overflowing);
+      expect(tabindex()).toBe(settled);
+
+      byId("page").inert = false;
+      await tick();
+      expect(tabindex()).toBe(settled);
+    });
+
+    it("settles what changed inside only once the ancestor stops being inert", async () => {
+      await start(`<div id="page">${markup('<button id="save">Save</button>')}</div>`);
+      layout(overflowing);
+      byId("page").inert = true;
+      layout(overflowing);
+
+      byId("save").remove();
+      await tick();
+      expect(tabindex()).toBe("-1");
+      byId("page").inert = false;
+      await tick();
+      expect(tabindex()).toBe("0");
+    });
+
+    it("finds the inert ancestor a component slots it into", async () => {
+      await start(`<div id="host">${markup('<button id="save">Save</button>')}</div>`);
+      const shadow = byId("host").attachShadow({ mode: "open" });
+      shadow.innerHTML = "<section><slot></slot></section>";
+      const panel = shadow.firstElementChild as HTMLElement;
+      // happy-dom assigns nothing to a slot.
+      Object.defineProperty(root(), "assignedSlot", { value: panel.firstElementChild });
+      layout(overflowing);
+      panel.inert = true;
+      layout(overflowing);
+
+      byId("save").remove();
+      await tick();
+      expect(tabindex()).toBe("-1");
+      panel.inert = false;
+      await tick();
+      expect(tabindex()).toBe("0");
+    });
+
+    it.each([
+      ["the nearer", ["near", "far"]],
+      ["the farther", ["far", "near"]],
+    ])("waits for both inert ancestors when %s is released first", async (_name, order) => {
+      await start(
+        `<div id="far"><div id="near">${markup('<button id="save">Save</button>')}</div></div>`,
+      );
+      layout(overflowing);
+      byId("far").inert = true;
+      byId("near").inert = true;
+      byId("save").remove();
+      await tick();
+
+      byId(order[0] as string).inert = false;
+      await tick();
+      expect(tabindex()).toBe("-1");
+      byId(order[1] as string).inert = false;
+      await tick();
+      expect(tabindex()).toBe("0");
+    });
+
+    it("lends nothing to a region that connects under an inert ancestor until it is released", async () => {
+      await start(`<div id="page" inert>${markup("<button>Save</button>")}</div>`);
+      layout(overflowing);
+      expect(root().getAttribute("data-overflow")).toBe("true");
+      expect(viewport().getAttribute("role")).toBe("region");
+      expect(tabindex()).toBeNull();
+
+      byId("page").inert = false;
+      await tick();
+      expect(tabindex()).toBe("-1");
+    });
+
+    it("keeps the Tab stop beside a checked radio that is inert along with it", async () => {
+      await start(
+        `<div id="page"><input type="radio" name="delivery" checked>${markup(
+          '<input type="radio" name="delivery">',
+        )}</div>`,
+      );
+      layout(overflowing);
+      expect(tabindex()).toBe("0");
+
+      byId("page").inert = true;
+      layout(overflowing);
+      expect(tabindex()).toBe("0");
+      byId("page").inert = false;
+      await tick();
+      expect(tabindex()).toBe("0");
+    });
+
+    it.each(["near", "far"])("follows the %s fieldset around it", async (id) => {
+      await start(
+        `<fieldset id="far"><fieldset id="near">${markup("<button>Save</button>")}</fieldset></fieldset>`,
+      );
+      layout(overflowing);
+      expect(tabindex()).toBe("-1");
+
+      byId<HTMLFieldSetElement>(id).disabled = true;
+      await tick();
+      expect(tabindex()).toBe("0");
+      byId<HTMLFieldSetElement>(id).disabled = false;
+      await tick();
+      expect(tabindex()).toBe("-1");
+    });
+
+    it("measures nothing for its ancestors while the content fits", async () => {
+      await start(`<fieldset id="set">${markup("<button>Save</button>")}</fieldset>`);
+      layout(overflowing);
+      layout({ ...overflowing, scrollHeight: 200 });
+      expect(tabindex()).toBeNull();
+      await tick();
+      const passes = countPasses();
+
+      byId<HTMLFieldSetElement>("set").disabled = true;
+      await tick();
+      expect(passes).not.toHaveBeenCalled();
+    });
+
+    it("lets go of the ancestors with the viewport and on disconnect", async () => {
+      const observe = vi.spyOn(MutationObserver.prototype, "observe");
+      const release = vi.spyOn(MutationObserver.prototype, "disconnect");
+      try {
+        await start(`<fieldset id="set">${markup("<button>Save</button>")}</fieldset>`);
+        layout(overflowing);
+        /** The order of the observations of the fieldset their observers still hold. */
+        const held = () =>
+          observe.mock.invocationCallOrder.filter(
+            (order, index) =>
+              observe.mock.calls[index]?.[0] === byId("set") &&
+              !release.mock.invocationCallOrder.some(
+                (released, call) =>
+                  released > order &&
+                  release.mock.instances[call] === observe.mock.instances[index],
+              ),
+          );
+        const first = held();
+        expect(first).toHaveLength(1);
+        layout(overflowing);
+        expect(held()).toEqual(first);
+
+        viewport().replaceWith(detachedViewport({ "aria-label": "Next log" }, overflowing));
+        await tick();
+        expect(held()).toHaveLength(1);
+        expect(held()).not.toEqual(first);
+
+        controller()?.disconnect();
+        expect(held()).toEqual([]);
+      } finally {
+        observe.mockRestore();
+        release.mockRestore();
+      }
+    });
+
+    it("gives up a Tab stop its content has taken over when it receives focus", async () => {
+      await start(markup('<button id="save">Save</button>'));
+      let visible = false;
+      byId("save").checkVisibility = () => visible;
+      layout(overflowing);
+      expect(tabindex()).toBe("0");
+
+      visible = true;
+      viewport().focus();
+      expect(tabindex()).toBe("-1");
+      expect(document.activeElement).toBe(viewport());
+    });
+
+    it("keeps its Tab stop on focus while nothing inside takes one", async () => {
+      await start(markup("<p>Text</p>"));
+      layout(overflowing);
+      viewport().focus();
+      expect(tabindex()).toBe("0");
+      expect(document.activeElement).toBe(viewport());
+    });
   });
 
   it.each([
@@ -505,12 +954,12 @@ describe("ScrollAreaController", () => {
     expect(viewport().getAttribute("tabindex")).toBe("0");
 
     // The revealed button supplies a Tab stop inside the viewport, so the viewport
-    // gives up its borrowed tabindex.
+    // gives up its sequential Tab stop.
     (document.getElementById("jump") as HTMLElement).style.display = "";
     await tick();
 
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
-    expect(viewport().hasAttribute("role")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+    expect(viewport().getAttribute("role")).toBe("region");
   });
 
   it("follows a control revealed by a state hook on the viewport itself", async () => {
@@ -531,7 +980,18 @@ describe("ScrollAreaController", () => {
     viewport().setAttribute("data-has-new", "true");
     await tick();
 
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("responds to a viewport attribute even when the separate host carries the same value", async () => {
+    await start(markup('<button type="button">Action</button>'));
+    layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
+    await tick();
+    expect(root().getAttribute("data-overflow")).toBe("true");
+    Object.defineProperty(viewport(), "scrollHeight", { configurable: true, value: 150 });
+    viewport().setAttribute("data-overflow", "true");
+    await tick();
+    expect(root().getAttribute("data-overflow")).toBe("false");
   });
 
   it("re-measures a host viewport when another script rewrites a hook to the value it last wrote", async () => {
@@ -612,7 +1072,7 @@ describe("ScrollAreaController", () => {
   it("takes the tab stop back when the control is removed again", async () => {
     await start(markup('<button type="button" id="jump">Jump</button>'));
     layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
 
     (document.getElementById("jump") as HTMLElement).remove();
     await tick();
@@ -627,7 +1087,7 @@ describe("ScrollAreaController", () => {
     // the tab stop would be handed to a box that no longer scrolls.
     await start(markup('<button type="button" id="jump">Jump</button>'));
     layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
-    expect(viewport().hasAttribute("tabindex")).toBe(false); // its own control holds the stop
+    expect(viewport().getAttribute("tabindex")).toBe("-1"); // its own control holds the stop
 
     (document.getElementById("jump") as HTMLElement).remove();
     Object.defineProperty(viewport(), "scrollHeight", { configurable: true, value: 150 });
@@ -684,8 +1144,8 @@ describe("ScrollAreaController", () => {
 
     replacement.appendChild(document.createElement("button"));
     await tick();
-    expect(replacement.hasAttribute("tabindex")).toBe(false);
-    expect(replacement.hasAttribute("role")).toBe(false);
+    expect(replacement.getAttribute("tabindex")).toBe("-1");
+    expect(replacement.getAttribute("role")).toBe("region");
   });
 
   it("removes host state when the viewport target disappears", async () => {
@@ -791,7 +1251,7 @@ describe("ScrollAreaController", () => {
     // without a controller-provided Tab stop or region role.
     await start(markup('<button type="button" id="jump">Jump</button>'));
     layout({ scrollHeight: 800, clientHeight: 200, scrollTop: 0 });
-    expect(viewport().hasAttribute("tabindex")).toBe(false);
+    expect(viewport().getAttribute("tabindex")).toBe("-1");
 
     const controller = application.getControllerForElementAndIdentifier(
       root(),

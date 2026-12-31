@@ -1,24 +1,37 @@
 <%# The log starts at the bottom and follows new messages while pinned. When the
     reader scrolls up, new messages reveal the jump button. The controller reflects
-    data-pinned and data-has-new and manages the button's hidden state.
+    data-pinned and data-has-new and manages the button's hidden state. The ids on the log
+    and the button let both keep their state while a Turbo morph renders the page again.
 
     The enclosing scroll area uses the log as its labelled viewport. It provides a
-    Tab stop while the jump button is hidden and no other focusable content is visible. %>
-<div class="stb-demo">
+    Tab stop while the jump button is hidden and no other focusable content is visible.
+
+    demos--stick-to-bottom is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/stick_to_bottom.
+    Save it as app/javascript/controllers/demos/stick_to_bottom_controller.js.
+    It adds the messages, and its button stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
+<% message_label = t("components.stick_to_bottom.demo.message") %>
+<div class="stb-demo"
+     data-controller="demos--stick-to-bottom"
+     data-demos--stick-to-bottom-message-label-value="<%= message_label %>">
   <div class="stb-demo__log-wrap" data-controller="stimeo--scroll-area">
     <div
+      id="stick-to-bottom-demo-log"
       class="stb-demo__log"
       data-controller="stimeo--stick-to-bottom"
       data-stimeo--stick-to-bottom-behavior-value="smooth"
       data-stimeo--stick-to-bottom-pin-on-connect-value="true"
       data-stimeo--scroll-area-target="viewport"
       aria-label="<%= t("components.stick_to_bottom.demo.viewport_label") %>">
-      <ul class="stb-demo__messages" data-stimeo--stick-to-bottom-target="content">
+      <ul class="stb-demo__messages" data-stimeo--stick-to-bottom-target="content"
+          data-demos--stick-to-bottom-target="messages">
         <% (1..8).each do |i| %>
-          <li><%= t("components.stick_to_bottom.demo.message") %> <%= i %></li>
+          <li><%= message_label %> <%= i %></li>
         <% end %>
       </ul>
       <button
+        id="stick-to-bottom-demo-jump"
         type="button"
         class="stb-demo__jump"
         data-stimeo--stick-to-bottom-target="hasNew"
@@ -31,8 +44,11 @@
   <button
     type="button"
     class="demo-trigger"
-    data-stb-demo-add
-    data-message-label="<%= t("components.stick_to_bottom.demo.message") %>">
+    disabled
+    autocomplete="off"
+    data-demos--stick-to-bottom-target="button"
+    data-action="click->demos--stick-to-bottom#add
+                 turbo:morph-element->demos--stick-to-bottom#enable">
     <%= t("components.stick_to_bottom.demo.add") %>
   </button>
 </div>

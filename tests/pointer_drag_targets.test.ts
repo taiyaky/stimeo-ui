@@ -3,6 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { PointerDragController } from "../src/controllers/pointer_drag_controller";
 import { press } from "./helpers/keyboard";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { withoutAttribute } from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 let application: Application | undefined;
@@ -105,3 +106,35 @@ for (const boundary of ["scope exit", "application unload"] as const) {
     expect(root.style.touchAction).toBe("");
   });
 }
+
+it("grabs, moves and drops with the handle whose attribute is away", async () => {
+  const token = "data-stimeo--pointer-drag-target";
+  const { root, handle, reports } = await mount();
+  handle.focus();
+
+  withoutAttribute(handle, token, () => press(handle, " "));
+  await tick();
+  expect(handle.getAttribute("data-grabbed")).toBe("true");
+  expect(root.getAttribute("data-grabbed")).toBe("true");
+  expect(reports).toEqual(["start"]);
+
+  withoutAttribute(handle, token, () => press(handle, "ArrowRight"));
+  withoutAttribute(handle, token, () => press(handle, " "));
+  await tick();
+  expect(reports).toEqual(["start", "move", "end"]);
+  expect(handle.hasAttribute("data-grabbed")).toBe(false);
+  expect(root.hasAttribute("tabindex")).toBe(false);
+});
+
+it("takes the key of a handle that has just arrived", async () => {
+  const { root, handle, reports } = await mount();
+  const second = handle.cloneNode(true) as HTMLElement;
+  second.id = "second";
+  root.append(second);
+
+  press(second, " ");
+
+  expect(second.getAttribute("data-grabbed")).toBe("true");
+  expect(handle.hasAttribute("data-grabbed")).toBe(false);
+  expect(reports).toEqual(["start"]);
+});

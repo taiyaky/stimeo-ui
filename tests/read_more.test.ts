@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReadMoreController } from "../src/controllers/read_more_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { byId, query } from "./helpers/dom";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
@@ -26,40 +27,9 @@ function stubOverflow(element: HTMLElement, overflowing: boolean): void {
   Object.defineProperty(element, "clientHeight", { value: 50, configurable: true });
 }
 
-/** A ResizeObserver double that records what it observes and notifies on demand. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  disconnected = false;
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-
-  disconnect(): void {
-    this.observed.clear();
-    this.disconnected = true;
-  }
-
-  /** Notifies a resize of `element` while it is still observed. */
-  resize(element: Element): void {
-    if (this.observed.has(element)) this.#callback([], this);
-  }
-}
-
 /** Reports a box resize of `element` through every observer created so far. */
 function resizeBox(element: Element): void {
-  for (const observer of FakeResizeObserver.instances) observer.resize(element);
+  for (const observer of FakeResizeObserver.instances) observer.trigger(element);
 }
 
 describe("ReadMoreController", () => {
@@ -109,6 +79,21 @@ describe("ReadMoreController", () => {
   const content = () => query("[data-stimeo--read-more-target='content']");
   const trigger = () => query<HTMLButtonElement>("[data-stimeo--read-more-target='trigger']");
 
+  /** Puts a control on each side of `button`, and notes which takes focus while it is shown. */
+  const controlsAround = (button: HTMLElement) => {
+    const root = query("[data-controller='stimeo--read-more']");
+    root.insertAdjacentHTML("beforebegin", '<button type="button" id="previous">P</button>');
+    root.insertAdjacentHTML("afterend", '<button type="button" id="next">N</button>');
+    const seen: string[] = [];
+    const [previous, next] = ["previous", "next"].map((id) => {
+      const control = document.getElementById(id) as HTMLButtonElement;
+      const state = () => (button.hidden ? "hidden" : "shown");
+      control.addEventListener("focus", () => seen.push(`${id} while ${state()}`));
+      return control;
+    }) as [HTMLButtonElement, HTMLButtonElement];
+    return { previous, next, seen };
+  };
+
   it("shows the toggle when the text overflows its clamp", async () => {
     await start(true);
     expect(trigger().hidden).toBe(false);
@@ -118,6 +103,17 @@ describe("ReadMoreController", () => {
   it("hides the toggle when the text fits (no overflow)", async () => {
     await start(false);
     expect(trigger().hidden).toBe(true);
+  });
+
+  it.each([
+    [50, true],
+    [51, true],
+    [52, false],
+  ])("with %d px of text in a 50 px box, hides the toggle: %s", async (scrollHeight, hidden) => {
+    await start(true);
+    Object.defineProperty(content(), "scrollHeight", { value: scrollHeight, configurable: true });
+    window.dispatchEvent(new Event("resize"));
+    expect(trigger().hidden).toBe(hidden);
   });
 
   it.each(["markers", "identifier"])(
@@ -145,6 +141,53 @@ describe("ReadMoreController", () => {
     },
   );
 
+  /** What the component writes on the content and on the trigger, whether they are targets or not. */
+  const written = () => [
+    byId("bio").getAttribute("data-state"),
+    byId("more").getAttribute("aria-expanded"),
+    byId("more").getAttribute("hidden"),
+  ];
+  /** Text that fits, and its trigger, as an author writes them without a state. */
+  const BARE = `<p id="bio" data-stimeo--read-more-target="content">Text</p>
+    <button id="more" data-stimeo--read-more-target="trigger" aria-controls="bio">More</button>`;
+  const connectTo = async (html: string) => {
+    document.body.innerHTML = html;
+    application = Application.start();
+    application.register("stimeo--read-more", ReadMoreController);
+    await tick();
+  };
+  const stopBeingTargets = () => {
+    for (const id of ["bio", "more"]) byId(id).removeAttribute("data-stimeo--read-more-target");
+  };
+
+  it("gives both targets back what they were written with where they stop being ones on the way", async () => {
+    await connectTo(`<div data-controller="stimeo--read-more">${BARE}</div>`);
+    expect(written()).toEqual(["collapsed", "false", ""]);
+    const root = query("[data-controller]");
+    const parked = document.createElement("div");
+    parked.append(root);
+    await tick();
+    expect(document.body.contains(root)).toBe(false);
+    document.body.append(root);
+    stopBeingTargets();
+    await tick();
+    expect(written()).toEqual([null, null, null]);
+  });
+
+  it("gives them back on a restored page too, where they come behind the ones in use", async () => {
+    await connectTo(`<div data-controller="stimeo--read-more">${BARE}</div>`);
+    const root = query("[data-controller]");
+    root.insertAdjacentHTML("afterbegin", BARE.replace(/ (id|aria-controls)="\w+"/g, ""));
+    await tick();
+    const html = document.body.innerHTML;
+    if (application) disconnectAndStopApplication(application);
+    await connectTo(html);
+    expect(written()).toEqual(["collapsed", "false", ""]);
+    stopBeingTargets();
+    await tick();
+    expect(written()).toEqual([null, null, null]);
+  });
+
   it("expands and collapses, syncing aria-expanded and data-state", async () => {
     await start(true);
     trigger().click();
@@ -166,17 +209,18 @@ describe("ReadMoreController", () => {
     expect(trigger().hidden).toBe(false);
   });
 
-  it("hides the trigger once it blurs after collapsing text that fits", async () => {
+  it("hides the trigger that collapses text that fits, once focus has gone to the next control", async () => {
     await start(false, { state: "expanded" });
     const button = trigger();
+    const { next, seen } = controlsAround(button);
     button.focus();
 
     button.click();
-    expect(content().getAttribute("data-state")).toBe("collapsed");
-    expect(button.hidden).toBe(false);
 
-    button.blur();
+    expect(content().getAttribute("data-state")).toBe("collapsed");
     expect(button.hidden).toBe(true);
+    expect(document.activeElement).toBe(next);
+    expect(seen).toEqual(["next while shown"]);
   });
 
   it("seeds a fresh render as collapsed from the default Value", async () => {
@@ -243,25 +287,25 @@ describe("ReadMoreController", () => {
     events.stop();
   });
 
-  it("defers hiding a focused trigger until it blurs", async () => {
+  it("hands focus on before it hides the trigger, to the previous control with none behind", async () => {
     await start(true);
     const button = trigger();
+    const { next, seen } = controlsAround(button);
+    next.remove();
     button.focus();
-    expect(document.activeElement).toBe(button);
 
     stubOverflow(content(), false);
     window.dispatchEvent(new Event("resize"));
 
-    expect(button.hidden).toBe(false);
-    expect(document.activeElement).toBe(button);
-
-    button.blur();
     expect(button.hidden).toBe(true);
+    expect(document.activeElement?.id).toBe("previous");
+    expect(seen).toEqual(["previous while shown"]);
   });
 
-  it("reveals a still-focused trigger before deferring its hide", async () => {
+  it("takes focus out of a trigger the page has hidden itself", async () => {
     await start(true);
     const button = trigger();
+    const { next } = controlsAround(button);
     button.focus();
     button.hidden = true;
     expect(document.activeElement).toBe(button);
@@ -269,35 +313,31 @@ describe("ReadMoreController", () => {
     stubOverflow(content(), false);
     window.dispatchEvent(new Event("resize"));
 
-    expect(button.hidden).toBe(false);
-    button.blur();
     expect(button.hidden).toBe(true);
+    expect(document.activeElement).toBe(next);
   });
 
-  it("cancels a deferred hide when overflow returns before blur", async () => {
+  it("leaves focus elsewhere alone when it hides the trigger", async () => {
     await start(true);
-    const button = trigger();
-    button.focus();
-    stubOverflow(content(), false);
-    window.dispatchEvent(new Event("resize"));
-    expect(button.hidden).toBe(false);
+    controlsAround(trigger());
+    document.getElementById("previous")?.focus();
 
-    stubOverflow(content(), true);
-    window.dispatchEvent(new Event("resize"));
-    button.blur();
-
-    expect(button.hidden).toBe(false);
-  });
-
-  it("cancels a deferred hide when the user expands before blur", async () => {
-    await start(true);
-    const button = trigger();
-    button.focus();
     stubOverflow(content(), false);
     window.dispatchEvent(new Event("resize"));
 
-    button.click();
-    button.blur();
+    expect(trigger().hidden).toBe(true);
+    expect(document.activeElement?.id).toBe("previous");
+  });
+
+  it("keeps the trigger shown when a listener of the focus it hands on expands the text", async () => {
+    await start(true);
+    const button = trigger();
+    const { next } = controlsAround(button);
+    next.addEventListener("focus", () => controller().toggle(), { once: true });
+    button.focus();
+
+    stubOverflow(content(), false);
+    window.dispatchEvent(new Event("resize"));
 
     expect(content().getAttribute("data-state")).toBe("expanded");
     expect(button.hidden).toBe(false);
@@ -456,17 +496,14 @@ describe("ReadMoreController", () => {
     expect(trigger().hidden).toBe(false);
   });
 
-  it("clears a deferred hide when the trigger target is replaced", async () => {
+  it("hides a trigger that takes the place of a focused one of text that fits", async () => {
     await start(true);
     const oldTrigger = trigger();
     oldTrigger.focus();
-    stubOverflow(content(), false);
-    window.dispatchEvent(new Event("resize"));
-    expect(oldTrigger.hidden).toBe(false);
-
     const replacement = document.createElement("button");
     replacement.setAttribute("data-stimeo--read-more-target", "trigger");
     replacement.setAttribute("data-action", "stimeo--read-more#toggle");
+    stubOverflow(content(), false);
     oldTrigger.replaceWith(replacement);
     await tick();
     expect(replacement.hidden).toBe(true);
@@ -494,13 +531,11 @@ describe("ReadMoreController", () => {
     expect(after).toEqual(["button, Read more, expanded"]);
   });
 
-  it("releases resize, mutation, load, and deferred-focus work after disconnect", async () => {
+  it("releases resize, mutation and load work after disconnect", async () => {
     await start(true);
     const button = trigger();
     button.focus();
     stubOverflow(content(), false);
-    window.dispatchEvent(new Event("resize"));
-    expect(button.hidden).toBe(false);
 
     application?.unload("stimeo--read-more");
     content().textContent = "Short after disconnect.";
@@ -634,65 +669,6 @@ describe("ReadMoreController", () => {
       controller().disconnect();
 
       expect(observer?.disconnected).toBe(true);
-    });
-  });
-
-  describe("deferred hide", () => {
-    /** Focuses the trigger and makes the text fit, so hiding the trigger waits for its blur. */
-    const deferHide = async () => {
-      await start(true);
-      const button = trigger();
-      const added = vi.spyOn(button, "addEventListener");
-      const removed = vi.spyOn(button, "removeEventListener");
-      button.focus();
-      stubOverflow(content(), false);
-      window.dispatchEvent(new Event("resize"));
-      expect(button.hidden).toBe(false);
-      const onBlur = added.mock.calls.find(([type]) => type === "blur")?.[1];
-      expect(onBlur).toBeDefined();
-      return { button, onBlur, removed };
-    };
-
-    it("stops waiting for the blur once overflow returns", async () => {
-      const { button, onBlur, removed } = await deferHide();
-
-      stubOverflow(content(), true);
-      window.dispatchEvent(new Event("resize"));
-
-      expect(button.hidden).toBe(false);
-      expect(removed).toHaveBeenCalledWith("blur", onBlur);
-    });
-
-    it("stops waiting for the blur of a focused trigger that leaves", async () => {
-      const { button, onBlur, removed } = await deferHide();
-
-      button.remove();
-      await tick();
-
-      expect(removed).toHaveBeenCalledWith("blur", onBlur);
-    });
-
-    it("stops waiting for the blur on disconnect", async () => {
-      const { onBlur, removed } = await deferHide();
-
-      controller().disconnect();
-
-      expect(removed).toHaveBeenCalledWith("blur", onBlur);
-    });
-
-    it("hides a trigger that lost focus without a blur at the next evaluation", async () => {
-      // A focused control that becomes disabled loses focus with no blur event.
-      const { button, onBlur, removed } = await deferHide();
-      button.setAttribute("disabled", "");
-      const elsewhere = document.createElement("button");
-      document.body.append(elsewhere);
-      elsewhere.focus();
-      expect(document.activeElement).toBe(elsewhere);
-
-      window.dispatchEvent(new Event("resize"));
-
-      expect(button.hidden).toBe(true);
-      expect(removed).toHaveBeenCalledWith("blur", onBlur);
     });
   });
 
@@ -880,6 +856,202 @@ describe("ReadMoreController", () => {
       await tick();
 
       expect(capture.seen).toEqual([]);
+    });
+  });
+
+  /**
+   * An engine that knows the standard `line-clamp` lays the lines it hides out nowhere, so the
+   * box measures as if everything fitted. It is told by the computed `continue`.
+   */
+  describe("text whose hidden lines no scroll metric counts", () => {
+    /**
+     * Stubs the engine: `scrollHeight` counts the hidden lines only while the text's own style
+     * lifts the clamp, holds the box and stops transitions.
+     *
+     * @returns the text's own style at each reading of its lifted height
+     */
+    const clamp = (
+      content: HTMLElement,
+      computed: string,
+      unclamped: number,
+      overflow = "hidden",
+    ): Map<string, string>[] => {
+      const original = window.getComputedStyle.bind(window);
+      vi.stubGlobal("getComputedStyle", (element: Element, pseudo?: string | null) => {
+        const style = original(element, pseudo);
+        if (element !== content) return style;
+        return {
+          inlineSize: "120.25px",
+          blockSize: "50.5px",
+          display: "flow-root",
+          overflowY: overflow,
+          getPropertyValue: (name: string) =>
+            name === "continue" ? computed : style.getPropertyValue(name),
+        };
+      });
+      const lifted = () => {
+        const { style } = content;
+        return [
+          ["line-clamp", "none"],
+          ["min-block-size", "50.5px"],
+          ["max-block-size", "50.5px"],
+          ["display", "flow-root"],
+          ["transition-duration", "0s"],
+          ["transition-delay", "0s"],
+        ].every(
+          ([name, value]) =>
+            style.getPropertyValue(name as string) === value &&
+            style.getPropertyPriority(name as string) === "important",
+        );
+      };
+      const readings: Map<string, string>[] = [];
+      Object.defineProperty(content, "scrollHeight", {
+        configurable: true,
+        get: () => {
+          if (!lifted()) return 50;
+          const { style } = content;
+          readings.push(
+            new Map(
+              Array.from(style, (name) => [
+                name,
+                `${style.getPropertyValue(name)} ${style.getPropertyPriority(name)}`,
+              ]),
+            ),
+          );
+          return unclamped;
+        },
+      });
+      Object.defineProperty(content, "clientHeight", { configurable: true, value: 50 });
+      return readings;
+    };
+
+    /** The style writes a re-measure of the text makes. */
+    const measure = (content: HTMLElement): number => {
+      const writes = new MutationObserver(() => {});
+      writes.observe(content, { attributes: true, attributeFilter: ["style"] });
+      window.dispatchEvent(new Event("resize"));
+      const count = writes.takeRecords().length;
+      writes.disconnect();
+      return count;
+    };
+
+    const trigger = () => query("[data-stimeo--read-more-target='trigger']");
+
+    it.each(["collapse", "discard"])(
+      "shows the trigger when the text is taller without its `continue: %s`",
+      async (computed) => {
+        await start(false);
+        expect(trigger().hidden).toBe(true);
+        clamp(byId("bio"), computed, 200);
+        measure(byId("bio"));
+        expect(trigger().hidden).toBe(false);
+      },
+    );
+
+    it.each([
+      ["as tall as", 50],
+      ["a rounding pixel taller than", 51],
+    ])("hides the trigger when the whole text is %s its box", async (_name, unclamped) => {
+      await start(true);
+      expect(trigger().hidden).toBe(false);
+      clamp(byId("bio"), "collapse", unclamped);
+      measure(byId("bio"));
+      expect(trigger().hidden).toBe(true);
+    });
+
+    it.each(["", "auto", "-webkit-legacy"])(
+      "writes nothing to text whose computed `continue` is %j",
+      async (computed) => {
+        await start(false);
+        clamp(byId("bio"), computed, 200);
+        expect(measure(byId("bio"))).toBe(0);
+        expect(trigger().hidden).toBe(true);
+      },
+    );
+
+    it.each(["visible", "clip"])(
+      "makes text whose overflow is %s scrollable, at the width it has",
+      async (overflow) => {
+        await start(false);
+        const readings = clamp(byId("bio"), "collapse", 200, overflow);
+        measure(byId("bio"));
+        expect(readings).toHaveLength(1);
+        expect(readings[0]?.get("overflow")).toBe("hidden important");
+        expect(readings[0]?.get("min-inline-size")).toBe("120.25px important");
+        expect(readings[0]?.get("max-inline-size")).toBe("120.25px important");
+        expect(trigger().hidden).toBe(false);
+      },
+    );
+
+    it.each(["hidden", "auto", "scroll"])(
+      "holds no width of text whose overflow is %s, which its neighbours would answer to",
+      async (overflow) => {
+        await start(false);
+        const readings = clamp(byId("bio"), "collapse", 200, overflow);
+        measure(byId("bio"));
+        expect(readings).toHaveLength(1);
+        expect(
+          [...(readings[0]?.keys() ?? [])].filter((name) => /overflow|inline/.test(name)),
+        ).toEqual([]);
+        expect(trigger().hidden).toBe(false);
+      },
+    );
+
+    it("writes nothing to text that overflows its box already", async () => {
+      await start(false);
+      clamp(byId("bio"), "collapse", 200);
+      stubOverflow(byId("bio"), true);
+      expect(measure(byId("bio"))).toBe(0);
+      expect(trigger().hidden).toBe(false);
+    });
+
+    it("writes nothing to expanded text", async () => {
+      await start(false, { state: "expanded" });
+      clamp(byId("bio"), "collapse", 200);
+      expect(measure(byId("bio"))).toBe(0);
+      expect(trigger().hidden).toBe(false);
+    });
+
+    it("leaves text without a style attribute without one", async () => {
+      await start(false);
+      clamp(byId("bio"), "collapse", 200);
+      expect(measure(byId("bio"))).toBeGreaterThan(0);
+      expect(byId("bio").hasAttribute("style")).toBe(false);
+    });
+
+    it.each([
+      ["values the measurement writes itself", "max-height: 80px; overflow: auto !important;"],
+      ["an empty attribute", ""],
+    ])("gives the text its own style back: %s", async (_name, style) => {
+      await start(false);
+      const content = byId("bio");
+      content.style.cssText = style;
+      if (style === "") content.setAttribute("style", "");
+      const authored = content.getAttribute("style");
+      clamp(content, "collapse", 200);
+      expect(measure(content)).toBeGreaterThan(0);
+      expect(content.getAttribute("style")).toBe(authored);
+      expect(trigger().hidden).toBe(false);
+    });
+
+    it("lets the authored transition back only after the clamp has settled", async () => {
+      await start(false);
+      const content = byId("bio");
+      content.style.cssText = "transition: all 1s;";
+      clamp(content, "collapse", 200);
+      const settledUnder: string[] = [];
+      Object.defineProperty(content, "clientHeight", {
+        configurable: true,
+        get: () => {
+          settledUnder.push(content.style.getPropertyValue("transition-duration"));
+          return 50;
+        },
+      });
+      measure(content);
+      // The last reading lays the text out as authored, with its transitions still stopped.
+      expect(content.style.getPropertyValue("line-clamp")).toBe("");
+      expect(settledUnder.at(-1)).toBe("0s");
+      expect(content.style.getPropertyValue("transition-duration")).not.toBe("0s");
     });
   });
 });

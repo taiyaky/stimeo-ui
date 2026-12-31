@@ -6,6 +6,7 @@ import { press as keyboardPress, keyEvent, typeKey } from "./helpers/keyboard";
 import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
@@ -1322,7 +1323,7 @@ describe("TimePickerController", () => {
     replacement.value = "stale";
     replacement.setAttribute("data-stimeo--time-picker-target", "field");
     previous.replaceWith(replacement);
-    controller().fieldTargetDisconnected();
+    controller().fieldTargetDisconnected(previous);
     controller().fieldTargetConnected();
     await flushMicrotasks();
 
@@ -1372,7 +1373,7 @@ describe("TimePickerController", () => {
     expect(next.value).toBe("stale");
 
     current.remove();
-    controller().fieldTargetDisconnected();
+    controller().fieldTargetDisconnected(current);
     await flushMicrotasks();
 
     expect(next.value).toBe("09:30");
@@ -1671,3 +1672,22 @@ function segment(label: string, kind: string, now: number, min: number, max: num
     data-segment="${kind}" data-stimeo--time-picker-target="segment"
     data-action="keydown->stimeo--time-picker#onKeydown">${text}</span>`;
 }
+
+/** What TimePickerController writes, or reads, while the token of one of its targets is briefly away. */
+describe("TimePickerController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "time-picker",
+      TimePickerController,
+      (part) => `
+    <span ${part("segment", "hour")} role="spinbutton" tabindex="0" aria-label="Hour"
+          aria-valuenow="1" data-segment="hour"
+          data-action="keydown->stimeo--time-picker#onKeydown"></span>
+    <span ${part("segment", "minute")} role="spinbutton" tabindex="0" aria-label="Minute"
+          aria-valuenow="1" data-segment="minute"></span>
+    <input ${part("field")} type="hidden">`,
+      "",
+      { field: gap.mirrored(".value", gap.keys("ArrowUp", "hour"), gap.keys("ArrowDown", "hour")) },
+    ),
+  ]);
+});

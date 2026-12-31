@@ -1,19 +1,31 @@
-<%# The demo simulates Active Storage events for successful and failed uploads.
-    Each file has its own progress bar with aria-valuenow, aria-valuetext,
+<%# Each file has its own progress bar with aria-valuenow, aria-valuetext,
     data-upload-state and --stimeo--upload-progress. The shared announcer
-    receives completion and error messages. %>
+    receives completion and error messages. The scope value takes in the uploads
+    sent from this element alone. Its id also keeps the rows through a Turbo morph.
+    demos--direct-upload is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/direct_upload.
+    Save it as app/javascript/controllers/demos/direct_upload_controller.js.
+    It simulates Active Storage events for successful and failed uploads, and its
+    button stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
 <% done_text = t("components.direct_upload.demo.done") %>
 <% error_text = t("components.direct_upload.demo.error") %>
-<div class="direct-upload-demo">
-  <button type="button" class="demo-trigger" data-direct-upload-start>
+<div class="direct-upload-demo" data-controller="demos--direct-upload">
+  <button type="button" class="demo-trigger" disabled autocomplete="off"
+          data-demos--direct-upload-target="button"
+          data-action="click->demos--direct-upload#start
+                       turbo:morph-element->demos--direct-upload#enable">
     <%= t("components.direct_upload.demo.start") %>
   </button>
   <div
+    id="direct-upload-demo"
     class="direct-upload"
     data-controller="stimeo--direct-upload"
+    data-stimeo--direct-upload-scope-value="#direct-upload-demo"
     data-stimeo--direct-upload-announce-done-text-value="<%= done_text %>"
     data-stimeo--direct-upload-announce-error-text-value="<%= error_text %>">
-    <div class="direct-upload__list" data-stimeo--direct-upload-target="list"></div>
+    <div class="direct-upload__list" data-stimeo--direct-upload-target="list"
+         data-demos--direct-upload-target="list"></div>
     <template data-stimeo--direct-upload-target="row">
       <div class="direct-upload__row" role="progressbar" aria-valuemin="0" aria-valuemax="100">
         <span class="direct-upload__name" data-field="name"></span>

@@ -4,6 +4,7 @@ import { PaginationController } from "../src/controllers/pagination_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import { type Actions, describeTargetGap, gapCases, type Part } from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /*
@@ -1355,5 +1356,94 @@ describe("PaginationController target API", () => {
     expect(reports).not.toHaveBeenCalled();
     instance().select(element("api-b"));
     expect(reports).toHaveBeenCalledOnce();
+  });
+});
+
+const pagination = (part: Part) => `
+  <button ${part("prev")} type="button">Previous</button>
+  <button id="one" type="button" data-page="1" data-stimeo--pagination-target="page">1</button>
+  <button id="two" type="button" data-page="2" data-stimeo--pagination-target="page">2</button>
+  <button ${part("next")} type="button">Next</button>`;
+const boundary = {
+  open: (controller: Actions) => void controller.next?.(),
+  close: (controller: Actions) => void controller.prev?.(),
+  attributes: ["disabled", "data-stimeo--pagination-boundary-disabled"],
+  former: "same",
+  optional: true,
+} as const;
+describeTargetGap(
+  gapCases(
+    "pagination",
+    PaginationController,
+    pagination,
+    'data-stimeo--pagination-total-value="2"',
+    { prev: boundary, next: boundary },
+  ),
+);
+
+describe("a boundary button behind another one of its name", () => {
+  let application: Application;
+
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.innerHTML = "";
+  });
+
+  it("hands its focus on before the last page disables it", async () => {
+    const part: Part = (name, id = name) => `id="${id}" data-stimeo--pagination-target="${name}"`;
+    document.body.innerHTML = `<nav aria-label="Pages" data-controller="stimeo--pagination"
+      data-stimeo--pagination-total-value="2">${pagination(part)}</nav>`;
+    application = Application.start();
+    application.register("stimeo--pagination", PaginationController);
+    await tick();
+    const behind = document.getElementById("next") as HTMLButtonElement;
+    const ahead = behind.cloneNode(true) as HTMLButtonElement;
+    ahead.id = "ahead";
+    behind.before(ahead);
+    await tick();
+    behind.focus();
+
+    const actions = application.getControllerForElementAndIdentifier(
+      document.querySelector("nav") as HTMLElement,
+      "stimeo--pagination",
+    ) as unknown as Actions;
+    actions.next?.();
+
+    expect([ahead.disabled, behind.disabled]).toEqual([true, true]);
+    expect(document.activeElement?.id).toBe("prev");
+  });
+
+  it("leaves its buttons to the move that the focus it hands on starts", async () => {
+    const part: Part = (name, id = name) => `id="${id}" data-stimeo--pagination-target="${name}"`;
+    document.body.innerHTML = `<nav aria-label="Pages" data-controller="stimeo--pagination"
+      data-stimeo--pagination-total-value="2">${pagination(part)}</nav>`;
+    application = Application.start();
+    application.register("stimeo--pagination", PaginationController);
+    await tick();
+    const behind = document.getElementById("next") as HTMLButtonElement;
+    const ahead = behind.cloneNode(true) as HTMLButtonElement;
+    ahead.id = "ahead";
+    behind.before(ahead);
+    await tick();
+    behind.focus();
+    const actions = application.getControllerForElementAndIdentifier(
+      document.querySelector("nav") as HTMLElement,
+      "stimeo--pagination",
+    ) as unknown as Actions;
+    const prev = document.getElementById("prev") as HTMLButtonElement;
+    prev.addEventListener(
+      "focus",
+      () => {
+        actions.prev?.();
+        ahead.focus();
+      },
+      { once: true },
+    );
+
+    actions.next?.();
+
+    expect([ahead.disabled, behind.disabled]).toEqual([false, false]);
+    expect(prev.disabled).toBe(true);
+    expect(document.activeElement).toBe(ahead);
   });
 });

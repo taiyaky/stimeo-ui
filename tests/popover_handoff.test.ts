@@ -123,6 +123,33 @@ describe("Popover target handoff", () => {
     expect(kept.outerHTML).toBe(attributes);
   });
 
+  for (const { id, isSame } of [
+    { id: "panel", isSame: true },
+    { id: "other-panel", isSame: false },
+  ]) {
+    it(`leaves #${id}, which stood in for a panel that left while the popover moved, ${isSame ? "open" : "closed"}`, async () => {
+      trigger().click();
+      const former = panel();
+      former.removeAttribute("data-stimeo--popover-target");
+      const next = replacement();
+      next.id = id;
+      query("#slot").append(next);
+      // Any action takes the state over to the panel that resolves then.
+      query("#slot").click();
+      expect(next.hidden).toBe(false);
+
+      former.remove();
+      const root = host();
+      root.remove();
+      document.body.prepend(root);
+      await tick();
+
+      expect(next.hidden).toBe(!isSame);
+      expect(trigger().getAttribute("aria-expanded")).toBe(String(isSame));
+      expect(pressEscape()).toBe(isSame);
+    });
+  }
+
   it("keeps a later hidden-until-found value on a closed panel when focus leaves", () => {
     panel().setAttribute("hidden", "until-found");
 
@@ -179,20 +206,21 @@ describe("Popover target handoff", () => {
     expect(events.seen).toEqual([]);
   });
 
-  it("returns a departing panel's attributes before a same-task close reports", async () => {
+  it("hides a departing panel before a same-task close reports and returns its attributes after", async () => {
     disconnectAndStopApplication(application);
     await mount("<p>Static content</p>", 'hidden="until-found"');
     trigger().click();
     const departed = panel();
-    const returned: (string | null)[][] = [];
-    host().addEventListener("stimeo--popover:close", () => {
-      returned.push([departed.getAttribute("hidden"), departed.getAttribute("tabindex")]);
-    });
+    const attributes = () => [departed.getAttribute("hidden"), departed.getAttribute("tabindex")];
+    const reported: (string | null)[][] = [];
+    host().addEventListener("stimeo--popover:close", () => void reported.push(attributes()));
     departed.replaceWith(replacement());
 
     instance().close();
 
-    expect(returned).toEqual([["until-found", null]]);
+    expect(reported).toEqual([["", null]]);
+    await tick();
+    expect(attributes()).toEqual(["until-found", null]);
   });
 
   it("conceals a former first panel that stays a target when another is inserted before it", async () => {
@@ -200,7 +228,6 @@ describe("Popover target handoff", () => {
     await mount("<p>Static content</p>");
     trigger().click();
     const former = panel();
-    former.id = "former";
     const next = replacement();
     events.clear();
 
@@ -300,7 +327,7 @@ describe("Popover target handoff", () => {
       await tick();
       expect(trigger().getAttribute("aria-expanded")).toBe("true");
       expect(ledger.live(window, "scroll")).toHaveLength(0);
-      newer.activate(document, { onDismiss: () => newer.deactivate() });
+      newer.activate(document, { onDismiss: () => newer.deactivate(), regions: () => [] });
       host().append(next);
       await tick();
       expect(next.hidden).toBe(false);
@@ -362,7 +389,7 @@ describe("Popover target handoff", () => {
         reentered = true;
         instance().close();
         instance().open();
-        newer.activate(document, { onDismiss: () => newer.deactivate() });
+        newer.activate(document, { onDismiss: () => newer.deactivate(), regions: () => [] });
       },
       { once: true },
     );

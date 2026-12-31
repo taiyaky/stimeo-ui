@@ -1,4 +1,4 @@
-import type { HostSelector, StructureRules } from "./types";
+import type { ExpectedActionRule, HostSelector, StructureRules } from "./types";
 
 /**
  * Candidate submit controls. Use a button when the idle and busy labels
@@ -8,6 +8,17 @@ const SUBMIT_CONTROL_HOSTS: readonly HostSelector[] = [
   { tag: "button" },
   { tag: "input", attr: "type", values: ["submit", "image"] },
 ];
+
+/**
+ * The rule for a dialog that only its `open` action opens. The `trigger` target is
+ * where focus returns when the element focused before opening cannot take it; it runs
+ * nothing, so the wiring is what the markup has to show.
+ */
+const expectsOpen = (identifier: string): ExpectedActionRule => ({
+  action: "open",
+  reveals: "dialog",
+  suggestion: `Wire it to a button (data-action="click->${identifier}#open") or to an event on the scope element (data-action="cart:added@window->${identifier}#open"). When only a script opens the dialog, add data-stimeo-ignore="unwired-action" to the scope element.`,
+});
 
 /**
  * Hand-written **structure rules** (Inspector stage 2).
@@ -47,7 +58,12 @@ export const structureRules: StructureRules = {
       },
     ],
   },
-  "stimeo--alert-dialog": { requiredTargets: ["trigger", "dialog"] },
+  // `trigger` is intentionally not required: an event can open the dialog with no
+  // trigger, so only `dialog` is structurally required.
+  "stimeo--alert-dialog": {
+    requiredTargets: ["dialog"],
+    expectedActions: [expectsOpen("stimeo--alert-dialog")],
+  },
   // Opt-in positioning controller: both the reference and the positioned element
   // are structurally required (it positions `floating` against `anchor`).
   "stimeo--anchored": { requiredTargets: ["anchor", "floating"] },
@@ -150,7 +166,11 @@ export const structureRules: StructureRules = {
   "stimeo--currency-input": { requiredTargets: ["display", "field"] },
   "stimeo--data-grid": { requiredTargets: ["columnHeader", "row", "cell"] },
   "stimeo--date-range-picker": { requiredTargets: ["grid", "cell"] },
-  "stimeo--dialog": { requiredTargets: ["trigger", "dialog"] },
+  // `trigger` is intentionally not required, as for `stimeo--alert-dialog`.
+  "stimeo--dialog": {
+    requiredTargets: ["dialog"],
+    expectedActions: [expectsOpen("stimeo--dialog")],
+  },
   "stimeo--direct-upload": { requiredTargets: ["list", "row"] },
   // No required targets: the controller element is the form; it declares no targets.
   "stimeo--dirty-form": {},
@@ -219,8 +239,18 @@ export const structureRules: StructureRules = {
   // No targets: highlights the element itself, or (observe) its added children.
   "stimeo--highlight": {},
   "stimeo--hover-card": { requiredTargets: ["trigger", "card"] },
-  // No targets: the controller element is the root and watches document-level activity.
-  "stimeo--idle": {},
+  // No required targets: the `prompt` / `idle` notice regions and `fallback` are optional;
+  // the controller element is the root and watches document-level activity.
+  "stimeo--idle": {
+    expectedActions: [
+      {
+        action: "resume",
+        whenButtonIn: ["prompt", "idle"],
+        suggestion:
+          'A press inside the notice is not activity, so it leaves the notice standing. Wire the button that answers it (data-action="click->stimeo--idle#resume"). When the button does something else, add data-stimeo-ignore="unwired-action" to it.',
+      },
+    ],
+  },
   // No required targets: the hidden `unmask` field is optional.
   "stimeo--input-mask": {},
   // No required targets: the controller observes its own element.

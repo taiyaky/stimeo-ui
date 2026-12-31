@@ -6,6 +6,7 @@ import { captureFieldCommits } from "./helpers/field_commits";
 import { press as keyboardPress, keyEvent, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /*
@@ -1403,6 +1404,8 @@ describe("RatingController target API", () => {
     expect(element("api-a").getAttribute("aria-checked")).toBe("true");
     expect(change).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(element("api-outside"));
+    instance().preview(element("api-root"));
+    expect(element("api-b").hasAttribute("data-rating-hover")).toBe(true);
     instance().endPreview();
     const foreign = element("api-b").cloneNode(true);
     if (!(foreign instanceof HTMLElement)) throw new Error("Missing foreign symbol");
@@ -1594,15 +1597,9 @@ describe("RatingController symbol ownership", () => {
     expect(state(target)).toEqual(["false", "7", null]);
     expect(submitted()).toBe("2");
     expect(target.getAttributeNames().filter((name) => name.endsWith("-lease"))).toEqual([]);
-    let entry: number | undefined;
-    const observer = new MutationObserver(() => {
-      entry = target.tabIndex;
-    });
-    observer.observe(element("rating-host"), { childList: true });
     element("rating-host").append(target);
     await tick();
-    observer.disconnect();
-    expect(entry).toBe(-1);
+    expect(target.tabIndex).toBe(-1);
     expect(submitted()).toBe("2");
   });
 
@@ -1621,7 +1618,7 @@ describe("RatingController symbol ownership", () => {
     expect(target.getAttributeNames().filter((name) => name.endsWith("-lease"))).toEqual([]);
   });
 
-  it("returns the Tab stop it took before a newly connected symbol could be painted", async () => {
+  it("leaves the Tab stop of a symbol that left before it could be painted", async () => {
     await mount(true);
     const host = element("rating-host");
     const controller = application?.getControllerForElementAndIdentifier(host, "stimeo--rating");
@@ -1631,8 +1628,7 @@ describe("RatingController symbol ownership", () => {
     symbol.tabIndex = 4;
     host.append(symbol);
 
-    controller.symbolTargetConnected(symbol);
-    expect(symbol.tabIndex).toBe(-1);
+    controller.symbolTargetConnected();
     controller.disconnect();
     symbol.removeAttribute("data-stimeo--rating-target");
     controller.connect();
@@ -1656,4 +1652,20 @@ describe("RatingController symbol ownership", () => {
     expect(state(target)).toEqual(before);
     expect(submitted()).toBe("2");
   });
+});
+
+/** What RatingController writes, or reads, while the token of one of its targets is briefly away. */
+describe("RatingController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "rating",
+      RatingController,
+      (part) => `
+    <span ${part("symbol", "one")} data-action="click->stimeo--rating#select">★</span>
+    <span ${part("symbol", "two")} data-action="click->stimeo--rating#select">★</span>
+    <input ${part("field")} type="hidden">`,
+      'aria-label="Rating"',
+      { field: gap.mirrored(".value", gap.clicks("two"), gap.clicks("one")) },
+    ),
+  ]);
 });

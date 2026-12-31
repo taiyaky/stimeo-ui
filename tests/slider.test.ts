@@ -7,6 +7,7 @@ import { keyEvent, press as pressKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents, type StateEventCapture } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
@@ -280,7 +281,7 @@ describe("SliderController", () => {
     expect(fraction()).toBe("0.7");
   });
 
-  it("transfers focus to a replacement thumb during an active drag", () => {
+  it("transfers focus to a replacement thumb during an active drag, without a scroll", () => {
     const activeTrack = track();
     const previousThumb = thumb();
     activeTrack.getBoundingClientRect = () => new DOMRect(0, 0, 200, 10);
@@ -289,12 +290,238 @@ describe("SliderController", () => {
     );
     const replacement = previousThumb.cloneNode(true) as HTMLElement;
     previousThumb.replaceWith(replacement);
+    const focus = vi.spyOn(replacement, "focus");
 
     controller().thumbTargetDisconnected(previousThumb);
     controller().thumbTargetConnected(replacement);
 
     expect(document.activeElement).toBe(replacement);
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
     document.dispatchEvent(new PointerEvent("pointerup", { pointerId: 11, bubbles: true }));
+  });
+
+  // Each way takes the thumb a drag is on away from the first place. `waiting` says whether
+  // another thumb already waits behind it, which then hears of no arrival of its own.
+  const departures = [
+    ["moves behind a waiting one", true, (from, other) => other.after(from)],
+    ["leaves a waiting one behind", true, (from) => from.remove()],
+    [
+      "is replaced in two steps",
+      false,
+      (from, other) => {
+        from.after(other);
+        from.remove();
+      },
+    ],
+    [
+      "loses its target attribute",
+      true,
+      (from) => from.removeAttribute("data-stimeo--slider-target"),
+    ],
+  ] satisfies ReadonlyArray<
+    readonly [string, boolean, (from: HTMLElement, other: HTMLElement) => void]
+  >;
+
+  /** Presses the track at 60 with another thumb ready, and names the two. */
+  const dragWithSpare = async (waiting: boolean) => {
+    const from = thumb();
+    const other = from.cloneNode(true) as HTMLElement;
+    if (waiting) from.after(other);
+    await tick();
+    track().getBoundingClientRect = () => new DOMRect(0, 0, 200, 10);
+    track().dispatchEvent(
+      new PointerEvent("pointerdown", { clientX: 120, pointerId: 21, bubbles: true }),
+    );
+    expect(document.activeElement).toBe(from);
+    // The repaint the press asked for is over, so it writes nothing on a thumb that follows.
+    await tick();
+    return { from, other };
+  };
+  const dragTo = (clientX: number) =>
+    document.dispatchEvent(
+      new PointerEvent("pointermove", { clientX, pointerId: 21, bubbles: true }),
+    );
+  const release = () =>
+    document.dispatchEvent(new PointerEvent("pointerup", { pointerId: 21, bubbles: true }));
+
+  it.each(departures)(
+    "hands a live drag and its focus to the first thumb when its own %s",
+    async (_way, waiting, depart) => {
+      const { from, other } = await dragWithSpare(waiting);
+      const announced: Array<string | null> = [];
+      other.addEventListener("focus", () => announced.push(other.getAttribute("aria-valuenow")));
+
+      depart(from, other);
+      await tick();
+
+      expect(document.activeElement).toBe(other);
+      expect(announced).toEqual(["60"]);
+      dragTo(160);
+      expect(other.getAttribute("aria-valuenow")).toBe("80");
+      release();
+      pressKey(document.activeElement as HTMLElement, "ArrowRight", { bubbles: true });
+      expect(other.getAttribute("aria-valuenow")).toBe("90");
+    },
+  );
+
+  it.each(departures)(
+    "leaves the focus where the user took it during a drag whose thumb %s",
+    async (_way, waiting, depart) => {
+      const elsewhere = document.createElement("button");
+      document.body.append(elsewhere);
+      const { from, other } = await dragWithSpare(waiting);
+      elsewhere.focus();
+
+      depart(from, other);
+      await tick();
+
+      expect(document.activeElement).toBe(elsewhere);
+      dragTo(160);
+      expect(other.getAttribute("aria-valuenow")).toBe("80");
+      release();
+    },
+  );
+
+  it.each([
+    ["left the page", (from: HTMLElement) => from.remove()],
+    [
+      "lost its target attribute",
+      (from: HTMLElement) => from.removeAttribute("data-stimeo--slider-target"),
+    ],
+  ] as const)(
+    "hands a live drag and its focus to a thumb that arrives after its own %s",
+    async (_way, depart) => {
+      const { from, other } = await dragWithSpare(false);
+      const announced: Array<string | null> = [];
+      other.addEventListener("focus", () => announced.push(other.getAttribute("aria-valuenow")));
+      depart(from);
+      await tick();
+
+      track().append(other);
+      await tick();
+
+      expect(document.activeElement).toBe(other);
+      expect(announced).toEqual(["60"]);
+      release();
+    },
+  );
+
+  it("gives a live drag and its focus back to its own thumb when that one returns later", async () => {
+    const { from } = await dragWithSpare(false);
+    from.remove();
+    await tick();
+    expect(document.activeElement).toBe(document.body);
+
+    track().append(from);
+    await tick();
+
+    expect(document.activeElement).toBe(from);
+    dragTo(160);
+    release();
+    pressKey(document.activeElement as HTMLElement, "ArrowRight", { bubbles: true });
+    expect(from.getAttribute("aria-valuenow")).toBe("90");
+  });
+
+  it("gives a live drag to the first thumb when its own returns later behind another", async () => {
+    const { from, other } = await dragWithSpare(false);
+    from.remove();
+    await tick();
+
+    track().append(other, from);
+    await tick();
+
+    expect(document.activeElement).toBe(other);
+    dragTo(160);
+    release();
+    pressKey(document.activeElement as HTMLElement, "ArrowRight", { bubbles: true });
+    expect(other.getAttribute("aria-valuenow")).toBe("90");
+  });
+
+  it("keeps a drag its own thumb came back to when another arrives in front", async () => {
+    const { from, other } = await dragWithSpare(false);
+    from.remove();
+    await tick();
+    track().append(from);
+    await tick();
+
+    from.before(other);
+    await tick();
+
+    expect(document.activeElement).toBe(from);
+    release();
+  });
+
+  it("leaves the focus where the user took it when the dragged thumb returns later", async () => {
+    const elsewhere = document.createElement("button");
+    document.body.append(elsewhere);
+    const { from } = await dragWithSpare(false);
+    from.remove();
+    await tick();
+    elsewhere.focus();
+
+    track().append(from);
+    await tick();
+
+    expect(document.activeElement).toBe(elsewhere);
+    release();
+  });
+
+  it("leaves the focus where the user took it when a thumb arrives during a drag without one", async () => {
+    const elsewhere = document.createElement("button");
+    document.body.append(elsewhere);
+    const { from, other } = await dragWithSpare(false);
+    from.remove();
+    await tick();
+    elsewhere.focus();
+
+    track().append(other);
+    await tick();
+
+    expect(document.activeElement).toBe(elsewhere);
+    expect(other.getAttribute("aria-valuenow")).toBe("60");
+    release();
+  });
+
+  it("keeps the focus on the dragged thumb while others come and go around it", async () => {
+    const { from, other } = await dragWithSpare(false);
+    const passing = other.cloneNode(true) as HTMLElement;
+
+    from.before(other, passing);
+    await tick();
+    expect(document.activeElement).toBe(from);
+
+    passing.remove();
+    await tick();
+
+    expect(document.activeElement).toBe(from);
+    release();
+  });
+
+  it("hands a live drag on again when the thumb that took it leaves too", async () => {
+    const { from, other } = await dragWithSpare(true);
+    const last = other.cloneNode(true) as HTMLElement;
+    other.after(last);
+    await tick();
+
+    from.remove();
+    await tick();
+    other.remove();
+    await tick();
+
+    expect(document.activeElement).toBe(last);
+    expect(last.getAttribute("aria-valuenow")).toBe("60");
+    release();
+  });
+
+  it("takes no focus when a thumb leaves after the drag has ended", async () => {
+    const { from, other } = await dragWithSpare(true);
+    release();
+
+    from.remove();
+    await tick();
+
+    expect(document.activeElement).not.toBe(other);
+    expect(other.getAttribute("aria-valuenow")).toBe("60");
   });
 
   it("reports each value change once and stays silent at the upper bound", () => {
@@ -1051,9 +1278,10 @@ describe("SliderController", () => {
       await mount();
       const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
-        field().remove();
+        const former = field();
+        former.remove();
         await tick();
-        expect(() => controller().fieldTargetDisconnected()).not.toThrow();
+        expect(() => controller().fieldTargetDisconnected(former)).not.toThrow();
         await tick();
         expect(errors).not.toHaveBeenCalled();
       } finally {
@@ -1328,4 +1556,41 @@ describe("SliderController", () => {
       ]);
     });
   });
+});
+
+/** What SliderController writes, or reads, while the token of one of its targets is briefly away. */
+describe("SliderController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "slider",
+      SliderController,
+      (part) => `
+    <div ${part("track")}>
+      <div ${part("thumb")} role="slider" tabindex="0" aria-label="Volume"
+           data-action="keydown->stimeo--slider#onKeydown"></div>
+    </div>
+    <input ${part("field")} type="hidden">`,
+      'data-stimeo--slider-value-value="10"',
+      {
+        field: gap.mirrored(".value", gap.keys("ArrowUp", "thumb"), gap.keys("ArrowDown", "thumb")),
+      },
+    ),
+
+    ...gap.gapCases(
+      "slider",
+      SliderController,
+      (part) => `
+    <div ${part("track")} data-action="pointerdown->stimeo--slider#onPointerDown">
+      ${gap.thumb(part, "thumb", "Volume")}
+    </div>`,
+      'data-stimeo--slider-value-value="10"',
+      {
+        track: { ...gap.read(gap.points("held", 50), gap.points("held", 20)), setup: gap.laysOut },
+        thumb: {
+          ...gap.mirrored("aria-valuenow", gap.points("track", 50), gap.points("track", 20)),
+          setup: gap.laysOut,
+        },
+      },
+    ),
+  ]);
 });

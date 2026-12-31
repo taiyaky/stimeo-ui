@@ -7,8 +7,40 @@ import { captureFieldCommits } from "./helpers/field_commits";
 import { keyEvent, press, typeKey } from "./helpers/keyboard";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { delay, tick } from "./helpers/timing";
 import { writeValueAttribute } from "./helpers/value_delivery";
+
+/** What CalendarController writes, or reads, while the token of one of its targets is briefly away. */
+describe("CalendarController with a target that is briefly not one", () => {
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "calendar",
+      CalendarController,
+      (part) => `
+    <span ${part("label")}></span>
+    <div ${part("grid")} role="grid" aria-label="Days" style="direction: rtl"
+         data-action="keydown->stimeo--calendar#onKeydown">${gap.days("calendar", "day", "select")}</div>
+    <input ${part("field")} type="hidden">
+    <input ${part("monthField")} type="hidden">`,
+      `data-stimeo--calendar-month-value="2026-05" data-stimeo--calendar-locale-value="en"`,
+      {
+        grid: gap.read(gap.keys("ArrowRight", "d15"), gap.keys("ArrowLeft", "d14")),
+        field: gap.mirrored(".value", gap.clicks("d10"), gap.clicks("d12")),
+        label: gap.mirrored(
+          ".textContent",
+          (controller) => void controller.next?.(),
+          (controller) => void controller.prev?.(),
+        ),
+        monthField: gap.mirrored(
+          ".value",
+          (controller) => void controller.next?.(),
+          (controller) => void controller.prev?.(),
+        ),
+      },
+    ),
+  ]);
+});
 
 // The month label is formatted in the resolved locale, so a case that declares
 // no language would otherwise read the runner's. Pin one for the whole file and
@@ -3053,12 +3085,32 @@ describe("CalendarController selection held to the bounds", () => {
     inserted.type = "hidden";
     inserted.value = "stale";
     inserted.setAttribute("data-stimeo--calendar-target", "field");
-    root().append(inserted);
+    root().prepend(inserted);
     // The check stays synchronous, so the test calls `fieldTargetConnected` for the
     // inserted field directly instead of waiting for the MutationObserver delivery.
     controller().fieldTargetConnected(inserted);
 
     expect(inserted.value).toBe("");
+  });
+
+  it("submits the chosen day once while a field waits behind the one in use", async () => {
+    await mount({ month: "2026-05", selected: "2026-05-10" });
+    const field = document.querySelector(
+      '[data-stimeo--calendar-target="field"]',
+    ) as HTMLInputElement;
+    const waiting = field.cloneNode() as HTMLInputElement;
+    waiting.value = "";
+    field.after(waiting);
+    await tick();
+    expect([field.value, waiting.value]).toEqual(["2026-05-10", ""]);
+
+    root().setAttribute("data-stimeo--calendar-selected-value", "2026-05-11");
+    await tick();
+    expect([field.value, waiting.value]).toEqual(["2026-05-11", ""]);
+
+    field.remove();
+    await tick();
+    expect(waiting.value).toBe("2026-05-11");
   });
 });
 
@@ -3303,15 +3355,16 @@ describe("CalendarController month moves and focus", () => {
     await tick();
     calendar.connect();
 
+    // The cell the user is on shows another day by now, which is the Tab stop.
     const stop = document.querySelector<HTMLElement>(
       "[data-stimeo--calendar-target='day'][tabindex='0']",
     ) as HTMLElement;
-    expect(stop.dataset.date).toBe("2026-05-31");
-    stop.focus();
-    setValue("month", "2026-07");
+    expect(stop).toBe(document.activeElement);
+    expect(stop.dataset.date).toBe("2026-07-05");
+    setValue("month", "2026-08");
     await tick();
 
-    expect(document.activeElement).toBe(cellFor("2026-07-31"));
+    expect(document.activeElement).toBe(cellFor("2026-08-05"));
   });
 });
 

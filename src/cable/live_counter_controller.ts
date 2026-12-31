@@ -2,6 +2,9 @@ import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
 import { authoredInteger } from "../utils/authored_integer";
 import { BlurDeferral } from "../utils/blur_deferral";
+import { DetachGate } from "../utils/detach_gate";
+import { isHandedOver } from "../utils/element_morphs";
+import { HeldTarget } from "../utils/held_target";
 import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { SafeTimeout } from "../utils/safe_timeout";
@@ -104,14 +107,15 @@ export class LiveCounterController extends Controller<HTMLElement> {
   static actions = ["increment"] as const;
   static events = ["change"] as const;
 
-  declare readonly hasValueTarget: boolean;
-  declare readonly valueTarget: HTMLElement;
+  declare readonly valueTargets: HTMLElement[];
   declare readonly triggerTargets: HTMLElement[];
   declare channelValue: string;
   declare paramsValue: string;
   declare idValue: string;
   declare announceTextValue: string;
 
+  /** The element that shows the count, and the earlier ones still held, each with its own. */
+  readonly #displays = new HeldTarget(this, "value", () => this.valueTargets);
   #subscription: ConfirmedCableSubscription | null = null;
   /** Collapses the `channel` / `params` callbacks of one batch into one move. */
   readonly #follow = new MicrotaskCoalescer(() => this.#followDeclaration());
@@ -129,6 +133,8 @@ export class LiveCounterController extends Controller<HTMLElement> {
   /** Holds a disable back while the trigger owns focus, so focus is never taken away. */
   readonly #focusedTriggers = new BlurDeferral((trigger) => this.#syncTrigger(trigger));
   readonly #timers = new SafeTimeout();
+  /** Tells a move, after which an echo still finds its guess, from a detach. */
+  readonly #gate = new DetachGate();
 
   /** Moves the subscription to the identifier the parameters now name. */
   paramsValueChanged(): void {
@@ -141,6 +147,8 @@ export class LiveCounterController extends Controller<HTMLElement> {
   }
 
   override connect(): void {
+    this.#gate.cancel();
+    this.#displays.connect();
     this.#morphRender.observe(this.element);
     this.#follow.activate();
     this.#subscribe();
@@ -151,16 +159,18 @@ export class LiveCounterController extends Controller<HTMLElement> {
    *
    * The rejected hook is transient server state: a Turbo cache snapshot must not
    * resurrect it — the fresh subscription re-decides it. An outstanding guess
-   * belongs to the identifier that is going away, so it is dropped with it.
+   * belongs to its identifier: the echo reaches whichever subscription holds that
+   * one, and another identifier drops the guess.
    *
    * @stimeoRuntimeOnly `channel` and `params` name the identifier this call opens, and whether it
    *   opens one at all; the rejected hook it clears does not depend on them.
    */
   #subscribe(): void {
     TRANSIENT.reset(this.element);
-    this.#outstanding.length = 0;
     const descriptor = this.#descriptor;
-    this.#identifier = identifierOf(descriptor);
+    const identifier = identifierOf(descriptor);
+    if (identifier !== this.#identifier) this.#outstanding.length = 0;
+    this.#identifier = identifier;
     if (this.channelValue) {
       this.#subscription = this.#open(descriptor);
     }
@@ -237,13 +247,26 @@ export class LiveCounterController extends Controller<HTMLElement> {
   override disconnect(): void {
     this.#morphRender.disconnect();
     this.#follow.cancel();
-    this.#timers.clearAll();
     this.#focusedTriggers.releaseAll();
     this.#subscription?.unsubscribe();
     this.#subscription = null;
     TRANSIENT.reset(this.element);
     // `disabled` is borrowed while the gate is shut: give back what is ours.
     for (const trigger of this.triggerTargets) this.#release(trigger);
+    this.#gate.disconnected(this, () => {
+      this.#timers.clearAll();
+      this.#outstanding.length = 0;
+    });
+  }
+
+  /** Takes hold of the element that shows the count when it arrives. */
+  valueTargetConnected(): void {
+    this.#displays.resolve();
+  }
+
+  /** Lets go of an element that no longer shows the count. */
+  valueTargetDisconnected(display: HTMLElement): void {
+    this.#displays.depart(display);
   }
 
   /** Late-added triggers (e.g. via a Turbo Stream) pick up the current gate. */
@@ -251,10 +274,13 @@ export class LiveCounterController extends Controller<HTMLElement> {
     this.#syncTrigger(target);
   }
 
-  /** A trigger that stops being one keeps nothing this controller lent it. */
+  /**
+   * A trigger that stops being one keeps nothing this controller lent it. The counter of another
+   * item that has it now, by the `id` a morph moved it for, answers for its `disabled`.
+   */
   triggerTargetDisconnected(target: HTMLElement): void {
     this.#focusedTriggers.release(target);
-    this.#release(target);
+    if (!isHandedOver(this, target)) this.#release(target);
   }
 
   /**
@@ -277,10 +303,10 @@ export class LiveCounterController extends Controller<HTMLElement> {
     // delta echo cannot be deduped either, so the optimistic bump is skipped and
     // the broadcast applies the increment exactly once.
     if (this.#local) {
-      this.#write(this.#current + delta);
+      this.#write((count) => count + delta);
     } else if (this.idValue !== "") {
       this.#outstanding.push(delta);
-      this.#write(this.#current + delta);
+      this.#write((count) => count + delta);
     }
     this.#subscription?.perform("increment", { id: this.idValue, delta });
   }
@@ -299,7 +325,7 @@ export class LiveCounterController extends Controller<HTMLElement> {
     if (Number.isSafeInteger(message?.count)) {
       // Server truth settles every guess this client was still waiting on.
       this.#outstanding.length = 0;
-      this.#reconcile(message?.count as number);
+      this.#reconcile(() => message?.count as number);
       return;
     }
     if (Number.isSafeInteger(message?.delta)) {
@@ -314,7 +340,7 @@ export class LiveCounterController extends Controller<HTMLElement> {
         this.#outstanding.splice(guess, 1);
         return;
       }
-      this.#reconcile(this.#current + delta);
+      this.#reconcile((count) => count + delta);
     }
   }
 
@@ -372,27 +398,28 @@ export class LiveCounterController extends Controller<HTMLElement> {
     trigger.removeAttribute(DISABLED_MARKER);
   }
 
-  /** The displayed element: the `value` target, else the controller element. */
-  get #display(): HTMLElement {
-    return this.hasValueTarget ? this.valueTarget : this.element;
-  }
-
-  /** The current count, parsed from the DOM (the single source of truth). */
-  get #current(): number {
-    // A formatted server-rendered value ("1,200 likes") reads as the number it
-    // displays; a display holding no number at all counts as zero.
-    return authoredInteger(this.#display.textContent ?? "") ?? 0;
-  }
-
   /**
-   * Writes a whole count — every caller has already established that it is one —
-   * and reports whether the display actually moved.
+   * Writes the count `next` makes of the one shown — every caller has already established
+   * that it is whole — into the `value` target, or the controller element without one. The
+   * DOM is the source of truth, so an earlier element still held counts on from its own.
+   *
+   * @returns The count now shown when the display actually moved, else `null`.
    */
-  #write(count: number): boolean {
-    if (count === this.#current) return false;
-    this.#display.textContent = String(count);
-    this.dispatch("change", { detail: { count } });
-    return true;
+  #write(next: (count: number) => number): number | null {
+    let moved: number | null = null;
+    const show = (display: HTMLElement, isCurrent: boolean) => {
+      // A formatted server-rendered value ("1,200 likes") reads as the number it
+      // displays; a display holding no number at all counts as zero.
+      const shown = authoredInteger(display.textContent ?? "") ?? 0;
+      const count = next(shown);
+      if (count === shown) return;
+      display.textContent = String(count);
+      if (isCurrent) moved = count;
+    };
+    if (this.#displays.resolve()) this.#displays.each(show);
+    else show(this.element, true);
+    if (moved !== null) this.dispatch("change", { detail: { count: moved } });
+    return moved;
   }
 
   /**
@@ -403,8 +430,9 @@ export class LiveCounterController extends Controller<HTMLElement> {
    * @stimeoRuntimeOnly The count shown is the value received; `announceText` words the one
    *   announcement of this change.
    */
-  #reconcile(count: number): void {
-    if (this.#write(count)) this.#announce(count);
+  #reconcile(next: (count: number) => number): void {
+    const count = this.#write(next);
+    if (count !== null) this.#announce(count);
   }
 
   /**

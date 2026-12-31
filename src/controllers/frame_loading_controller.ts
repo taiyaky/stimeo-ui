@@ -1,12 +1,48 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
-import { AttributeLease } from "../utils/attribute_lease";
+import { AttributeLease, leasedAuthorValue } from "../utils/attribute_lease";
 import { DetachGate } from "../utils/detach_gate";
+import { tabStopsWithin } from "../utils/focus_candidate";
+import { holdFocus, releaseFocus } from "../utils/focus_deposit";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { MinDurationFloor } from "../utils/min_duration_floor";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { retreatFocus } from "../utils/retreat_focus";
 import { TaskTimeout } from "../utils/safe_timeout";
+
+/** What this controller reads from the detail of Turbo's fetch events. */
+interface FetchDetail {
+  fetchOptions?: { headers?: Record<string, string>; signal?: AbortSignal | null };
+  fetchResponse?: { isHTML?: unknown; responseHTML?: Promise<string | undefined> };
+  formSubmission?: { fetchRequest?: { fetchOptions?: object } };
+}
+
+/** A request that loads the frame. */
+interface LoadRequest {
+  /** What sent it: the frame, or a form. */
+  readonly source: EventTarget | null;
+  /** Turbo's options of it, which tell the end of its submission from that of another one. */
+  readonly options?: object | undefined;
+  /** Whether it ended in a way that puts no content in the frame. */
+  over: boolean;
+}
+
+/** The detail of one of Turbo's fetch events, empty when it carries none. */
+function fetchDetail(event: Event): FetchDetail {
+  return (event as CustomEvent<FetchDetail | null>).detail ?? {};
+}
+
+/** The body Turbo reads from a response, empty when it cannot be read. */
+async function readBody(response: FetchDetail["fetchResponse"]): Promise<string | undefined> {
+  try {
+    return await response?.responseHTML;
+  } catch {
+    return "";
+  }
+}
 
 /**
  * Headless `<turbo-frame>` loading-state behavior: while the frame is fetching it
@@ -24,31 +60,40 @@ import { TaskTimeout } from "../utils/safe_timeout";
  *
  * It subscribes on the frame to Turbo's own fetch lifecycle: `turbo:before-fetch-request`
  * (which bubbles from the frame's links/forms or the frame itself) starts the loading
- * state, and `turbo:frame-load` ends it (with `turbo:fetch-request-error` as a safety
- * net so the state never sticks). `minDuration` keeps the skeleton up long enough to
- * avoid a flicker.
+ * state, unless it only prefetches a link or loads another frame or the page, and `turbo:frame-load`
+ * ends it. A load that puts no content in the frame ends too: on `turbo:fetch-request-error`,
+ * on `turbo:frame-missing`, when its request is aborted with no other taking its place, and
+ * when its response is one the frame does not render (a Turbo Stream, no HTML, or an empty body).
+ * For a form these end it on `turbo:submit-end`, once Turbo has enabled the button again. That one
+ * is heard on the document, since a form can leave the frame, or the page, while it is sent.
+ * `minDuration` keeps the skeleton up long enough to avoid a flicker.
  *
  * `start`, `end`, and `reconcile` dispatch `{}`. The last of those reports that a
  * connection found the frame marked `data-frame-loading` with no load of its own behind
  * it — a page restored from the Turbo cache in the middle of a load, which can no
- * longer arrive. `end` would claim the frame arrived.
+ * longer arrive. `end` would claim a load of this instance ended.
  *
  * @remarks
  * Behavior only — it ships no skeleton markup or styling (pair with `stimeo--skeleton`
  * or the consumer's CSS); loading is held purely in `aria-busy` / `data-frame-loading`
  * and the optional targets' `hidden`. The `content` target is marked `inert` while
- * loading to block double-submits. With `restoreFocus` enabled, the controller saves
- * and blurs the focused element inside the frame at the start of a load. On
- * completion, if still enabled, it tries to focus that element or its replacement
- * with the same id inside the frame. The loading attributes are leased, so
+ * loading to block double-submits. With `restoreFocus` enabled, the frame holds focus back
+ * from its content for the length of a load: focus inside it is taken out at the start, and a
+ * modal opened from inside it that closes meanwhile cannot hand focus back yet. On
+ * completion, if still enabled, focus goes to that element or its replacement with the same
+ * id inside the frame, without scrolling the page, unless it is somewhere else by then or
+ * the user pressed the page. The loading attributes are leased, so
  * finishing a load gives back what the author wrote and leaves newer page
- * writes alone. When a connection finds a cached loading state with no active
- * load of its own, it restores the recorded authored values before reporting
- * `reconcile`. Listeners are
+ * writes alone. A Turbo morph of the page during the load leaves them on the elements with an
+ * `id`, and gets them written again on the others, also in a frame the morph moved. `aria-busy` is
+ * written again as well when Turbo takes it off before the load has ended. When a
+ * connection finds a cached loading state with no active load of its own, it restores the
+ * recorded authored values before reporting `reconcile`. Listeners are
  * torn down on `disconnect()` (Turbo navigation included) along with the
- * `MinDurationFloor` holding the finish back, kept across an in-page move and a
- * `data-turbo-permanent` frame Turbo carries to the next page by `DetachGate`. A
- * detach that keeps the element returns the frame to its idle form; a frame render
+ * `MinDurationFloor` holding the finish back. `DetachGate` keeps both across an in-page move
+ * and for a `data-turbo-permanent` frame Turbo carries to the next page. Turbo sends the
+ * request of such a frame again before this controller reconnects, and the load ends with
+ * that one. A detach that keeps the element returns the frame to its idle form; a frame render
  * that swaps the targets mid-load re-arms them. A load is never abandoned on
  * `turbo:before-cache`, which Turbo also dispatches on pages that stay — among them
  * the promotion of this very frame's navigation to a page visit, dispatched after
@@ -72,15 +117,9 @@ export class FrameLoadingController extends Controller<HTMLElement> {
   } satisfies NumberValueConstraints<typeof FrameLoadingController.values>;
   static events = ["start", "end", "reconcile"] as const;
 
-  declare readonly contentTarget: HTMLElement;
-  declare readonly skeletonTarget: HTMLElement;
-  declare readonly overlayTarget: HTMLElement;
   declare readonly contentTargets: HTMLElement[];
   declare readonly skeletonTargets: HTMLElement[];
   declare readonly overlayTargets: HTMLElement[];
-  declare readonly hasContentTarget: boolean;
-  declare readonly hasSkeletonTarget: boolean;
-  declare readonly hasOverlayTarget: boolean;
 
   declare minDurationValue: number;
   declare restoreFocusValue: boolean;
@@ -91,31 +130,62 @@ export class FrameLoadingController extends Controller<HTMLElement> {
   readonly #floor = new MinDurationFloor(this.#timeouts);
   readonly #gate = new DetachGate();
   readonly #listeners = new ListenerSet();
+  /** Held for the newest request until its load ends, across a disconnect that keeps the load. */
+  readonly #requestListeners = new ListenerSet();
   /** Owns the frame's `aria-busy` for the length of a load. */
-  readonly #busy = new AttributeLease<HTMLElement>("aria-busy", this.identifier);
+  readonly #busy = new AttributeLease<HTMLElement>("aria-busy", this);
   /** Owns the frame's `data-frame-loading` for the length of a load. */
-  readonly #loadingHook = new AttributeLease<HTMLElement>("data-frame-loading", this.identifier);
+  readonly #loadingHook = new AttributeLease<HTMLElement>("data-frame-loading", this);
   /** Owns the `hidden` of the skeleton and overlay a load reveals. */
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
+  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this);
   /** Owns the `inert` a load puts on the content. */
-  readonly #inert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  readonly #inert = new AttributeLease<HTMLElement>("inert", this);
   #loading = false;
+  /** The newest request of the load; an earlier one it replaced no longer ends the load. */
+  #request: LoadRequest = { source: null, over: false };
   /**
-   * The optional targets this controller revealed, and the content it marked inert.
-   * Held as references rather than re-resolved on the way out: a detach that keeps
-   * the element takes the identifier off `data-controller` first, and a scope
-   * without its identifier stops resolving targets — the elements to tidy would be
-   * unreachable exactly when the tidying matters. They double as the ownership
-   * marker, so a `hidden` or an `inert` the consumer wrote is never taken over.
+   * The optional targets a load reveals and the content it makes `inert`, held rather than
+   * resolved on the way out: a detach that keeps the element takes the identifier off
+   * `data-controller` first, and a scope without its identifier resolves no target.
    */
-  #revealedSkeleton: HTMLElement | null = null;
-  #revealedOverlay: HTMLElement | null = null;
-  #inertTarget: HTMLElement | null = null;
-  #previousFocus: HTMLElement | null = null;
-  /** The id of the retreated element, used to re-find it if the load replaced it. */
-  #previousFocusId = "";
+  readonly #skeletons = this.#revealedOf("skeleton", () => this.skeletonTargets);
+  readonly #overlays = this.#revealedOf("overlay", () => this.overlayTargets);
+  readonly #contents = new HeldTarget(
+    this,
+    "content",
+    () => this.contentTargets,
+    (content) => this.#inert.return(content),
+  );
+  readonly #morphRender = new MorphRenderWatcher(
+    () => {
+      if (this.#loading) this.#applyHooks();
+    },
+    { acrossMoves: true },
+  );
+  /** Follows the frame's `aria-busy` while a load runs and the controller is connected. */
+  readonly #busyObserver = new MutationObserver(() => this.#keepBusy());
 
-  readonly #onStart = (): void => {
+  readonly #onStart = (event: Event): void => {
+    const options = fetchDetail(event).fetchOptions;
+    const { headers, signal } = options ?? {};
+    // Neither the page behind a link the pointer rests on, which Turbo fetches ahead, nor the
+    // response to a form that loads the page or another frame changes anything here.
+    if (headers?.["X-Sec-Purpose"] === "prefetch") return;
+    const frame = headers?.["Turbo-Frame"];
+    if (!frame && event.target instanceof HTMLFormElement) return;
+    const destination = document.getElementById(frame ?? "");
+    if (destination && !this.element.contains(destination)) return;
+    const request: LoadRequest = { source: event.target, options, over: false };
+    this.#request = request;
+    this.#requestListeners.dispose();
+    if (signal) {
+      this.#requestListeners.add(signal, "abort", () => {
+        request.over = true;
+        // Turbo sends the request that replaces this one right after it aborts it.
+        queueMicrotask(() => this.#settleSent(request));
+      });
+    }
+    if (request.source instanceof HTMLFormElement) this.#followForm(request);
     // A (possibly new) fetch began: drop a finish the floor is still holding so the
     // loading state is not torn down mid-load, then begin if not already loading.
     this.#floor.cancel();
@@ -133,12 +203,97 @@ export class FrameLoadingController extends Controller<HTMLElement> {
     this.#floor.schedule(this.#safeMinDuration, () => this.#finish());
   };
 
+  /** A stream response is taken over by Turbo's own listener, which hears the event later. */
+  readonly #onResponse = (event: Event): void => {
+    const request = this.#request;
+    if (event.target !== request.source) return;
+    queueMicrotask(() => {
+      const { fetchResponse } = fetchDetail(event);
+      request.over ||= event.defaultPrevented || (!!fetchResponse && !fetchResponse.isHTML);
+      if (request.source instanceof HTMLFormElement) return;
+      void this.#settleAnswered(request, readBody(fetchResponse));
+    });
+  };
+
+  readonly #onError = (event: Event): void => {
+    const request = this.#request;
+    if (event.target !== request.source) return;
+    request.over = true;
+    this.#settleSent(request);
+  };
+
+  /**
+   * Ends the load with the submission of a form, unless the frame renders its response. Turbo
+   * reports a form that left the page on the document element, among the requests of the page.
+   */
+  #followForm(request: LoadRequest): void {
+    const answers = new WeakMap<object, { event: Event; body: Promise<string | undefined> }>();
+    const capture = { capture: true };
+    this.#requestListeners.add(
+      document,
+      "turbo:before-fetch-response",
+      (event) => {
+        const { fetchResponse } = fetchDetail(event);
+        // Turbo reads its own copy right after this event, before the page can take the body.
+        const body = Promise.resolve().then(() => readBody(fetchResponse));
+        if (fetchResponse) answers.set(fetchResponse, { event, body });
+      },
+      capture,
+    );
+    this.#requestListeners.add(
+      document,
+      "turbo:submit-end",
+      (event) => {
+        const { fetchResponse, formSubmission } = fetchDetail(event);
+        if (formSubmission?.fetchRequest?.fetchOptions !== request.options) return;
+        const answer = fetchResponse && answers.get(fetchResponse);
+        request.over ||= !fetchResponse?.isHTML || answer?.event.defaultPrevented === true;
+        void this.#settleAnswered(request, answer?.body);
+      },
+      capture,
+    );
+  }
+
+  /** Settles a request, leaving one a form sent to `turbo:submit-end`: its button is disabled. */
+  #settleSent(request: LoadRequest): void {
+    if (!(request.source instanceof HTMLFormElement)) this.#settle(request);
+  }
+
+  /**
+   * Settles a request that was answered. Turbo reports what becomes of an HTML response, except
+   * of one with an empty body: it renders nothing then, and says nothing.
+   */
+  async #settleAnswered(
+    request: LoadRequest,
+    body: Promise<string | undefined> | undefined,
+  ): Promise<void> {
+    if (!request.over && (await body) === "") request.over = true;
+    this.#settle(request);
+  }
+
+  /**
+   * Ends the load once its newest request is over. A frame that is off the page is left to its
+   * detach, or to the load Turbo starts again where it carries the frame to.
+   */
+  #settle(request: LoadRequest): void {
+    if (request === this.#request && request.over && this.element.isConnected) this.#onEnd();
+  }
+
   override connect(): void {
     this.#gate.cancel();
+    this.#morphRender.observe(this.element);
     this.#listeners.add(this.element, "turbo:before-fetch-request", this.#onStart);
+    this.#listeners.add(this.element, "turbo:before-fetch-response", this.#onResponse);
     this.#listeners.add(this.element, "turbo:frame-load", this.#onEnd);
-    this.#listeners.add(this.element, "turbo:fetch-request-error", this.#onEnd);
-    if (this.#loading) return;
+    this.#listeners.add(this.element, "turbo:frame-missing", this.#onEnd);
+    this.#listeners.add(this.element, "turbo:fetch-request-error", this.#onError);
+    this.#skeletons.connect();
+    this.#overlays.connect();
+    this.#contents.connect();
+    if (this.#loading) {
+      this.#watchBusy();
+      return;
+    }
     // The hook says a load is running, and no load of this instance is: the markup
     // outlived the load that wrote it.
     const stale = this.element.hasAttribute("data-frame-loading");
@@ -157,37 +312,66 @@ export class FrameLoadingController extends Controller<HTMLElement> {
   }
 
   override disconnect(): void {
-    this.#listeners.dispose();
+    this.#morphRender.disconnect();
+    this.#busyObserver.disconnect();
     this.#gate.disconnected(this, () => this.#teardown());
   }
 
   /**
-   * Drops the held finish and the loading bookkeeping on a real detach, returning
-   * the frame to its idle form. No reconnect is coming, so nothing is left that
+   * Drops the listeners, the held finish and the loading bookkeeping on a real detach,
+   * returning the frame to its idle form. No reconnect is coming, so nothing is left that
    * could finish the load and clear the hooks — a detach that keeps the element
    * (a morph dropping the identifier, an exit from a scoped observed root) would
    * otherwise strand it busy and inert. Focus is left where it is: the element is
    * leaving this controller's care, and moving it now would be an unexplained jump.
    */
   #teardown(): void {
+    this.#listeners.dispose();
     this.#timeouts.clearAll();
-    if (this.#loading) this.#rewindHooks();
+    this.#requestListeners.dispose();
     this.#loading = false;
-    this.#previousFocus = null;
+    this.#rewindHooks();
+    releaseFocus(this.element, false);
+  }
+
+  /** Follows the frame's `aria-busy` from now on, and makes up for a removal meanwhile. */
+  #watchBusy(): void {
+    this.#busyObserver.observe(this.element, { attributeFilter: ["aria-busy"] });
+    this.#keepBusy();
+  }
+
+  /**
+   * Marks the frame busy again when its `aria-busy` is gone while the load goes on. The end of
+   * any Turbo request takes the attribute off: that of the one a frame that moved left behind
+   * comes after the next has marked the frame, and a form's before its answer has arrived.
+   * Another value is the page's and stays.
+   */
+  #keepBusy(): void {
+    if (!this.element.hasAttribute("aria-busy")) this.#busy.write(this.element, "true");
+  }
+
+  /** Writes every hook of the loading state onto the frame and its current targets. */
+  #applyHooks(): void {
+    this.#busy.write(this.element, "true");
+    this.#loadingHook.write(this.element, "true");
+    this.#reveal(this.#skeletons);
+    this.#reveal(this.#overlays);
+    this.#applyInert();
   }
 
   /**
    * Gives back every hook the loading state writes. Shared by the two ways a load can
    * stop — completion and detach — so neither can drift into tidying only part of it.
+   * `leave` readies a skeleton or an overlay that is about to be hidden, with the content open
+   * again.
    */
-  #rewindHooks(): void {
+  #rewindHooks(leave: (cover: HTMLElement) => void = () => {}): void {
     this.#busy.return(this.element);
     this.#loadingHook.return(this.element);
-    if (this.#revealedSkeleton) this.#hidden.return(this.#revealedSkeleton);
-    if (this.#revealedOverlay) this.#hidden.return(this.#revealedOverlay);
-    this.#revealedSkeleton = null;
-    this.#revealedOverlay = null;
-    this.#clearInert();
+    this.#contents.show((content) => this.#inert.return(content));
+    const uncover = (cover: HTMLElement) => this.#hidden.return(cover, () => leave(cover));
+    this.#skeletons.show(uncover);
+    this.#overlays.show(uncover);
   }
 
   /**
@@ -197,75 +381,69 @@ export class FrameLoadingController extends Controller<HTMLElement> {
    * knows the frame is still busy.
    */
   skeletonTargetConnected(): void {
-    if (this.#loading) this.#revealSkeleton();
+    this.#skeletons.resolve();
+    if (this.#loading) this.#reveal(this.#skeletons);
   }
 
   /**
-   * Shows the `skeleton` that stays when an earlier one leaves mid-load, hiding the
-   * departing one first when this controller revealed it. A departure that still
-   * resolves as a target is an in-page move and changes nothing.
+   * Gives a `skeleton` that is one no more its own `hidden` back, and shows the one that
+   * stays when that happens mid-load. A departure that still resolves as a target is an
+   * in-page move and changes nothing.
    */
   skeletonTargetDisconnected(skeleton: HTMLElement): void {
-    if (this.#loading && !this.skeletonTargets.includes(skeleton)) this.#revealSkeleton();
+    this.#skeletons.depart(skeleton);
+    if (this.#loading) this.#reveal(this.#skeletons);
   }
 
   /** Re-shows an `overlay` that arrived mid-load — the same swap as the skeleton. */
   overlayTargetConnected(): void {
-    if (this.#loading) this.#revealOverlay();
+    this.#overlays.resolve();
+    if (this.#loading) this.#reveal(this.#overlays);
   }
 
-  /** Shows the `overlay` that stays when an earlier one leaves mid-load, as the skeleton does. */
+  /** Gives a departing `overlay` back and shows the one that stays, as the skeleton does. */
   overlayTargetDisconnected(overlay: HTMLElement): void {
-    if (this.#loading && !this.overlayTargets.includes(overlay)) this.#revealOverlay();
+    this.#overlays.depart(overlay);
+    if (this.#loading) this.#reveal(this.#overlays);
   }
 
   /**
-   * Re-blocks a `content` that arrived mid-load, so the stale copy stays unusable.
-   * The element that left is released first and ownership is then decided afresh, so
-   * an `inert` the replacement authored stays the consumer's.
+   * Re-blocks a `content` that arrived mid-load, so the stale copy stays unusable. An
+   * `inert` the arrival was authored with stays the consumer's.
    */
   contentTargetConnected(): void {
-    if (!this.#loading) return;
-    this.#clearInert();
-    this.#applyInert();
+    this.#contents.resolve();
+    if (this.#loading) this.#applyInert();
   }
 
   /**
-   * Blocks the `content` that stays when an earlier one leaves mid-load, releasing
-   * the departing one first. A departure that still resolves as a target is an
-   * in-page move and changes nothing.
+   * Gives a departing `content` its own `inert` back, and blocks the one that stays when that
+   * happens mid-load. A departure that still resolves as a target is an in-page move and
+   * changes nothing.
    */
   contentTargetDisconnected(content: HTMLElement): void {
-    if (!this.#loading || this.contentTargets.includes(content)) return;
-    this.#clearInert();
-    this.#applyInert();
+    this.#contents.depart(content);
+    if (this.#loading) this.#applyInert();
   }
 
-  /** Reveals the optional `skeleton`, noting it as this controller's to hide again. */
-  #revealSkeleton(): void {
-    const next = this.hasSkeletonTarget ? this.skeletonTarget : null;
-    this.#revealedSkeleton = this.#reveal(this.#revealedSkeleton, next);
-  }
-
-  /** Reveals the optional `overlay`, noting it as this controller's to hide again. */
-  #revealOverlay(): void {
-    const next = this.hasOverlayTarget ? this.overlayTarget : null;
-    this.#revealedOverlay = this.#reveal(this.#revealedOverlay, next);
+  /** Holds the first of `targets`, whose `hidden` a load takes off. */
+  #revealedOf(name: string, targets: () => HTMLElement[]): HeldTarget {
+    return new HeldTarget(this, name, targets, (region) => this.#hidden.return(region));
   }
 
   /**
-   * Shows `next` and returns it as the element revealed now, first giving back the one
-   * revealed before when that is another element: the reveal follows the first target,
-   * so one that an arrival ahead of it or a departure displaced is not left shown.
+   * Shows the first of `regions`, and gives back an earlier one still held: one that an arrival
+   * ahead of it displaced is not left shown.
    */
-  #reveal(revealed: HTMLElement | null, next: HTMLElement | null): HTMLElement | null {
-    if (revealed && revealed !== next) this.#hidden.return(revealed);
-    if (next) this.#hidden.write(next, null);
-    return next;
+  #reveal(regions: HeldTarget): void {
+    regions.show((region, isCurrent) => {
+      if (isCurrent) this.#hidden.write(region, null);
+      else this.#hidden.return(region);
+    });
   }
 
   /**
-   * Enters the loading state: hooks, skeleton/overlay, inert content, focus retreat.
+   * Enters the loading state: hooks, skeleton/overlay, inert content, focus held back.
    *
    * @stimeoRuntimeOnly `announceText` words the one announcement of this load and `restoreFocus`
    *   decides whether focus leaves the frame it covers.
@@ -273,77 +451,62 @@ export class FrameLoadingController extends Controller<HTMLElement> {
   #begin(): void {
     this.#loading = true;
     this.#floor.begin();
-    this.#busy.write(this.element, "true");
-    this.#loadingHook.write(this.element, "true");
-    this.#revealSkeleton();
-    this.#revealOverlay();
-    this.#applyInert();
-    this.#retreatFocus();
+    this.#applyHooks();
+    this.#watchBusy();
+    if (this.restoreFocusValue) holdFocus(this.element);
     this.dispatch("start", { detail: {} });
     announce(fillTemplate(this.announceTextValue, {}));
   }
 
   /**
-   * Leaves the loading state: restore hooks, hide skeleton/overlay, restore focus.
+   * Leaves the loading state: restore hooks, hide skeleton/overlay, let focus back in.
    *
    * @stimeoRuntimeOnly `announceReadyText` words the one announcement of this finished load and
    *   `restoreFocus` decides whether focus goes back.
    */
   #finish(): void {
+    const request = this.#request;
+    const leave = (cover: HTMLElement) => this.#leaveCover(cover);
+    this.#rewindHooks(this.restoreFocusValue ? leave : undefined);
+    // A listener of that focus move can end the load itself, or start the next request, which the
+    // load goes on for.
+    if (!this.#loading) return;
+    if (request !== this.#request) {
+      this.#applyHooks();
+      return;
+    }
     this.#loading = false;
-    this.#rewindHooks();
-    this.#restoreFocus();
+    this.#requestListeners.dispose();
+    this.#busyObserver.disconnect();
+    releaseFocus(this.element, this.restoreFocusValue);
     this.dispatch("end", { detail: {} });
     announce(fillTemplate(this.announceReadyTextValue, {}));
   }
 
-  /** Marks the content inert to block double-submits while stale (if we own it). */
-  #applyInert(): void {
-    if (!this.hasContentTarget || this.contentTarget.hasAttribute("inert")) return;
-    this.#inert.write(this.contentTarget, "");
-    this.#inertTarget = this.contentTarget;
-  }
-
-  #clearInert(): void {
-    if (this.#inertTarget) this.#inert.return(this.#inertTarget);
-    this.#inertTarget = null;
-  }
-
-  /** Saves and blurs focus if it sits inside the frame about to go stale. */
-  #retreatFocus(): void {
-    this.#previousFocus = null;
-    this.#previousFocusId = "";
-    if (!this.restoreFocusValue) return;
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && active !== this.element && this.element.contains(active)) {
-      this.#previousFocus = active;
-      this.#previousFocusId = active.id;
-      active.blur();
-    }
+  /**
+   * Moves focus out of a skeleton or an overlay, which can hold a control that cancels the load,
+   * to the content it stood in for.
+   */
+  #leaveCover(cover: HTMLElement): void {
+    const content = this.#contents.current;
+    retreatFocus(cover, content ? tabStopsWithin(content) : [], { preventScroll: true });
   }
 
   /**
-   * Restores focus after the load. The same node when it survived (e.g. a
-   * non-replacing update), else the element re-rendered with the same id inside the
-   * frame — Turbo frames typically re-emit the same controls. When neither is present
-   * (an anonymous control was replaced) focus is left where the browser put it, to
-   * avoid an unexpected jump (WCAG 3.2.x).
+   * Makes the stale content `inert` to block double-submits, unless its author keeps it
+   * `inert`. Content that is `inert` only through another owner's lease, such as the
+   * background of an open modal, is held as well, so it stays `inert` until both let go.
+   * An earlier content still held is given back.
    */
-  #restoreFocus(): void {
-    const target = this.#previousFocus;
-    const id = this.#previousFocusId;
-    this.#previousFocus = null;
-    this.#previousFocusId = "";
-    if (!this.restoreFocusValue) return;
-    if (target?.isConnected) {
-      target.focus();
-      return;
-    }
-    if (id) {
-      const replacement = document.getElementById(id);
-      if (replacement && this.element.contains(replacement)) replacement.focus();
-    }
+  #applyInert(): void {
+    this.#contents.show((content, isCurrent) => {
+      const authored =
+        content.hasAttribute("inert") && leasedAuthorValue(content, "inert") !== null;
+      if (!isCurrent) this.#inert.return(content);
+      else if (!authored) this.#inert.write(content, "");
+    });
   }
+
   /** Current `minDuration` declaration resolved against its numeric contract. */
   get #safeMinDuration(): number {
     return this.#numbers.read(

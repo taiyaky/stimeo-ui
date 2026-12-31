@@ -1,4 +1,5 @@
 import { Application, type Controller } from "@hotwired/stimulus";
+import { vi } from "vitest";
 import { tick } from "./timing";
 
 /**
@@ -55,4 +56,34 @@ export const reconnectKeepingFocus = (controller: Controller, during = (): void 
   controller.context.disconnect();
   during();
   controller.context.connect();
+};
+
+/**
+ * Counts from now on how often Stimulus disconnects and connects the controllers of `type`, as
+ * `[disconnects, connects]`: one of each for every time an element was taken out and put back,
+ * and none for an element that stayed. The spies go with `vi.restoreAllMocks()`.
+ */
+export const countConnections = (type: {
+  readonly prototype: Pick<Controller, "connect" | "disconnect">;
+}): (() => [disconnects: number, connects: number]) => {
+  const disconnect = vi.spyOn(type.prototype, "disconnect");
+  const connect = vi.spyOn(type.prototype, "connect");
+  return () => [disconnect.mock.calls.length, connect.mock.calls.length];
+};
+
+/**
+ * Counts from now on how often `element` itself is taken out of the document's tree and put into
+ * it, as `[removals, insertions]`: what {@link countConnections} is for an element without a
+ * controller.
+ */
+export const countMoves = (element: Element): (() => [removals: number, insertions: number]) => {
+  const moves: [number, number] = [0, 0];
+  const observer = new MutationObserver((records) => {
+    for (const { removedNodes, addedNodes } of records) {
+      moves[0] += Number(Array.from(removedNodes).includes(element));
+      moves[1] += Number(Array.from(addedNodes).includes(element));
+    }
+  });
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+  return () => moves;
 };

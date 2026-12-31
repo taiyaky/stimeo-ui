@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { commitField, writeField, writeFields } from "../../src/utils/field_mirror";
+import {
+  commitField,
+  mirrorValue,
+  mirrorValues,
+  writeField,
+  writeFields,
+} from "../../src/utils/field_mirror";
+import { HeldTarget } from "../../src/utils/held_target";
 
 /**
  * Behavioral tests for the hidden-field mirror: that a write reports only a
@@ -150,6 +157,98 @@ describe("field mirror", () => {
       expect(submitted(element)).toEqual([
         { name: "tags[]", value: "a", type: "hidden", form: null },
       ]);
+    });
+  });
+
+  /** The fields of a singular target, the first of `elements` in use. */
+  const held = <T extends HTMLElement>(elements: T[]) =>
+    new HeldTarget<T>(
+      { scope: { containsElement: () => true } },
+      "field",
+      () => elements,
+      () => {},
+    );
+
+  describe("mirrorValue", () => {
+    it("writes the field in use and returns it when its value moved", () => {
+      const field = hidden("3");
+      const fields = held([field]);
+
+      expect(mirrorValue(fields, "5")).toBe(field);
+      expect(field.value).toBe("5");
+      expect(mirrorValue(fields, "5")).toBeNull();
+    });
+
+    it("writes an earlier field too and returns only the one in use", () => {
+      const elements = [hidden("3")];
+      const fields = held(elements);
+      mirrorValue(fields, "4");
+      const [former] = elements;
+      const next = hidden("5");
+      elements.unshift(next);
+
+      expect(mirrorValue(fields, "5")).toBeNull();
+      expect(former?.value).toBe("5");
+      expect(mirrorValue(fields, "6")).toBe(next);
+      expect(former?.value).toBe("6");
+    });
+
+    it("writes nothing without a field", () => {
+      expect(mirrorValue(held<HTMLInputElement>([]), "5")).toBeNull();
+    });
+
+    it("writes with the writer it is given", () => {
+      const field = hidden("3");
+      const written: string[] = [];
+
+      expect(mirrorValue(held([field]), "5", (_, value) => written.push(value) > 1)).toBeNull();
+      expect(written).toEqual(["5"]);
+      expect(field.value).toBe("3");
+    });
+  });
+
+  describe("mirrorValues", () => {
+    it("generates the set in the container in use and returns it when the set moved", () => {
+      const element = container();
+      const containers = held([element]);
+
+      expect(mirrorValues(containers, ["a", "b"], { name: "tags[]" })).toBe(element);
+      expect(submitted(element).map(({ value }) => value)).toEqual(["a", "b"]);
+      expect(mirrorValues(containers, ["a", "b"], { name: "tags[]" })).toBeNull();
+    });
+
+    it("empties an earlier container, so the set is submitted once", () => {
+      const elements = [container()];
+      const containers = held(elements);
+      mirrorValues(containers, ["a"], { name: "tags[]" });
+      const [former] = elements;
+      const next = container();
+      elements.unshift(next);
+
+      expect(mirrorValues(containers, ["a"], { name: "tags[]" })).toBe(next);
+      expect(submitted(next)).toHaveLength(1);
+      expect(former?.childElementCount).toBe(0);
+    });
+
+    it("returns nothing when only an earlier container moved", () => {
+      const elements = [container()];
+      const containers = held(elements);
+      mirrorValues(containers, ["a"], { name: "tags[]" });
+      const next = container();
+      writeFields(next, ["a"], { name: "tags[]" });
+      elements.unshift(next);
+
+      expect(mirrorValues(containers, ["a"], { name: "tags[]" })).toBeNull();
+    });
+
+    it("writes with the writer it is given", () => {
+      const element = container();
+      const written: (readonly string[])[] = [];
+      const write = (_: HTMLElement, values: readonly string[]) => written.push(values) > 1;
+
+      expect(mirrorValues(held([element]), ["a"], { name: "tags[]" }, write)).toBeNull();
+      expect(written).toEqual([["a"]]);
+      expect(element.childElementCount).toBe(0);
     });
   });
 

@@ -1,7 +1,10 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
-import { AttributeLease } from "../utils/attribute_lease";
+import { tabStopsWithin } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
+import { SurfaceLease } from "../utils/surface_lease";
 
 /**
  * Headless empty-state behavior: shows an "empty" placeholder when a list has no
@@ -48,12 +51,8 @@ export class EmptyStateController extends Controller<HTMLElement> {
   };
   static events = ["change"] as const;
 
-  declare readonly listTarget: HTMLElement;
   declare readonly listTargets: HTMLElement[];
-  declare readonly emptyTarget: HTMLElement;
   declare readonly emptyTargets: HTMLElement[];
-  declare readonly hasListTarget: boolean;
-  declare readonly hasEmptyTarget: boolean;
 
   declare itemSelectorValue: string;
   declare announceTextValue: string;
@@ -65,12 +64,34 @@ export class EmptyStateController extends Controller<HTMLElement> {
   /** Last applied empty state; `null` until the first sync so connect emits nothing. */
   #empty: boolean | null = null;
 
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
-  readonly #morphRender = new MorphRenderWatcher(() => this.#resync());
+  readonly #hidden = new SurfaceLease(this, (part) => retreatFocus(part, null));
+  /** The list that is counted and the element shown for an empty one, and the earlier ones. */
+  readonly #lists = new HeldTarget(
+    this,
+    "list",
+    () => this.listTargets,
+    (list) => this.#hidden.return(list),
+  );
+  readonly #empties = new HeldTarget(
+    this,
+    "empty",
+    () => this.emptyTargets,
+    (empty) => this.#hidden.return(empty),
+  );
+  readonly #morphRender = new MorphRenderWatcher(
+    () => {
+      // With no list to count, whether the text for an empty one shows is up to the server.
+      if (!this.#lists.resolve()) this.#empties.each((empty) => this.#hidden.return(empty));
+      this.#resync();
+    },
+    { acrossMoves: true },
+  );
 
   override connect(): void {
     this.#morphRender.observe(this.element);
     this.#connected = true;
+    this.#lists.connect();
+    this.#empties.connect();
     this.#syncObservation();
     this.#update();
   }
@@ -92,13 +113,13 @@ export class EmptyStateController extends Controller<HTMLElement> {
 
   /** Releases the observation when the `list` element leaves the target set. */
   listTargetDisconnected(element: HTMLElement): void {
-    if (!this.scope.containsElement(element) || !this.listTargets.includes(element))
-      this.#hidden.return(element);
+    this.#lists.depart(element);
     this.#resync();
   }
 
   /** Syncs an `empty` element that arrives — or is replaced — at runtime. */
   emptyTargetConnected(): void {
+    this.#empties.resolve();
     this.#resync();
   }
 
@@ -110,8 +131,7 @@ export class EmptyStateController extends Controller<HTMLElement> {
    * replacement untouched until the original goes — this callback is that moment.
    */
   emptyTargetDisconnected(element: HTMLElement): void {
-    if (!this.scope.containsElement(element) || !this.emptyTargets.includes(element))
-      this.#hidden.return(element);
+    this.#empties.depart(element);
     this.#resync();
   }
 
@@ -146,12 +166,13 @@ export class EmptyStateController extends Controller<HTMLElement> {
    */
   #syncObservation(): void {
     this.#stopObserving();
-    if (!this.hasListTarget || typeof MutationObserver === "undefined") return;
+    const list = this.#lists.resolve();
+    if (!list || typeof MutationObserver === "undefined") return;
     const watchesItems = this.itemSelectorValue.length > 0;
     this.#observer = new MutationObserver((records) => {
       if (records.some((record) => this.#affectsCount(record))) this.#update();
     });
-    this.#observer.observe(this.listTarget, {
+    this.#observer.observe(list, {
       childList: true,
       subtree: watchesItems,
       attributes: watchesItems,
@@ -170,10 +191,7 @@ export class EmptyStateController extends Controller<HTMLElement> {
    */
   #affectsCount(record: MutationRecord): boolean {
     if (record.type !== "attributes") return true;
-    const own =
-      record.target === this.listTarget ||
-      (this.hasEmptyTarget && record.target === this.emptyTarget);
-    return !own;
+    return ![this.#lists.current, this.#empties.current].some((own) => own === record.target);
   }
 
   /**
@@ -201,13 +219,22 @@ export class EmptyStateController extends Controller<HTMLElement> {
 
   /**
    * Syncs visibility and the state hooks to the current item count, and returns
-   * it. `null` when there is no `list` target to count.
+   * it. `null` when there is no `list` target to count. An earlier `list` or `empty` that
+   * another one has replaced is hidden.
    *
    * @stimeoRenderRoot
    */
   #render(): number | null {
-    if (!this.hasListTarget) return null;
-    const count = this.#count();
+    const list = this.#lists.resolve();
+    if (!list) return null;
+    const shown = this.#empties.resolve();
+    dismissWithin([
+      ...this.#lists.earlier,
+      ...this.#empties.earlier,
+      this.#count(list) === 0 ? list : shown,
+    ]);
+    // A listener of a modal closed there can change the items, or put another list in front.
+    const count = this.#count(this.#lists.resolve() ?? list);
     const empty = count === 0;
 
     this.element.setAttribute("data-count", String(count));
@@ -216,20 +243,29 @@ export class EmptyStateController extends Controller<HTMLElement> {
     } else {
       this.element.removeAttribute("data-empty");
     }
-    this.#hidden.write(this.listTarget, empty ? "" : null);
-    if (this.hasEmptyTarget) this.#hidden.write(this.emptyTarget, empty ? null : "");
+    // What is shown comes first, for focus to go to from what is hidden.
+    const [revealed, covered] = empty ? [this.#empties, this.#lists] : [this.#lists, this.#empties];
+    const hide = (part: HTMLElement) => {
+      const controls = revealed.current ? tabStopsWithin(revealed.current) : [];
+      this.#hidden.write(part, "", () => retreatFocus(part, controls));
+    };
+    revealed.show((part, isCurrent) => {
+      if (isCurrent) this.#hidden.write(part, null);
+      else hide(part);
+    });
+    covered.show(hide);
     return count;
   }
 
-  /** Item count: element children matching `itemSelector`, or all element children. */
-  #count(): number {
+  /** Item count of `list`: element children matching `itemSelector`, or all element children. */
+  #count(list: HTMLElement): number {
     const selector = this.itemSelectorValue;
-    if (selector.length === 0) return this.listTarget.childElementCount;
+    if (selector.length === 0) return list.childElementCount;
     try {
-      return Array.from(this.listTarget.children).filter((child) => child.matches(selector)).length;
+      return Array.from(list.children).filter((child) => child.matches(selector)).length;
     } catch {
       // An invalid selector (author typo) must not crash the controller — count all.
-      return this.listTarget.childElementCount;
+      return list.childElementCount;
     }
   }
 }

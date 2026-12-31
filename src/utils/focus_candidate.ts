@@ -1,3 +1,5 @@
+import { activeElementIn, focusTakenByMorph } from "./morph_focus";
+
 /** The namespace whose elements carry native HTML semantics. */
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
 
@@ -12,7 +14,7 @@ const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
  * the rest of {@link canTakeFocus} — a control's availability check, or a `hidden`
  * walk bounded at a widget root, which is a different rule to compose with.
  */
-export function inheritsFieldsetDisabled(control: HTMLElement): boolean {
+export function inheritsFieldsetDisabled(control: Element): boolean {
   let fieldset: Element | null = control.closest("fieldset[disabled]");
   while (fieldset) {
     if (fieldset.namespaceURI === HTML_NAMESPACE && fieldset.localName === "fieldset") {
@@ -55,6 +57,20 @@ export function flatTreeContains(ancestor: Element, element: Element | null): bo
     if (node === ancestor) return true;
   }
   return false;
+}
+
+/**
+ * The one of `elements` that `element` is, or is in, in the flat tree; the innermost where they
+ * are in one another.
+ */
+export function innermostAround<T extends Element>(
+  elements: readonly T[],
+  element: Element | null,
+): T | undefined {
+  for (let node = element; node; node = flatTreeParent(node)) {
+    if (elements.includes(node as T)) return node as T;
+  }
+  return undefined;
 }
 
 /** The nearest of `element` and its flat-tree ancestors that matches `selector`, or `null`. */
@@ -109,13 +125,13 @@ export function flatTreeChildren(element: Element): Element[] {
  *
  * @param element - the candidate destination
  */
-export function canTakeFocus(element: HTMLElement): boolean {
+export function canTakeFocus(element: TabStopElement): boolean {
   for (let node: Element | null = element; node; node = flatTreeParent(node)) {
     if (unslotted(node) || node.matches("[hidden], [inert]")) return false;
   }
   if (element instanceof HTMLInputElement && element.type === "hidden") return false;
   if (!("disabled" in element)) return true;
-  if ((element as HTMLElement & { disabled: boolean }).disabled) return false;
+  if (element.disabled) return false;
   return !inheritsFieldsetDisabled(element);
 }
 
@@ -141,8 +157,8 @@ interface VisibilityCheckable {
 }
 
 /** Whether CSS visibility allows an otherwise eligible element to participate in focus order. */
-export function isRenderedForFocus(element: HTMLElement): boolean {
-  const check = (element as HTMLElement & VisibilityCheckable).checkVisibility;
+export function isRenderedForFocus(element: TabStopElement): boolean {
+  const check = (element as TabStopElement & VisibilityCheckable).checkVisibility;
   return typeof check === "function" ? check.call(element, { visibilityProperty: true }) : true;
 }
 
@@ -153,8 +169,9 @@ function authoredTabindex(element: Element): number | null {
   return Number(value);
 }
 
-/** Whether the element's native semantics place it in sequential focus order. */
-function hasNativeTabStop(element: HTMLElement): boolean {
+/** Whether native control or editing semantics supply a Tab stop without an authored tabindex. */
+export function hasNativeTabStop(element: HTMLElement): boolean {
+  if (hasEditableTabStop(element)) return true;
   if (element instanceof HTMLAnchorElement || element instanceof HTMLAreaElement) {
     return element.hasAttribute("href");
   }
@@ -198,7 +215,7 @@ export function isTabStop(element: HTMLElement): boolean {
 
   const tabindex = authoredTabindex(element);
   if (tabindex !== null) return tabindex >= 0;
-  return hasNativeTabStop(element) || hasEditableTabStop(element);
+  return hasNativeTabStop(element);
 }
 
 /** Returns every usable sequential Tab stop below `root` in document order. */
@@ -299,7 +316,7 @@ function hasRenderedImage(area: HTMLAreaElement): boolean {
 /** Whether the element can take focus and has no negative `tabindex`. */
 function isFocusableInOrder(element: TabStopElement): boolean {
   const tabindex = authoredTabindex(element);
-  return (tabindex === null || tabindex >= 0) && canTakeFocus(element as HTMLElement);
+  return (tabindex === null || tabindex >= 0) && canTakeFocus(element);
 }
 
 /**
@@ -320,8 +337,7 @@ function extraStop(element: TabStopElement): boolean | null {
       isFocusableInOrder(element) && isRenderedForFocus(element) && element.contentWindow !== null
     );
   }
-  if (isSvgLink(element))
-    return isFocusableInOrder(element) && isRenderedForFocus(element as HTMLElement);
+  if (isSvgLink(element)) return isFocusableInOrder(element) && isRenderedForFocus(element);
   return null;
 }
 
@@ -724,10 +740,26 @@ export function sequentialTabStops(
 /**
  * The element that holds focus in `ownerDocument`, looking through open shadow roots:
  * `document.activeElement` stops at a shadow host. A closed shadow root cannot be read,
- * so focus inside one reads as its host.
+ * so focus inside one reads as its host. An element that a morph took focus off, and that is
+ * about to have it back, holds it still ({@link focusTakenByMorph}).
  */
 export function deepActiveElement(ownerDocument: Document): Element | null {
-  let active = ownerDocument.activeElement;
-  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
-  return active;
+  return (
+    activeElementIn(ownerDocument) ??
+    focusTakenByMorph(ownerDocument) ??
+    ownerDocument.activeElement
+  );
+}
+
+/**
+ * Whether the user is in `element`, in the flat tree. During a morph that is so also where the
+ * morph has the focus off its element until it is over, unless that element is hidden or disabled
+ * now and cannot have it back. A component that sends the focus on from what it hides or disables
+ * reads {@link deepActiveElement}, which still names such an element.
+ */
+export function isFocusWithin(element: Element): boolean {
+  const { ownerDocument } = element;
+  if (!flatTreeContains(element, deepActiveElement(ownerDocument))) return false;
+  const taken = focusTakenByMorph(ownerDocument);
+  return !taken || (canTakeFocus(taken) && isRenderedForFocus(taken));
 }

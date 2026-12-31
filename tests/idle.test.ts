@@ -1,12 +1,20 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AlertDialogController } from "../src/controllers/alert_dialog_controller";
+import { DialogController } from "../src/controllers/dialog_controller";
+import { FilterController } from "../src/controllers/filter_controller";
 import { IdleController } from "../src/controllers/idle_controller";
 import { MAX_TIMER_DELAY_MS, SafeTimeout } from "../src/utils/safe_timeout";
+import { StateRegions } from "../src/utils/state_regions";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { press } from "./helpers/keyboard";
+import { leaseHost } from "./helpers/lease_host";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { withoutAttribute } from "./helpers/target_gap";
+import { flushMicrotasks, tick } from "./helpers/timing";
+import { morphContent } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link IdleController}, driven by a mocked clock: the idle
@@ -62,6 +70,340 @@ describe("IdleController", () => {
 
   const promptRegion = () => query("[data-stimeo--idle-target='prompt']");
   const idleRegion = () => query("[data-stimeo--idle-target='idle']");
+
+  describe("focus before a notification hides", () => {
+    const phases =
+      'data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300"';
+    const controls = `
+      <button id="origin">Edit</button><button id="previous">Previous</button>
+      <section data-stimeo--idle-target="prompt"><button id="warning">Extend</button></section>
+      <section data-stimeo--idle-target="prompt"><button id="sibling">Other warning</button></section>
+      <section data-stimeo--idle-target="idle"><button id="expired">Sign in</button></section>
+      <section data-stimeo--idle-target="idle"><button id="other-expired">Account</button></section>
+      <button id="next">Next</button><h2 id="fallback" data-stimeo--idle-target="fallback" tabindex="-1">Settings</h2>`;
+
+    it.each([
+      ["prompt", 700, "#warning"],
+      ["idle", 1000, "#expired"],
+    ] as const)(
+      "focuses the live fallback before hiding %s on activity",
+      async (_, time, child) => {
+        await mount(phases, controls);
+        query("#origin").focus();
+        vi.advanceTimersByTime(time);
+        expect(document.activeElement).toBe(query("#origin"));
+        const region = query(child).parentElement;
+        query(child).focus();
+        query("#fallback").outerHTML =
+          '<h2 id="replacement" tabindex="-1" data-stimeo--idle-target="fallback">New destination</h2>';
+        const onFocus = vi.fn(() => region?.hidden);
+        query("#replacement").addEventListener("focus", onFocus);
+        activity();
+        expect(document.activeElement).toBe(query("#replacement"));
+        expect(onFocus.mock.results.map((result) => result.value)).toEqual([false]);
+        expect(region?.hidden).toBe(true);
+      },
+    );
+
+    it("returns to the SVG link used before entering a warning", async () => {
+      await mount(phases, `<svg><a href="#edit"><text>Edit</text></a></svg>${controls}`);
+      const link = document.querySelector("svg a");
+      if (!(link instanceof SVGElement)) throw new Error("Missing SVG link");
+      query("#fallback").hidden = true;
+      query("#previous").focus();
+      vi.advanceTimersByTime(700);
+      link.focus();
+      expect(document.activeElement).toBe(link);
+      query("#warning").focus();
+      vi.advanceTimersByTime(300);
+      expect(document.activeElement).toBe(link);
+      expect(link.hasAttribute("tabindex")).toBe(false);
+    });
+
+    it("returns to the last control when something that takes no focus reports its loss", async () => {
+      await mount(phases, controls);
+      const formula = document.createElementNS("http://www.w3.org/1998/Math/MathML", "mi");
+      root().append(formula);
+      query("#fallback").hidden = true;
+      query("#previous").focus();
+      vi.advanceTimersByTime(700);
+      query("#warning").focus();
+
+      formula.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      vi.advanceTimersByTime(300);
+
+      expect(document.activeElement).toBe(query("#previous"));
+    });
+
+    it("remembers the last external control when the warning expires", async () => {
+      await mount(phases, controls);
+      query("#previous").focus();
+      vi.advanceTimersByTime(700);
+      query("#origin").focus();
+      query("#warning").focus();
+      query("#sibling").focus();
+      query("#fallback").hidden = true;
+      const active = collect("active");
+      await declare("events", '["focus","focusin","focusout","blur","keydown"]');
+      vi.advanceTimersByTime(300);
+      expect(document.activeElement).toBe(query("#origin"));
+      expect(root().getAttribute("data-idle")).toBe("true");
+      expect(active).toHaveLength(0);
+      activity("keydown");
+      expect(active).toHaveLength(1);
+    });
+
+    it.each([
+      [false, "#next"],
+      [true, "#previous"],
+    ] as const)(
+      "skips controls in other closing warnings with next disabled %s",
+      async (disabled, id) => {
+        await mount(phases, controls);
+        vi.advanceTimersByTime(700);
+        query("#warning").focus();
+        query("#sibling").setAttribute("data-stimeo--idle-target", "fallback");
+        query("#fallback").remove();
+        query<HTMLButtonElement>("#next").disabled = disabled;
+        activity();
+        expect(document.activeElement).toBe(query(id));
+      },
+    );
+
+    it("leaves external focus alone when all warning regions hide", async () => {
+      await mount(phases, controls);
+      vi.advanceTimersByTime(700);
+      query("#warning").focus();
+      query("#next").focus();
+      vi.advanceTimersByTime(300);
+      expect(document.activeElement).toBe(query("#next"));
+      expect(promptRegion().hidden).toBe(true);
+      expect(idleRegion().hidden).toBe(false);
+    });
+
+    it("keeps a dismissed prompt hidden after a filter applied during focus transfer clears", async () => {
+      await mount(
+        phases,
+        `<div data-controller="stimeo--filter">
+          <label><input type="checkbox" value="news" data-stimeo--filter-target="control">News</label>
+          <button data-stimeo--idle-target="fallback">Settings</button>
+          <section data-stimeo--idle-target="prompt" data-stimeo--filter-target="item"
+                   data-stimeo--filter-tokens="alerts" hidden><button id="warning">Extend</button></section>
+          <p id="other" data-stimeo--filter-target="item" data-stimeo--filter-tokens="alerts">Other alert</p>
+        </div>`,
+      );
+      application?.register("stimeo--filter", FilterController);
+      await vi.advanceTimersByTimeAsync(0);
+      const prompt = promptRegion();
+      const other = query("#other");
+      const fallback = query("[data-stimeo--idle-target='fallback']");
+      const box = query<HTMLInputElement>("input");
+      const filter = (checked: boolean) => {
+        box.checked = checked;
+        box.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      const active = collect("active");
+      vi.advanceTimersByTime(700);
+      expect(prompt.hidden).toBe(false);
+      expect(other.hidden).toBe(false);
+      query("#warning").focus();
+      const onFocus = vi.fn(() => {
+        const visible = !prompt.hidden;
+        filter(true);
+        return visible;
+      });
+      fallback.addEventListener("focus", onFocus);
+      activity();
+      expect(onFocus.mock.results.map((result) => result.value)).toEqual([true]);
+      expect(prompt.hidden).toBe(true);
+      expect(other.hidden).toBe(true);
+      filter(false);
+      expect(other.hidden).toBe(false);
+      expect(root().hasAttribute("data-prompt")).toBe(false);
+      expect(active).toHaveLength(1);
+      expect(document.activeElement).toBe(fallback);
+      expect(prompt.hidden).toBe(true);
+    });
+
+    it.each([
+      ["connected", "#fallback"],
+      ["unloaded", "#next"],
+      ["target removed", "#previous"],
+    ])(
+      "moves focus before another owner stops showing the prompt (%s)",
+      async (state, selector) => {
+        await mount(phases, controls.replace('"prompt"', '"prompt" hidden'));
+        const prompt = promptRegion();
+        const cover = new StateRegions({ whenTrue: () => [prompt] }, leaseHost("other-owner"));
+        expect(prompt.hidden).toBe(true);
+        cover.reflect(prompt, true);
+        query("#origin").focus();
+        query("#warning").focus();
+        if (state === "unloaded") application?.unload("stimeo--idle");
+        if (state === "target removed") {
+          prompt.removeAttribute("data-stimeo--idle-target");
+          query<HTMLButtonElement>("#next").disabled = true;
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prompt.hidden).toBe(false);
+        expect(document.activeElement).toBe(query("#warning"));
+
+        const destination = query(selector);
+        const onFocus = vi.fn(() => prompt.hidden);
+        destination.addEventListener("focus", onFocus);
+        cover.release(prompt);
+        expect(onFocus).toHaveReturnedWith(false);
+        expect(prompt.hidden).toBe(true);
+        expect(document.activeElement).toBe(destination);
+      },
+    );
+
+    it("gives the element back what its author wrote once the identifier leaves it", async () => {
+      await mount(`${phases} data-prompt="off" data-idle="off"`);
+      const element = root();
+
+      for (const elapsed of [700, 300]) {
+        vi.advanceTimersByTime(elapsed);
+        element.removeAttribute("data-controller");
+        await vi.advanceTimersByTimeAsync(0);
+        expect([element.dataset.prompt, element.dataset.idle]).toEqual(["off", "off"]);
+        element.setAttribute("data-controller", "stimeo--idle");
+        await vi.advanceTimersByTimeAsync(0);
+        vi.advanceTimersByTime(700);
+      }
+    });
+
+    it("gives a region that is no target any more the visibility its author wrote", async () => {
+      await mount(phases, controls.replace('"prompt"', '"prompt" hidden'));
+      const [hidden, shown] = ["#warning", "#sibling"].map((id) => query(id).parentElement);
+      vi.advanceTimersByTime(700);
+      query("#warning").focus();
+
+      hidden?.removeAttribute("data-stimeo--idle-target");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hidden?.outerHTML).toContain('<section hidden="">');
+      expect(document.activeElement).toBe(query("#sibling"));
+      activity("mousemove");
+      expect(shown?.hidden).toBe(true);
+      shown?.removeAttribute("data-stimeo--idle-target");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(shown?.outerHTML).toMatch(/^<section><button/);
+    });
+
+    it.each([
+      [700, "#warning", "#sibling", "idle"],
+      [1000, "#expired", "#other-expired", "prompt"],
+    ] as const)(
+      "skips a closing sibling but accepts its control once its phase is visible again at %i ms",
+      async (time, firstId, siblingId, inactivePhase) => {
+        await mount(phases, controls);
+        const first = query(firstId);
+        const sibling = query(siblingId);
+        query("#fallback").removeAttribute("data-stimeo--idle-target");
+        sibling.setAttribute("data-stimeo--idle-target", "fallback");
+        vi.advanceTimersByTime(time);
+        first.focus();
+        const arrivals = vi.fn();
+        sibling.addEventListener("focus", arrivals);
+        activity();
+        expect(arrivals).not.toHaveBeenCalled();
+        expect(document.activeElement).toBe(query("#next"));
+
+        vi.advanceTimersByTime(time);
+        const newNotice = query("#previous");
+        newNotice.focus();
+        newNotice.setAttribute("data-stimeo--idle-target", inactivePhase);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(newNotice.hidden).toBe(true);
+        expect(document.activeElement).toBe(sibling);
+        expect(arrivals).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("resolves the same number of target lists when many unfocused notices close", async () => {
+      await mount(phases, controls);
+      const detector = root();
+      query("#origin").focus();
+      const scansOnWake = () => {
+        const scans = vi.spyOn(detector, "querySelectorAll");
+        try {
+          activity();
+          return scans.mock.calls.length;
+        } finally {
+          scans.mockRestore();
+        }
+      };
+      vi.advanceTimersByTime(700);
+      expect(promptRegion().hidden).toBe(false);
+      const baseline = scansOnWake();
+      expect(promptRegion().hidden).toBe(true);
+      detector.insertAdjacentHTML(
+        "beforeend",
+        '<section data-stimeo--idle-target="prompt"></section>'.repeat(20),
+      );
+      await vi.advanceTimersByTimeAsync(700);
+      expect(instance().promptTargets).toHaveLength(22);
+      expect(instance().promptTargets.every((notice) => !notice.hidden)).toBe(true);
+      expect(scansOnWake()).toBe(baseline);
+      expect(instance().promptTargets.every((notice) => notice.hidden)).toBe(true);
+      expect(document.activeElement).toBe(query("#origin"));
+    });
+
+    /** Focuses a control, then the warning that has come up, so closing it moves focus. */
+    const entersWarning = () => {
+      query("#origin").focus();
+      vi.advanceTimersByTime(700);
+      query("#warning").focus();
+    };
+
+    it("focuses the fallback whose target attribute is away for the length of the activity", async () => {
+      await mount(phases, controls);
+      entersWarning();
+      withoutAttribute(query("#fallback"), "data-stimeo--idle-target", () => void activity());
+      expect(document.activeElement).toBe(query("#fallback"));
+    });
+
+    it("focuses a fallback that has only arrived and whose attribute is away the same way", async () => {
+      await mount(phases, controls.replace(' data-stimeo--idle-target="fallback"', ""));
+      query("#fallback").setAttribute("data-stimeo--idle-target", "fallback");
+      await vi.advanceTimersByTimeAsync(0);
+      entersWarning();
+      withoutAttribute(query("#fallback"), "data-stimeo--idle-target", () => void activity());
+      expect(document.activeElement).toBe(query("#fallback"));
+    });
+
+    it.each(["here", "away"] as const)(
+      "leaves alone a fallback that stopped being one while the controller was %s",
+      async (place) => {
+        await mount(phases, controls);
+        const detector = root();
+        const fallback = query("#fallback");
+        if (place === "away") {
+          detector.remove();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        fallback.removeAttribute("data-stimeo--idle-target");
+        if (place === "away") document.body.append(detector);
+        await vi.advanceTimersByTimeAsync(0);
+        entersWarning();
+        activity();
+        expect(document.activeElement).toBe(query("#origin"));
+      },
+    );
+
+    it("retreats when an already focused control becomes a hidden-phase target", async () => {
+      await mount(phases, controls);
+      query("#fallback").remove();
+      query("#origin").focus();
+      const replacement = query("#previous");
+      replacement.focus();
+      replacement.setAttribute("data-stimeo--idle-target", "idle");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(replacement.hidden).toBe(true);
+      expect(document.activeElement).toBe(query("#origin"));
+    });
+  });
 
   const instance = () =>
     application?.getControllerForElementAndIdentifier(root(), "stimeo--idle") as IdleController;
@@ -650,53 +992,355 @@ describe("IdleController", () => {
     expect(idle).toHaveLength(0);
   });
 
-  it("starts a fresh cycle when the element is moved in-page while idle", async () => {
-    // Stimulus reuses the controller instance across an in-page move, so the internal
-    // idle flags outlive the disconnect and must be re-synced with the marker.
-    await mount('data-stimeo--idle-timeout-value="1000"');
+  /** Puts the detector into another container in one go, and lets Stimulus answer. */
+  const move = async (onTheWay: () => void = () => {}) => {
     const element = root();
-    const active = collect("active");
+    const box = document.createElement("section");
+    element.replaceWith(box);
+    onTheWay();
+    box.append(element);
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(root().parentElement).toBe(box);
+  };
 
-    vi.advanceTimersByTime(1000);
-    expect(element.getAttribute("data-idle")).toBe("true");
+  describe("when the element moves within the page", () => {
+    const WINDOW =
+      'data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300"';
+    const NOTICES = `
+      <button id="outside">Outside</button>
+      <div data-stimeo--idle-target="prompt" hidden>
+        <button id="stay" data-action="stimeo--idle#resume">Stay</button>
+      </div>
+      <div data-stimeo--idle-target="idle" hidden><button id="login">Sign in</button></div>`;
+    const record = () => {
+      const log: string[] = [];
+      for (const type of ["prompt", "idle", "active"]) {
+        root().addEventListener(`stimeo--idle:${type}`, (event) => {
+          const { remaining } = (event as CustomEvent<{ remaining?: number }>).detail;
+          log.push(remaining === undefined ? type : `${type} ${remaining}`);
+        });
+      }
+      return log;
+    };
 
-    const parent = element.parentElement as HTMLElement;
-    element.remove();
-    await vi.advanceTimersByTimeAsync(0);
-    parent.appendChild(element);
-    await vi.advanceTimersByTimeAsync(0);
+    it("keeps the deadlines of the last activity", async () => {
+      await mount(WINDOW, NOTICES);
+      const log = record();
+      vi.advanceTimersByTime(400);
+      activity();
+      vi.advanceTimersByTime(600);
 
-    expect(element.hasAttribute("data-idle")).toBe(false);
-    activity();
-    expect(active).toHaveLength(0);
+      await move();
+
+      vi.advanceTimersByTime(99);
+      expect(log).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(log).toEqual(["prompt 300"]);
+      vi.advanceTimersByTime(299);
+      expect(log).toEqual(["prompt 300"]);
+      vi.advanceTimersByTime(1);
+      expect(log).toEqual(["prompt 300", "idle"]);
+    });
+
+    it("keeps the warning up, without a second one, until the deadline it had", async () => {
+      await mount(WINDOW, NOTICES);
+      const log = record();
+      vi.advanceTimersByTime(800);
+
+      await move();
+
+      expect(promptRegion().hidden).toBe(false);
+      expect(root().getAttribute("data-prompt")).toBe("true");
+      vi.advanceTimersByTime(199);
+      expect(log).toEqual(["prompt 300"]);
+      vi.advanceTimersByTime(1);
+      expect(log).toEqual(["prompt 300", "idle"]);
+    });
+
+    it("answers the warning it kept", async () => {
+      await mount(WINDOW, NOTICES);
+      const log = record();
+      vi.advanceTimersByTime(800);
+
+      await move();
+      query("#stay").click();
+
+      expect(log).toEqual(["prompt 300", "active"]);
+      expect(promptRegion().hidden).toBe(true);
+      vi.advanceTimersByTime(699);
+      expect(log).toEqual(["prompt 300", "active"]);
+      vi.advanceTimersByTime(1);
+      expect(log).toEqual(["prompt 300", "active", "prompt 300"]);
+    });
+
+    it("stays idle, and reports the return of the user once", async () => {
+      await mount(WINDOW, NOTICES);
+      const log = record();
+      vi.advanceTimersByTime(1000);
+
+      await move();
+
+      expect(idleRegion().hidden).toBe(false);
+      expect(root().getAttribute("data-idle")).toBe("true");
+      vi.advanceTimersByTime(5000);
+      expect(log).toEqual(["prompt 300", "idle"]);
+      activity();
+      activity();
+      expect(log).toEqual(["prompt 300", "idle", "active"]);
+      expect(idleRegion().hidden).toBe(true);
+    });
+
+    it.each([
+      ["the warning", 600, 200, ["prompt 200"]],
+      ["the timeout", 800, 200, ["prompt 300", "idle"]],
+      ["both", 600, 5000, ["idle"]],
+    ])(
+      "reports %s once where the time for it passes on the way",
+      async (_, before, away, expected) => {
+        await mount(WINDOW, NOTICES);
+        const log = record();
+        vi.advanceTimersByTime(before);
+
+        // The page is busy while the element is out: the clock goes on, and no timer runs.
+        await move(() => vi.setSystemTime(Date.now() + away));
+        vi.advanceTimersByTime(0);
+
+        expect(log).toEqual(expected);
+        vi.advanceTimersByTime(1);
+        expect(log).toEqual(expected);
+      },
+    );
+
+    it("follows the declarations that came with the move", async () => {
+      await mount(`${WINDOW} data-stimeo--idle-events-value='["mousemove"]'`, NOTICES);
+      const log = record();
+      vi.advanceTimersByTime(600);
+
+      const element = root();
+      await move(() => {
+        element.setAttribute("data-stimeo--idle-timeout-value", "2000");
+        element.setAttribute("data-stimeo--idle-events-value", '["keydown"]');
+      });
+
+      vi.advanceTimersByTime(1099);
+      expect(log).toEqual([]);
+      activity("mousemove");
+      vi.advanceTimersByTime(1);
+      expect(log).toEqual(["prompt 300"]);
+      activity("keydown");
+      expect(log).toEqual(["prompt 300", "active"]);
+    });
+
+    /** Has a morph put the detector into another container, with `onTheWay` as it begins. */
+    const morphMove = async (onTheWay: () => void = () => {}) => {
+      const element = root();
+      const rendered = document.createElement("body");
+      const box = document.createElement(element.parentElement?.localName === "b" ? "i" : "b");
+      box.append(element.cloneNode(true));
+      rendered.append(box);
+      document.addEventListener("turbo:before-morph-element", onTheWay, { once: true });
+      morphContent(document.body, rendered);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(root()).toBe(element);
+      expect(element.parentElement?.localName).toBe(box.localName);
+    };
+
+    it("leaves the control in the notice its focus as a morph moves it, without a word", async () => {
+      await mount(`id="host" ${WINDOW}`, NOTICES);
+      query("#outside").focus();
+      vi.advanceTimersByTime(800);
+      query("#stay").focus();
+      const heard = vi.fn();
+      document.addEventListener("focusin", heard);
+
+      for (let round = 0; round < 2; round += 1) {
+        await morphMove();
+        expect(document.activeElement).toBe(query("#stay"));
+        expect(promptRegion().hidden).toBe(false);
+      }
+
+      expect(heard).not.toHaveBeenCalled();
+      document.removeEventListener("focusin", heard);
+    });
+
+    it("still sends the focus back to where the user was before the warning", async () => {
+      await mount(
+        `id="host" ${WINDOW}`,
+        `<button id="before">Before</button>${NOTICES}<button id="after">After</button>`,
+      );
+      query("#before").focus();
+      vi.advanceTimersByTime(800);
+      query("#stay").focus();
+
+      await morphMove();
+      query("#stay").click();
+
+      expect(promptRegion().hidden).toBe(true);
+      expect(document.activeElement).toBe(query("#before"));
+    });
+
+    it("leaves a focus lost that a script's move dropped", async () => {
+      await mount(`id="host" ${WINDOW}`, NOTICES);
+      vi.advanceTimersByTime(800);
+      query("#stay").focus();
+
+      await move();
+      expect(document.activeElement).toBe(document.body);
+      await morphMove();
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it.each<[string, () => void]>([
+      ["put focus down before", () => query("#stay").blur()],
+      ["went to another control before", () => query("#outside").focus()],
+    ])("moves no focus for a user who %s", async (_, leave) => {
+      await mount(`id="host" ${WINDOW}`, NOTICES);
+      vi.advanceTimersByTime(800);
+      query("#stay").focus();
+      leave();
+      vi.advanceTimersByTime(1);
+      const left = document.activeElement;
+      const heard = vi.fn();
+      document.addEventListener("focusin", heard);
+
+      await morphMove();
+
+      expect(heard).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(left);
+      document.removeEventListener("focusin", heard);
+    });
+
+    it("leaves focus where the page put it on the way", async () => {
+      await mount(`id="host" ${WINDOW}`, NOTICES);
+      vi.advanceTimersByTime(800);
+      query("#stay").focus();
+
+      await morphMove(() => query("#outside").focus());
+
+      expect(document.activeElement).toBe(query("#outside"));
+      expect(promptRegion().hidden).toBe(false);
+    });
+
+    it("leaves the control in the notice its focus while the window has none", async () => {
+      await mount(`id="host" ${WINDOW}`, NOTICES);
+      vi.advanceTimersByTime(800);
+      query("#stay").focus();
+      // A window that loses focus reports it on the control, which stays the active element.
+      query("#stay").dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true }));
+      vi.advanceTimersByTime(10);
+
+      await morphMove();
+
+      expect(document.activeElement).toBe(query("#stay"));
+    });
   });
 
-  it("starts a fresh cycle when the element is moved in-page during the prompt window", async () => {
-    // The instance survives an in-page move with the prompt already raised, and the
-    // fresh cycle owes no recovery for it: the next activity is the start of a new
-    // window, not a return from the previous one.
+  describe.each([
+    ["comes back after it left the page", "", () => vi.advanceTimersByTimeAsync(0)],
+    ["is carried to the next page", "data-turbo-permanent", flushMicrotasks],
+  ])("when the element %s", (_, attribute, away) => {
+    const bringBack = async () => {
+      const element = root();
+      const parent = element.parentElement as HTMLElement;
+      element.remove();
+      await away();
+      parent.appendChild(element);
+      await flushMicrotasks();
+      await flushMicrotasks();
+    };
+
+    it("starts a fresh cycle while idle", async () => {
+      // Stimulus reuses the controller instance, so the internal idle flags outlive the
+      // disconnect and must be re-synced with the marker.
+      await mount(`data-stimeo--idle-timeout-value="1000" ${attribute}`);
+      const element = root();
+      const active = collect("active");
+      vi.advanceTimersByTime(1000);
+      expect(element.getAttribute("data-idle")).toBe("true");
+
+      await bringBack();
+
+      expect(element.hasAttribute("data-idle")).toBe(false);
+      activity();
+      expect(active).toHaveLength(0);
+    });
+
+    it("starts a fresh cycle during the prompt window", async () => {
+      // The instance comes back with the prompt already raised, and the fresh cycle owes no
+      // recovery for it: the next activity is the start of a new window, not a return from the
+      // previous one.
+      await mount(
+        `data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300" ${attribute}`,
+      );
+      const prompt = collect("prompt");
+      const active = collect("active");
+      vi.advanceTimersByTime(700); // prompt fired, not idle yet
+      expect(prompt).toHaveLength(1);
+
+      await bringBack();
+      activity();
+      expect(active).toHaveLength(0);
+
+      // The re-armed cycle still warns on its own schedule, measured from its return.
+      vi.advanceTimersByTime(700);
+      expect(prompt).toHaveLength(2);
+    });
+
+    it("gives no focus back to a notice of the cycle that is over", async () => {
+      await mount(
+        'data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300"',
+        '<div data-stimeo--idle-target="prompt" hidden><button id="stay">Stay</button></div>',
+      );
+      if (attribute) root().setAttribute(attribute, "");
+      vi.advanceTimersByTime(700);
+      query("#stay").focus();
+
+      await bringBack();
+      vi.advanceTimersByTime(700);
+      expect(promptRegion().hidden).toBe(false);
+      await move();
+
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("sends no focus back to where the user was in the cycle that is over", async () => {
+      await mount(
+        `data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300" ${attribute}`,
+        `<button id="before">Before</button>
+         <div data-stimeo--idle-target="prompt" hidden>
+           <button id="stay" data-action="stimeo--idle#resume">Stay</button></div>
+         <button id="after">After</button>`,
+      );
+      query("#before").focus();
+      vi.advanceTimersByTime(700);
+      query("#stay").focus();
+
+      await bringBack();
+      vi.advanceTimersByTime(700);
+      expect(document.activeElement).toBe(document.body);
+      query("#stay").focus();
+      query("#stay").click();
+
+      expect(promptRegion().hidden).toBe(true);
+      expect(document.activeElement).toBe(query("#after"));
+    });
+  });
+
+  it("leaves no timer behind when a notice goes with the focus it held", async () => {
     await mount(
       'data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300"',
+      '<div data-stimeo--idle-target="prompt" hidden><button id="stay">Stay</button></div>',
     );
-    const element = root();
-    const prompt = collect("prompt");
-    const active = collect("active");
-
-    vi.advanceTimersByTime(700); // prompt fired, not idle yet
-    expect(prompt).toHaveLength(1);
-
-    const parent = element.parentElement as HTMLElement;
-    element.remove();
-    await vi.advanceTimersByTimeAsync(0);
-    parent.appendChild(element);
-    await vi.advanceTimersByTimeAsync(0);
-
-    activity();
-    expect(active).toHaveLength(0);
-
-    // The re-armed cycle still warns on its own schedule, measured from the move.
     vi.advanceTimersByTime(700);
-    expect(prompt).toHaveLength(2);
+    query("#stay").focus();
+
+    query("#stay").blur();
+    root().remove();
+    await flushMicrotasks();
+
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("reveals the idle region while idle and takes it away on return", async () => {
@@ -1122,6 +1766,341 @@ describe("IdleController", () => {
         }
       },
     );
+  });
+
+  describe("a notice answered from inside", () => {
+    const phases =
+      'data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300"';
+    const notices = `
+      <button id="outside">Edit</button>
+      <section data-stimeo--idle-target="prompt">
+        <button id="stay" data-action="stimeo--idle#resume">Stay signed in</button>
+        <button id="leave">Sign out</button>
+      </section>
+      <section data-stimeo--idle-target="idle">
+        <button id="again" data-action="stimeo--idle#resume">Sign in again</button>
+      </section>`;
+
+    /** Raises an activity event on an element, the way a key press or a tap on it does. */
+    const activityOn = (selector: string, type = "keydown") =>
+      query(selector).dispatchEvent(new Event(type, { bubbles: true }));
+
+    it.each(["mousemove", "mousedown", "keydown", "wheel", "touchstart", "scroll"])(
+      "does not count %s raised inside the standing warning, and expires on the same deadline",
+      async (type) => {
+        await mount(phases, notices);
+        const active = collect("active");
+        const idle = collect("idle");
+        vi.advanceTimersByTime(700);
+        activityOn("#leave", type);
+        expect(active).toHaveLength(0);
+        expect(promptRegion().hidden).toBe(false);
+        expect(root().getAttribute("data-prompt")).toBe("true");
+        vi.advanceTimersByTime(299);
+        expect(idle).toHaveLength(0);
+        vi.advanceTimersByTime(1);
+        expect(idle).toHaveLength(1);
+      },
+    );
+
+    it("does not count activity raised inside the idle notice", async () => {
+      await mount(phases, notices);
+      const active = collect("active");
+      vi.advanceTimersByTime(1000);
+      activityOn("#again");
+      expect(active).toHaveLength(0);
+      expect(idleRegion().hidden).toBe(false);
+      expect(root().getAttribute("data-idle")).toBe("true");
+    });
+
+    it("counts the same event raised outside the notice", async () => {
+      await mount(phases, notices);
+      const active = collect("active");
+      vi.advanceTimersByTime(700);
+      activityOn("#outside");
+      expect(active).toHaveLength(1);
+      expect(promptRegion().hidden).toBe(true);
+    });
+
+    it("looks at no notice region for activity while no notice stands", async () => {
+      await mount(phases, notices);
+      const scans = vi.spyOn(root(), "querySelectorAll");
+      activityOn("#outside", "mousemove");
+      expect(scans).not.toHaveBeenCalled();
+      scans.mockRestore();
+    });
+
+    it.each([
+      ["warning", 700, "#stay"],
+      ["idle notice", 1000, "#again"],
+    ] as const)(
+      "resume from a control inside the %s reports active once and returns focus before hiding",
+      async (_, time, control) => {
+        await mount(phases, notices);
+        const active = collect("active");
+        const idle = collect("idle");
+        query("#outside").focus();
+        vi.advanceTimersByTime(time);
+        const region = query(control).parentElement;
+        query(control).focus();
+        const onFocus = vi.fn(() => region?.hidden);
+        query("#outside").addEventListener("focus", onFocus);
+        query(control).click();
+        expect(active).toHaveLength(1);
+        expect(onFocus.mock.results.map((result) => result.value)).toEqual([false]);
+        expect(region?.hidden).toBe(true);
+        expect(document.activeElement).toBe(query("#outside"));
+        expect(root().hasAttribute("data-prompt")).toBe(false);
+        expect(root().hasAttribute("data-idle")).toBe(false);
+        const before = idle.length;
+        vi.advanceTimersByTime(999);
+        expect(idle).toHaveLength(before);
+        vi.advanceTimersByTime(1);
+        expect(idle).toHaveLength(before + 1);
+      },
+    );
+
+    it("resume with no notice standing restarts the cycle without reporting active", async () => {
+      await mount(phases, notices);
+      const active = collect("active");
+      const idle = collect("idle");
+      vi.advanceTimersByTime(500);
+      instance().resume();
+      expect(active).toHaveLength(0);
+      vi.advanceTimersByTime(999);
+      expect(idle).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(idle).toHaveLength(1);
+    });
+
+    it("reports active once when an active listener answers again", async () => {
+      await mount(phases, notices);
+      const active = collect("active");
+      root().addEventListener("stimeo--idle:active", () => instance().resume());
+      vi.advanceTimersByTime(700);
+      query("#stay").click();
+      expect(active).toHaveLength(1);
+    });
+
+    it("resume does nothing once the controller is disconnected with a warning standing", async () => {
+      await mount(phases, notices);
+      const detector = instance();
+      const element = root();
+      const active: Event[] = [];
+      element.addEventListener("stimeo--idle:active", (event) => active.push(event));
+      vi.advanceTimersByTime(700);
+      element.removeAttribute("data-controller");
+      await vi.advanceTimersByTimeAsync(0);
+      detector.resume();
+      expect(active).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("activity that does not resume on its own", () => {
+    const explicit =
+      'data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300" data-stimeo--idle-resume-on-activity-value="false"';
+    const answer = '<button id="answer" data-action="stimeo--idle#resume">Stay signed in</button>';
+
+    const returnToTab = () => {
+      Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+
+    it("keeps the warning through every signal and goes idle on the original deadline", async () => {
+      await mount(explicit, `${HIDDEN_REGIONS}${answer}`);
+      const active = collect("active");
+      const idle = collect("idle");
+      vi.advanceTimersByTime(700);
+      for (const type of ["mousemove", "mousedown", "keydown", "wheel", "touchstart", "scroll"]) {
+        activity(type);
+      }
+      returnToTab();
+      expect(active).toHaveLength(0);
+      expect(promptRegion().hidden).toBe(false);
+      vi.advanceTimersByTime(299);
+      expect(idle).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(idle).toHaveLength(1);
+    });
+
+    it("keeps the idle state until it is answered, then starts a new cycle", async () => {
+      await mount(explicit, `${HIDDEN_REGIONS}${answer}`);
+      const active = collect("active");
+      const idle = collect("idle");
+      vi.advanceTimersByTime(1000);
+      activity();
+      returnToTab();
+      expect(active).toHaveLength(0);
+      expect(root().getAttribute("data-idle")).toBe("true");
+      query("#answer").click();
+      expect(active).toHaveLength(1);
+      expect(root().hasAttribute("data-idle")).toBe(false);
+      expect(idleRegion().hidden).toBe(true);
+      vi.advanceTimersByTime(1000);
+      expect(idle).toHaveLength(2);
+    });
+
+    it("still counts activity while no notice stands", async () => {
+      await mount(explicit, `${HIDDEN_REGIONS}${answer}`);
+      const prompt = collect("prompt");
+      vi.advanceTimersByTime(500);
+      activity();
+      vi.advanceTimersByTime(699);
+      expect(prompt).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(prompt).toHaveLength(1);
+    });
+
+    it.each([
+      ["false", "true", 1],
+      ["true", "false", 0],
+    ] as const)(
+      "follows a declaration changed from %s to %s while the warning stands",
+      async (from, to, expected) => {
+        await mount(
+          `data-stimeo--idle-timeout-value="1000" data-stimeo--idle-prompt-before-value="300" data-stimeo--idle-resume-on-activity-value="${from}"`,
+          HIDDEN_REGIONS,
+        );
+        const active = collect("active");
+        vi.advanceTimersByTime(700);
+        root().setAttribute("data-stimeo--idle-resume-on-activity-value", to);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(active).toHaveLength(0);
+        expect(promptRegion().hidden).toBe(false);
+        activity();
+        expect(active).toHaveLength(expected);
+      },
+    );
+
+    describe("with a modal warning the page opens on prompt", () => {
+      const session = () => query("#session");
+      const collectOn = (type: "idle" | "active") => {
+        const events: Event[] = [];
+        session().addEventListener(`stimeo--idle:${type}`, (event) => events.push(event));
+        return events;
+      };
+
+      /**
+       * An alert dialog whose cancellation answers the warning, on the detector's element.
+       * `inner` adds markup inside the detector; `beforeWarning` runs before the warning opens.
+       */
+      const mountAlertDialog = async (inner = "", beforeWarning?: () => void) => {
+        document.body.innerHTML = `
+          <button id="work">Work</button>
+          <div id="session" data-controller="stimeo--idle stimeo--alert-dialog" ${explicit}
+            data-action="stimeo--idle:prompt->stimeo--alert-dialog#open
+                         stimeo--alert-dialog:cancel->stimeo--idle#resume:self">
+            <div id="warning" data-stimeo--alert-dialog-target="dialog" role="alertdialog"
+              aria-modal="true" aria-label="Session" hidden>
+              <button id="stay" data-action="stimeo--alert-dialog#cancel">Stay signed in</button>
+              <button id="leave" data-action="stimeo--alert-dialog#confirm">Sign out</button>
+            </div>
+            ${inner}
+          </div>`;
+        application = Application.start();
+        application.register("stimeo--idle", IdleController);
+        application.register("stimeo--alert-dialog", AlertDialogController);
+        await vi.advanceTimersByTimeAsync(0);
+        query("#work").focus();
+        beforeWarning?.();
+        vi.advanceTimersByTime(700);
+        expect(query("#warning").hidden).toBe(false);
+      };
+
+      it.each([
+        ["Escape", () => press(document.activeElement as HTMLElement, "Escape")],
+        ["its cancel button", () => query("#stay").click()],
+      ] as const)(
+        "answers the warning when the alert dialog is cancelled by %s",
+        async (_how, cancel) => {
+          await mountAlertDialog();
+          const active = collectOn("active");
+          const idle = collectOn("idle");
+          cancel();
+
+          expect(query("#warning").hidden).toBe(true);
+          expect(active).toHaveLength(1);
+          expect(session().hasAttribute("data-prompt")).toBe(false);
+          expect(document.activeElement).toBe(query("#work"));
+
+          vi.advanceTimersByTime(699);
+          expect(idle).toHaveLength(0);
+          expect(query("#warning").hidden).toBe(true);
+        },
+      );
+
+      it("leaves the warning standing when the alert dialog is confirmed", async () => {
+        await mountAlertDialog();
+        const active = collectOn("active");
+        const idle = collectOn("idle");
+        query("#leave").click();
+
+        expect(query("#warning").hidden).toBe(true);
+        expect(active).toHaveLength(0);
+        expect(session().getAttribute("data-prompt")).toBe("true");
+
+        vi.advanceTimersByTime(300);
+        expect(idle).toHaveLength(1);
+      });
+
+      it("is not answered by another alert dialog cancelled inside the detector", async () => {
+        await mountAlertDialog(
+          `<section data-controller="stimeo--alert-dialog">
+             <button id="ask" data-action="stimeo--alert-dialog#open">Delete</button>
+             <div id="question" data-stimeo--alert-dialog-target="dialog" role="alertdialog"
+               aria-modal="true" aria-label="Delete" hidden>
+               <button id="keep" data-action="stimeo--alert-dialog#cancel">Keep</button>
+             </div>
+           </section>`,
+          () => query("#ask").click(),
+        );
+        const active = collectOn("active");
+        const cancelled: Event[] = [];
+        session().addEventListener("stimeo--alert-dialog:cancel", (event) => cancelled.push(event));
+        query("#keep").click();
+
+        expect(query("#question").hidden).toBe(true);
+        expect(cancelled).toHaveLength(1);
+        expect(active).toHaveLength(0);
+        expect(session().getAttribute("data-prompt")).toBe("true");
+        expect(query("#warning").hidden).toBe(false);
+      });
+
+      it("answers the warning when a dialog whose close is wired to resume is dismissed", async () => {
+        document.body.innerHTML = `
+          <button id="work">Work</button>
+          <div id="session" data-controller="stimeo--idle stimeo--dialog" ${explicit}
+            data-action="stimeo--idle:prompt->stimeo--dialog#open
+                         stimeo--dialog:close->stimeo--idle#resume:self">
+            <div id="warning" data-stimeo--dialog-target="dialog" role="dialog"
+              aria-modal="true" aria-label="Session" hidden>
+              <button id="stay" data-action="stimeo--dialog#close">Stay signed in</button>
+            </div>
+          </div>`;
+        application = Application.start();
+        application.register("stimeo--idle", IdleController);
+        application.register("stimeo--dialog", DialogController);
+        await vi.advanceTimersByTimeAsync(0);
+        query("#work").focus();
+        vi.advanceTimersByTime(700);
+        expect(query("#warning").hidden).toBe(false);
+        const active = collectOn("active");
+        const idle = collectOn("idle");
+        press(document.activeElement as HTMLElement, "Escape");
+
+        expect(query("#warning").hidden).toBe(true);
+        expect(active).toHaveLength(1);
+        expect(session().hasAttribute("data-prompt")).toBe(false);
+
+        vi.advanceTimersByTime(699);
+        expect(idle).toHaveLength(0);
+      });
+    });
+  });
+
+  it("declares the resume action the Inspector manifest reflects", () => {
+    expect(IdleController.actions).toEqual(["resume"]);
   });
 
   it("declares the three public events the Inspector manifest reflects", () => {

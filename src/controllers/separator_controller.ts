@@ -1,6 +1,7 @@
 import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -8,6 +9,12 @@ import { type SteppedRange, snapSteppedValue, stepSteppedValue } from "../utils/
 
 const DEFAULT_MIN = 0;
 const DEFAULT_MAX = 100;
+
+/** Reads authored range ARIA as strictly as a Value needs it: blank or non-finite is none. */
+const finite = (authored: string): number | null => {
+  const value = Number(authored);
+  return authored.trim() !== "" && Number.isFinite(value) ? value : null;
+};
 
 /**
  * Headless **Separator** behavior. The normative source depends on the case:
@@ -34,13 +41,19 @@ const DEFAULT_MAX = 100;
  *
  * The Stimulus Values are the live inputs. The controller reflects them as
  * `role`, `tabindex`, `aria-orientation`, and the range ARIA while connected,
- * then restores the attributes it displaced on disconnect. Existing finite
- * range ARIA is hydrated into otherwise absent Values once, which preserves
+ * then restores the attributes it displaced once the element leaves the page or
+ * the identifier leaves the element. Existing finite
+ * range ARIA is hydrated into otherwise absent Values, which preserves
  * progressively enhanced server markup without leaving two live sources of
- * truth. That fill is the one write
- * `connect()` makes to a Value: a declared Value is never overwritten, and the
- * normalized value is published through `aria-valuenow` without being written
+ * truth: once as it connects, and again where a morph brings other range ARIA
+ * of the server's and still no Value. A declared Value is never overwritten, and
+ * the normalized value is published through `aria-valuenow` without being written
  * back.
+ *
+ * A Turbo morph keeps the user's value while an authored `id` or `data-value` identifies the
+ * element, all present keys match, and the server repeats its declaration. The published
+ * attributes stay too, including `tabindex` on a focused separator. A changed declaration,
+ * mismatched identity, or absence of both keys makes the separator follow the server.
  *
  * `change` and `reconcile` dispatch `{ value: number }`.
  *
@@ -74,7 +87,8 @@ const DEFAULT_MAX = 100;
  * the separator's own is handled like a write within a key dispatched from
  * script. A decorative
  * separator publishes no value and reports nothing; one that becomes focusable
- * again reports a value that moved meanwhile. Connecting reports neither.
+ * again reports a value that moved meanwhile. Connecting reports neither,
+ * except a value that a morph changed as it moved the separator.
  *
  * Because no position is ever applied here, two Window Splitter requirements
  * fall to the consumer: `aria-controls` naming the **primary** pane — the one
@@ -114,19 +128,63 @@ export class SeparatorController extends Controller<HTMLElement> {
   declare stepValue: number;
   declare valueValue: number;
 
-  readonly #role = new AttributeLease<HTMLElement>("role", this.identifier);
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
-  readonly #orientation = new AttributeLease<HTMLElement>("aria-orientation", this.identifier);
-  readonly #minimum = new AttributeLease<HTMLElement>("aria-valuemin", this.identifier);
-  readonly #maximum = new AttributeLease<HTMLElement>("aria-valuemax", this.identifier);
-  readonly #current = new AttributeLease<HTMLElement>("aria-valuenow", this.identifier);
+  readonly #role = new AttributeLease<HTMLElement>("role", this);
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
+  readonly #orientation = new AttributeLease<HTMLElement>("aria-orientation", this);
+  readonly #minimum = new AttributeLease<HTMLElement>("aria-valuemin", this);
+  readonly #maximum = new AttributeLease<HTMLElement>("aria-valuemax", this);
+  readonly #current = new AttributeLease<HTMLElement>("aria-valuenow", this);
+
+  /** The Value the user moves, which the page declares. */
+  readonly #value = new AttributeLease<HTMLElement>(`data-${this.identifier}-value-value`, this);
+  /** Every Value the controller writes, with the ARIA it can be hydrated from. */
+  readonly #inputs = [
+    {
+      name: "orientation",
+      value: new AttributeLease<HTMLElement>(`data-${this.identifier}-orientation-value`, this),
+      aria: this.#orientation,
+      attribute: "aria-orientation",
+      parse: (authored: string) =>
+        authored === "horizontal" || authored === "vertical" ? authored : null,
+    },
+    {
+      name: "min",
+      value: new AttributeLease<HTMLElement>(`data-${this.identifier}-min-value`, this),
+      aria: this.#minimum,
+      attribute: "aria-valuemin",
+      parse: finite,
+    },
+    {
+      name: "max",
+      value: new AttributeLease<HTMLElement>(`data-${this.identifier}-max-value`, this),
+      aria: this.#maximum,
+      attribute: "aria-valuemax",
+      parse: finite,
+    },
+    {
+      name: "value",
+      value: this.#value,
+      aria: this.#current,
+      attribute: "aria-valuenow",
+      parse: finite,
+    },
+  ];
 
   /** Collapses a morph that changes several render Values into one repaint. */
-  readonly #repaint = new MorphRenderWatcher(() => this.#render());
+  readonly #repaint = new MorphRenderWatcher(
+    () => {
+      this.#hydrateValues(false);
+      this.#render();
+    },
+    { acrossMoves: true },
+  );
+  /** Tells an element that moves, and keeps what it shows, from one that leaves. */
+  readonly #gate = new DetachGate();
 
   /**
    * The baseline a published value is compared with: the value last published
-   * through `aria-valuenow`, or `null` while this connection has published none.
+   * through `aria-valuenow`, or `null` while this connection has published none;
+   * a connection that resumes a pass keeps the one before.
    * It moves to each value a key the user presses or a repaint publishes. While
    * nothing is published — the separator is decorative — it keeps the last
    * value published, so a value that moved meanwhile is reported once when the
@@ -136,21 +194,29 @@ export class SeparatorController extends Controller<HTMLElement> {
   #settled: number | null = null;
 
   /**
-   * Hydrates authored range ARIA into absent Values once and renders them
+   * Hydrates authored range ARIA into absent Values and renders them
    * without writing the normalized value back. What the first render publishes
-   * is the baseline, so connecting reports nothing.
+   * is the baseline, so connecting reports nothing. As a morph moves the
+   * separator, all of it is left to the pass it resumes.
    */
   override connect(): void {
-    this.#hydrateValues();
+    const moved = this.#gate.pending;
+    this.#gate.cancel();
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    if (isResuming) return;
+    this.#hydrateValues(!moved);
     this.#settled = null;
     this.#render();
   }
 
-  /** Cancels repaint work and returns every semantic attribute this instance controlled. */
+  /**
+   * Cancels repaint work and returns every semantic attribute this instance controlled, unless
+   * the element only moves.
+   */
   override disconnect(): void {
     this.#repaint.disconnect();
-    this.#returnAttributes();
+    this.#gate.disconnected(this, () => this.#returnAttributes());
   }
 
   /** Repaints an orientation changed by application code or a Turbo morph. */
@@ -235,7 +301,7 @@ export class SeparatorController extends Controller<HTMLElement> {
     const value = snapSteppedValue(raw, this.#effectiveRange);
     const reported = this.#settled;
     this.#settled = value;
-    if (!Object.is(this.valueValue, value)) this.valueValue = value;
+    this.#value.write(this.element, String(value));
     this.#render();
     if (value !== reported) this.dispatch("change", { detail: { value } });
   }
@@ -286,48 +352,40 @@ export class SeparatorController extends Controller<HTMLElement> {
   }
 
   /**
-   * Copies valid authored ARIA into Values only when no explicit Value exists.
-   * This fill is the one Value write `connect()` makes: it never overwrites a
-   * declaration, and no Value callback runs it, so a declaration the page
-   * changes later is only ever read.
+   * Copies valid authored ARIA into Values only when the page declares no Value.
+   * This fill and the user's keys are all that writes a Value here: it never
+   * overwrites a declaration, and a declaration the page changes later is only
+   * ever read. `initial` takes in every absent Value. After that a Value this
+   * controller wrote is read again only where a morph took it off, or replaced
+   * its ARIA with another of the server's.
    */
-  #hydrateValues(): void {
-    if (!this.#hasInput("orientation")) {
-      const orientation = this.element.getAttribute("aria-orientation");
-      if (orientation === "horizontal" || orientation === "vertical") {
-        this.orientationValue = orientation;
-      }
+  #hydrateValues(initial: boolean): void {
+    const { element } = this;
+    for (const { name, value, aria, attribute, parse } of this.#inputs) {
+      const isAbsent = !element.hasAttribute(`data-${this.identifier}-${name}-value`);
+      // Once this controller wrote the Value, only its lease knows what the page declares.
+      const served = value.served(element);
+      const isUndeclared = served === undefined ? isAbsent : served === null;
+      const isUnread = served === undefined || aria.displaced(element) || value.displaced(element);
+      if (!(initial && isAbsent) && !(isUndeclared && isUnread)) continue;
+      // The element can show what this controller published over what the server rendered.
+      const rendered = aria.served(element);
+      const source = rendered === undefined ? element.getAttribute(attribute) : rendered;
+      const authored = source === null ? null : parse(source);
+      if (authored === null) value.return(element);
+      else value.write(element, String(authored));
     }
-
-    const min = this.#finiteAttribute("aria-valuemin");
-    if (!this.#hasInput("min") && min !== null) this.minValue = min;
-    const max = this.#finiteAttribute("aria-valuemax");
-    if (!this.#hasInput("max") && max !== null) this.maxValue = max;
-    const value = this.#finiteAttribute("aria-valuenow");
-    if (!this.#hasInput("value") && value !== null) this.valueValue = value;
-  }
-
-  /** Whether the author supplied the namespaced Value instead of using its default. */
-  #hasInput(name: "orientation" | "min" | "max" | "value"): boolean {
-    return this.element.hasAttribute(`data-${this.identifier}-${name}-value`);
-  }
-
-  /** Strict finite-number parser for the one-time progressive-enhancement bridge. */
-  #finiteAttribute(name: string): number | null {
-    const raw = this.element.getAttribute(name);
-    if (raw === null || raw.trim() === "") return null;
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : null;
   }
 
   /** Returns attributes without overwriting values a consumer changed after render. */
   #returnAttributes(): void {
     this.#role.return(this.element);
     this.#tabindex.return(this.element);
-    this.#orientation.return(this.element);
-    this.#minimum.return(this.element);
-    this.#maximum.return(this.element);
-    this.#current.return(this.element);
+    for (const { aria, value } of this.#inputs) {
+      aria.return(this.element);
+      // An element off the page keeps what the user set, for when it comes back.
+      if (this.element.isConnected) value.return(this.element);
+    }
   }
 
   /** Current `min` declaration resolved against its numeric contract. */

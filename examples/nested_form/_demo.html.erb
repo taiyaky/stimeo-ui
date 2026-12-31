@@ -24,8 +24,9 @@
       <button type="button" class="demo-trigger"
               data-stimeo--nested-form-target="remove"><%= remove_label %></button>
     </fieldset>
-    <%# A persisted row: its _destroy flag makes Remove hide it instead of deleting it. %>
-    <fieldset class="nested-demo__row">
+    <%# A persisted row: its _destroy flag makes Remove hide it instead of deleting it. Its
+        id names the record, so a Turbo morph never renders another record into the row. %>
+    <fieldset id="nested-form-item-1" class="nested-demo__row">
       <input type="hidden" name="order[items_attributes][1][_destroy]" value="0"
              data-stimeo--nested-form-target="destroyFlag">
       <label class="nested-demo__field">

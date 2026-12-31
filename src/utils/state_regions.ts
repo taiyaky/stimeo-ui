@@ -1,5 +1,5 @@
-import { setAttributeIfChanged } from "./attribute_write";
-import { sharedRegistry } from "./shared_registry";
+import { AttributeLease } from "./attribute_lease";
+import type { LeaseHost } from "./element_morphs";
 
 /** What a consumer declares once about the regions one boolean state reveals. */
 export interface StateRegionsOptions {
@@ -10,34 +10,12 @@ export interface StateRegionsOptions {
    * state whose other side has nothing of its own to show.
    */
   readonly whenFalse?: () => readonly HTMLElement[];
-}
-
-/** One instance's hold on one region's `hidden`, in the stack every instance shares. */
-interface RegionHold {
-  /** The instance holding it; `null` for a hold read from a copy's record until it is taken. */
-  instance: object | null;
-  readonly record: string;
-  /** What the author wrote: the `hidden` it hands back with nothing beneath it. */
-  readonly authored: string | null;
-  /** Whether the visibility it wrote last hides the region. */
-  written: boolean;
-  /** Whether it hands back what the hold beneath it wrote last instead. */
-  linked: boolean;
-}
-
-/** What an instance's record on a region says. */
-interface RegionRecord {
-  readonly authored: string | null;
-  readonly written: boolean;
-  readonly linked: boolean;
-  /** The records of the other owners' holds beneath it, nearest first. */
-  readonly beneath: readonly string[];
-}
-
-/** The holds on each region and every instance's record name. */
-interface StateRegionsRegistry {
-  readonly stacks: WeakMap<HTMLElement, RegionHold[]>;
-  readonly names: Set<string>;
+  /** Moves focus just before this owner actually hides a visible region. */
+  readonly beforeHide?: (region: HTMLElement) => void;
+  /** Rechecks ownership when a release hides a region, with the releasing owner's alternative. */
+  readonly beforeRestore?: (region: HTMLElement, fallback?: (region: HTMLElement) => void) => void;
+  /** Stateless fallback when no live owner can supply the destination for a copied region. */
+  readonly restoredHide?: (region: HTMLElement) => void;
 }
 
 /**
@@ -67,8 +45,8 @@ interface StateRegionsRegistry {
  * none. A write that moves no `hidden` — the page moved the region first, or another
  * instance's hold lies above this one — changes only the record.
  *
- * **Every instance shares one stack of holds per region**, whatever its owner and whichever
- * file of the package constructed it (the stacks are one per page): the holds sit in the order
+ * **Every instance and every AttributeLease of `hidden` share one stack per region**,
+ * whichever file of the package constructed it. The holds sit in the order
  * their instances first wrote the region, each with the visibility it wrote last. The region's
  * visibility is the highest hold's that carries it, and the page's when none does. A write
  * moves `hidden` unless a hold above the writer carries the region's visibility, so the top
@@ -82,24 +60,30 @@ interface StateRegionsRegistry {
  *
  * **The stack travels with the region.** While the region carries anything but what the author
  * wrote under its top hold, or a hold lies on another hold or is covered by one, the region
- * carries that hold's owner's record `data-<owner>-hidden-region`: JSON of what the author
- * wrote (a string, or `null` for an absent attribute), whether the visibility written last
- * hides the region, `false` where the hold hands back the author's `hidden` rather than the
- * latest visibility of the hold beneath it, and the records of every hold beneath it, nearest
+ * carries that hold's owner's record `data-<owner>-hidden-region`: JSON of what the author wrote
+ * (a string, or `null` for an absent attribute), whether the visibility written last hides the
+ * region, a single-item array with the exact hidden value when nonempty, `false` where the hold
+ * hands back the author's `hidden` rather than the latest visibility of the hold beneath it,
+ * `true` where a morph displaced the hold, and the records of every hold beneath it, nearest
  * first; the last release of an owner removes it. A copy of the region — a page Turbo restores
- * from its cache — therefore carries the stack, read back under the record names of the
- * instances constructed so far and ordered by the records each hold lists beneath it, and an
- * instance that reflects, gives back or releases the copy takes the hold its owner's record
- * describes over in place. Complete records for distinct owners preserve their order across
- * a copy, including release without a new reflection. Records describe owners, not instances:
- * one owner holding the region more than once leaves only its topmost hold's record, which
- * the first of its instances to write or release on the copy takes. Its lower holds and
- * positions are absent; mutually listed owners cannot express their full live order. A hold
- * that showed the author's `hidden` alone carries no record and is taken by its first write
- * on the copy. Missing or unreadable records also leave their holds unknown, so copying the
- * DOM does not promise identical decisions for every live stack. A new stack with no readable
- * record takes the current value as the author's; a morph can remove records while existing
- * holds remain in memory until released.
+ * from its cache — therefore carries the stack, read back under the record names of the instances
+ * constructed so far and ordered by the records each hold lists beneath it, and an instance that
+ * reflects, gives back or releases the copy takes the hold its owner's record describes over in
+ * place. Complete records for distinct owners preserve their order across a copy, including
+ * release without a new reflection. Records describe owners, not instances: one owner holding the
+ * region more than once leaves only its topmost hold's record, which the first of its instances to
+ * write or release on the copy takes. Its lower holds and positions are absent; mutually listed
+ * owners cannot express their full live order. A hold with no other beside it that showed the
+ * author's `hidden` or was displaced carries no record and is taken by its first write on the
+ * copy. Missing or unreadable records also leave their holds unknown, so copying the DOM does not
+ * promise identical decisions for every live stack. A new stack with no readable record takes the
+ * current value as the author's. A Turbo morph replaces what the author wrote with the server's
+ * `hidden` on every hold and takes the records off the region, and the next write of a hold puts
+ * its own back. A region keeps its visibility when the server repeats its `hidden` declaration
+ * and the region retains an authored `id` or `data-value`. All present keys must match. The
+ * consumer reflects again after any other morph.
+ * Until its instance reflects again, a hold whose visibility the morph replaced is one no other
+ * release leads to, so an instance that ends without a release leaves the region to the server.
  *
  * @example
  * ```ts
@@ -108,7 +92,7 @@ interface StateRegionsRegistry {
  *     whenTrue: () => this.expandedLabelTargets,
  *     whenFalse: () => this.collapsedLabelTargets,
  *   },
- *   this.identifier,
+ *   this,
  * );
  *
  * #reflect(): void {
@@ -117,41 +101,39 @@ interface StateRegionsRegistry {
  * ```
  */
 export class StateRegions {
-  /** The holds on each region, bottom first, and the record names; one per page. */
-  static readonly #registry = sharedRegistry(
-    "stimeo-ui.state-regions.registry.v1",
-    (): StateRegionsRegistry => ({ stacks: new WeakMap(), names: new Set() }),
-  );
   readonly #whenTrue: () => readonly HTMLElement[];
   readonly #whenFalse: (() => readonly HTMLElement[]) | null;
-  readonly #record: string;
+  readonly #beforeHide: StateRegionsOptions["beforeHide"];
+  readonly #beforeRestore: StateRegionsOptions["beforeRestore"];
+  readonly #lease: AttributeLease<HTMLElement>;
 
   /**
    * @param options - The declared regions of each side.
-   * @param owner - Names the record on a region; the controller's identifier.
+   * @param host - The controller whose state they reveal; its identifier names the record.
    */
-  constructor(options: StateRegionsOptions, owner: string) {
+  constructor(options: StateRegionsOptions, host: LeaseHost) {
     this.#whenTrue = options.whenTrue;
     this.#whenFalse = options.whenFalse ?? null;
-    this.#record = `data-${owner}-hidden-region`;
-    StateRegions.#registry.names.add(this.#record);
+    this.#beforeHide = options.beforeHide;
+    this.#beforeRestore = options.beforeRestore ?? options.beforeHide;
+    this.#lease = new AttributeLease("hidden", host, {
+      region: true,
+      restoredHide: options.restoredHide,
+    });
   }
 
   /** Shows the regions inside `host` that belong to `isTrue` and hides the others. */
   reflect(host: Element, isTrue: boolean): void {
     const shown = this.#inside(host, this.#whenTrue());
-    if (!this.#whenFalse) {
-      for (const region of shown) this.#write(region, !isTrue);
-      return;
-    }
-    const hiddenSide = this.#inside(host, this.#whenFalse());
-    if (shown.length === 0 || hiddenSide.length === 0) {
+    const hiddenSide = this.#whenFalse && this.#inside(host, this.#whenFalse());
+    if (hiddenSide && (shown.length === 0 || hiddenSide.length === 0)) {
       for (const region of shown) this.#give(region);
       for (const region of hiddenSide) this.#give(region);
       return;
     }
-    for (const region of shown) this.#write(region, !isTrue);
-    for (const region of hiddenSide) this.#write(region, isTrue);
+    // A synchronous reflection from a focus handler replaces the rest of this pass.
+    for (const region of shown) if (!this.#write(region, !isTrue)) return;
+    for (const region of hiddenSide ?? []) if (!this.#write(region, isTrue)) return;
   }
 
   /**
@@ -161,146 +143,35 @@ export class StateRegions {
    */
   release(host: Element): void {
     for (const region of [host, ...host.querySelectorAll("*")]) {
-      if (!(region instanceof HTMLElement)) continue;
-      const stack = this.#held(region);
-      const hold = stack && this.#take(stack);
-      if (!stack || !hold) continue;
-      const owns = region.hidden === hold.written && !this.#covered(region, stack, hold);
-      const index = stack.indexOf(hold);
-      stack.splice(index, 1);
-      const above = stack[index];
-      if (above) above.linked &&= hold.linked;
-      if (owns) {
-        const below = hold.linked ? stack[index - 1] : undefined;
-        if (below) {
-          if (region.hidden !== below.written) region.hidden = below.written;
-        } else {
-          setAttributeIfChanged(region, "hidden", hold.authored);
-        }
-      }
-      this.#mark(region, stack);
-    }
-  }
-
-  /** Writes `hidden` where it moves, unless a hold above this one carries the region's. */
-  #write(region: HTMLElement, hidden: boolean): void {
-    const stack = this.#stack(region);
-    const hold = this.#take(stack) ?? this.#acquire(region, stack);
-    const shows = !this.#covered(region, stack, hold);
-    hold.written = hidden;
-    if (shows && region.hidden !== hidden) region.hidden = hidden;
-    this.#mark(region, stack);
-  }
-
-  /** Returns a region this instance hid; one it never hid keeps what it carries. */
-  #give(region: HTMLElement): void {
-    const stack = this.#held(region);
-    if (stack && this.#take(stack)?.written) this.#write(region, false);
-  }
-
-  /** The region's stack, while it has one or carries this owner's record. */
-  #held(region: HTMLElement): RegionHold[] | undefined {
-    return StateRegions.#registry.stacks.has(region) || region.hasAttribute(this.#record)
-      ? this.#stack(region)
-      : undefined;
-  }
-
-  /** The region's stack, read from its records the first time. */
-  #stack(region: HTMLElement): RegionHold[] {
-    const stacks = StateRegions.#registry.stacks;
-    const stack = stacks.get(region) ?? this.#seed(region);
-    stacks.set(region, stack);
-    return stack;
-  }
-
-  /** The holds a copy's records describe, each above every hold its record lists beneath. */
-  #seed(region: HTMLElement): RegionHold[] {
-    const found: (RegionRecord & { readonly record: string })[] = [];
-    for (const record of StateRegions.#registry.names) {
-      const read = this.#recorded(region, record);
-      if (read) found.push({ ...read, record });
-    }
-    const depth = ({ beneath }: (typeof found)[number]) =>
-      beneath.filter((name) => found.some((other) => other.record === name)).length;
-    return found
-      .sort((one, other) => depth(one) - depth(other))
-      .map(({ record, authored, written, linked }, index) => ({
-        instance: null,
-        record,
-        authored,
-        written,
-        linked: linked && index > 0,
-      }));
-  }
-
-  /** Its hold in `stack`, taking over one read from its record. */
-  #take(stack: RegionHold[]): RegionHold | undefined {
-    const hold =
-      stack.find((held) => held.instance === this) ??
-      stack.find((held) => held.instance === null && held.record === this.#record);
-    if (hold) hold.instance = this;
-    return hold;
-  }
-
-  /** Whether a hold above `hold` carries the region's visibility, then that hold's. */
-  #covered(region: HTMLElement, stack: readonly RegionHold[], hold: RegionHold): boolean {
-    return stack.slice(stack.indexOf(hold) + 1).some((above) => above.written === region.hidden);
-  }
-
-  /** A new hold on top, over the top hold while the region shows what it wrote. */
-  #acquire(region: HTMLElement, stack: RegionHold[]): RegionHold {
-    const top = stack.at(-1);
-    const over = top && region.hidden === top.written ? top : undefined;
-    const hold: RegionHold = {
-      instance: this,
-      record: this.#record,
-      authored: over ? over.authored : region.getAttribute("hidden"),
-      written: false,
-      linked: over !== undefined,
-    };
-    stack.push(hold);
-    return hold;
-  }
-
-  /** Leaves each owner's record of its topmost hold, or none where nothing needs one. */
-  #mark(region: HTMLElement, stack: readonly RegionHold[]): void {
-    const records = new Map<string, string | null>([[this.#record, null]]);
-    stack.forEach((hold, index) => {
-      const names = stack.slice(0, index).map((under) => under.record);
-      const beneath = [...new Set(names.reverse())].filter((name) => name !== hold.record);
-      const marker = hold.linked || beneath.length === 0 ? [] : [false];
-      records.set(
-        hold.record,
-        region.getAttribute("hidden") === hold.authored &&
-          beneath.length === 0 &&
-          index === stack.length - 1
-          ? null
-          : JSON.stringify([hold.authored, hold.written, ...marker, ...beneath]),
-      );
-    });
-    for (const [name, recorded] of records) {
-      setAttributeIfChanged(region, name, recorded);
+      if (region instanceof HTMLElement && !this.depart(region)) return;
     }
   }
 
   /**
-   * The author's `hidden`, the visibility written last, whether it hands back the visibility
-   * beneath it (`false` before the names when it does not) and the records beneath that the
-   * record `name` on `region` holds.
+   * Restores one region as {@link release} does, for one that is not declared any more. False says
+   * that a focus handler has superseded the release.
    */
-  #recorded(region: HTMLElement, name: string): RegionRecord | null {
-    try {
-      const parsed: unknown = JSON.parse(region.getAttribute(name) ?? "null");
-      if (!Array.isArray(parsed)) return null;
-      const [authored, written, ...rest] = parsed as unknown[];
-      if (authored !== null && typeof authored !== "string") return null;
-      const linked = rest[0] !== false;
-      const beneath = linked ? rest : rest.slice(1);
-      if (!beneath.every((under): under is string => typeof under === "string")) return null;
-      return typeof written === "boolean" ? { authored, written, linked, beneath } : null;
-    } catch {
-      return null;
-    }
+  depart(region: HTMLElement): boolean {
+    const restore = this.#beforeRestore;
+    const retreat = !region.hidden && restore ? () => restore(region) : undefined;
+    return this.#lease.release(region, retreat) !== "superseded";
+  }
+
+  /** Writes an uncovered request. False stops a pass superseded by a focus handler. */
+  #write(region: HTMLElement, hidden: boolean): boolean {
+    const hide = this.#beforeHide;
+    const restore = this.#beforeRestore;
+    return this.#lease.write(
+      region,
+      hidden ? (region.getAttribute("hidden") ?? "") : null,
+      hidden && hide ? () => hide(region) : undefined,
+      restore ? (fallback) => restore(region, fallback) : undefined,
+    );
+  }
+
+  /** Returns a region this instance hid; one it never hid keeps what it carries. */
+  #give(region: HTMLElement): void {
+    if (this.#lease.written(region) != null) this.#write(region, false);
   }
 
   /** The declared regions that sit within `host`, which may be the host itself. */

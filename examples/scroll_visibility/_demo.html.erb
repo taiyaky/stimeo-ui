@@ -3,8 +3,12 @@
     threshold, and toTop scrolls that source back to the top. Here the scroll source is the
     demo's own scroll box (root points at it), so the demo is self-contained and works even
     when the page itself does not scroll on the window. The look and transition are demo.css's.
-    Scroll inside the box and a "Back to top" button appears at the bottom-right. %>
+    Scroll inside the box and a "Back to top" button appears at the bottom-right.
+
+    The ids let a Turbo morph tell the button and its host from any other element, so a
+    refresh of the page leaves the shown button, and focus on it, alone. %>
 <div
+  id="scroll-visibility-demo"
   class="scroll-visibility-demo"
   data-controller="stimeo--scroll-visibility"
   data-stimeo--scroll-visibility-root-value="#scroll-visibility-demo-scroller"
@@ -22,6 +26,7 @@
     <% end %>
   </div>
   <button
+    id="scroll-visibility-demo-top"
     type="button"
     class="go-to-top"
     hidden

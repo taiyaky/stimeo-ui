@@ -2,8 +2,10 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CheckboxController } from "../src/controllers/checkbox_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { byId } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 /**
@@ -578,8 +580,9 @@ describe("CheckboxController runtime reconciliation", () => {
       repairs.push((event as CustomEvent).detail);
     });
 
-    parent().remove();
-    controller().parentTargetDisconnected();
+    const former = parent();
+    former.remove();
+    controller().parentTargetDisconnected(former);
     await flushMicrotasks();
 
     expect(root().getAttribute("data-state")).toBe("none");
@@ -829,6 +832,22 @@ describe("CheckboxController form reset reconciliation", () => {
     expect(root().getAttribute("data-state")).toBe("partial");
   });
 
+  it("reads a parent of its own again when a form resets it while its attribute is away", async () => {
+    await start();
+    for (const each of children()) each.remove();
+    const alone = parent();
+    alone.checked = true;
+    alone.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(root().getAttribute("data-state")).toBe("all");
+
+    gap.withoutAttribute(alone, "data-stimeo--checkbox-target", () => form().reset());
+    await tick();
+
+    expect(alone.checked).toBe(false);
+    expect(root().getAttribute("data-state")).toBe("none");
+  });
+
   it("does not reconcile when reset is cancelled", async () => {
     await start();
     selectAll();
@@ -899,4 +918,27 @@ describe("CheckboxController form reset reconciliation", () => {
       removed.mockRestore();
     }
   });
+});
+
+/** What CheckboxController writes, or reads, while the token of one of its targets is briefly away. */
+describe("CheckboxController with a target that is briefly not one", () => {
+  const checks = (checked: boolean) => () => {
+    const box = byId("one") as HTMLInputElement;
+    box.checked = checked;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "checkbox",
+      CheckboxController,
+      (part) => `
+    <input ${part("parent")} type="checkbox" aria-label="All">
+    <input ${part("child", "one")} type="checkbox" aria-label="One"
+           data-action="change->stimeo--checkbox#onChildChange">
+    <input ${part("child", "two")} type="checkbox" aria-label="Two">`,
+      "",
+      { parent: gap.mirrored(".indeterminate", checks(true), checks(false)) },
+    ),
+  ]);
 });

@@ -1,10 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AttributeLease } from "../../src/utils/attribute_lease";
 import { EscapeLayer } from "../../src/utils/escape_layer";
 import { FocusTrap, type FocusTrapOptions } from "../../src/utils/focus_trap";
+import { followMorphFocus } from "../../src/utils/morph_focus";
+import { dismissWithin } from "../../src/utils/retreat_focus";
 import { sharedRegistry } from "../../src/utils/shared_registry";
 import { keyEvent, press as pressKey, typeKey } from "../helpers/keyboard";
+import { leaseHost } from "../helpers/lease_host";
+import { recordListeners } from "../helpers/listeners";
 import { withinTimeLimit } from "../helpers/time_limit";
 import { flushMicrotasks } from "../helpers/timing";
+import { morphAttributes, morphContent } from "../helpers/turbo_morph";
 
 /**
  * Unit tests for the {@link FocusTrap} primitive: the shared modal lifecycle
@@ -44,6 +50,30 @@ describe("FocusTrap", () => {
   };
   const byId = (id: string) => document.getElementById(id) as HTMLElement;
 
+  it.each([
+    ["comes back to the element", "", "last"],
+    ["goes where activation sends it once the element takes none", "disabled", "first"],
+  ])(
+    "has a focus inside that a morph took decided as it looks at it: it %s",
+    async (_, own, at) => {
+      followMorphFocus();
+      const t = trap();
+      t.activate();
+      byId("last").focus();
+      const rendered = document.createElement("body");
+      const box = container.outerHTML.replace('id="last"', `id="last" ${own}`);
+      rendered.innerHTML = `<section inert>${box}</section>`;
+
+      morphContent(document.body, rendered);
+      await Promise.resolve();
+      expect(document.activeElement).toBe(document.body);
+      container.closest("section")?.removeAttribute("inert");
+      t.refreshContainer();
+
+      expect(document.activeElement).toBe(byId(at));
+    },
+  );
+
   it("locks body scroll and isolates background siblings on activate", () => {
     const t = trap();
     t.activate();
@@ -53,8 +83,75 @@ describe("FocusTrap", () => {
     expect(byId("opener").inert).toBe(true);
   });
 
+  it("keeps only the top isolating trap's sibling backdrop outside the background", () => {
+    const backdrop = byId("background");
+    trap({ backdrop: () => backdrop }).activate();
+    expect(backdrop.inert).toBe(false);
+    expect(byId("opener").inert).toBe(true);
+
+    const above = trap();
+    above.activate();
+    expect(backdrop.inert).toBe(true);
+    above.deactivate();
+    expect(backdrop.inert).toBe(false);
+  });
+
   it("moves focus to the first focusable element on activate", () => {
     trap().activate();
+    expect(document.activeElement).toBe(byId("first"));
+  });
+
+  it("redirects a backdrop press only for the visible, topmost isolating trap", () => {
+    const backdrop = byId("background");
+    byId("opener").focus();
+    const modal = trap({ backdrop: () => backdrop });
+    modal.activate();
+    const inner = document.createElement("div");
+    container.append(inner);
+    const soft = new FocusTrap(() => inner, { isolate: false, autoFocus: false });
+    traps.push(soft);
+    soft.activate();
+    const press = () =>
+      backdrop.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    expect(press()).toBe(true);
+    expect(document.activeElement).toBe(byId("first"));
+    inner.hidden = true;
+    expect(press()).toBe(false);
+    expect(document.activeElement).toBe(container);
+    modal.deactivate();
+    expect(container.hasAttribute("tabindex")).toBe(false);
+    expect(press()).toBe(true);
+  });
+
+  it("releases document press listeners after each activation", () => {
+    const listeners = recordListeners();
+    try {
+      const modal = trap();
+      for (let i = 0; i < 2; i++) {
+        modal.activate();
+        expect(listeners.live(document, "pointerdown").length).toBeGreaterThan(0);
+        modal.deactivate();
+        expect(listeners.live(document, "pointerdown")).toHaveLength(0);
+      }
+    } finally {
+      listeners.restore();
+    }
+  });
+
+  it("keeps the default action inside a modal and leaves a consumed press alone", () => {
+    trap().activate();
+    const consumed = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+    consumed.preventDefault();
+    document.body.dispatchEvent(consumed);
+    expect(document.activeElement).toBe(byId("first"));
+    const inside = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+    expect(byId("last").dispatchEvent(inside)).toBe(true);
+    expect(container.getAttribute("tabindex")).toBe("-1");
     expect(document.activeElement).toBe(byId("first"));
   });
 
@@ -274,7 +371,7 @@ describe("FocusTrap", () => {
     const t = trap({ onEscape: () => escapes++ });
     t.activate();
     const above = new EscapeLayer();
-    above.activate(document, { onDismiss: () => aboveDismissed++ });
+    above.activate(document, { onDismiss: () => aboveDismissed++, regions: () => [] });
 
     // Escape belongs to the newer layer: the shared resolver consumes the press
     // and dismisses it, never the trap below …
@@ -549,7 +646,7 @@ describe("FocusTrap", () => {
       const t = soft({ onEscape: () => escapes.push("trap") });
       t.activate();
       const upper = new EscapeLayer();
-      upper.activate(document, { onDismiss: () => escapes.push("upper") });
+      upper.activate(document, { onDismiss: () => escapes.push("upper"), regions: () => [] });
 
       isolate = true;
       t.refreshIsolation();
@@ -629,6 +726,115 @@ describe("FocusTrap", () => {
     });
   });
 
+  describe("a place that is away", () => {
+    /** Puts the container in a new element, which starts hidden. */
+    const conceal = () => {
+      const place = document.createElement("section");
+      place.hidden = true;
+      container.before(place);
+      place.append(container);
+      return place;
+    };
+
+    it("applies nothing there and closes the controller instead", () => {
+      const onDismiss = vi.fn();
+      const place = conceal();
+      const t = trap({ onDismiss });
+      byId("opener").focus();
+      t.activate();
+      expect(t.active).toBe(false);
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      expect(document.body.style.overflow).toBe("");
+      expect(byId("background").inert).toBe(false);
+      expect(document.activeElement).toBe(byId("opener"));
+
+      place.hidden = false;
+      t.activate();
+      expect(t.active).toBe(true);
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+    });
+
+    it("stays off without a controller to close", () => {
+      conceal();
+      const t = trap();
+      t.activate();
+      expect(t.active).toBe(false);
+      expect(document.body.style.overflow).toBe("");
+    });
+
+    it("counts the container's own hidden: a trap has no part in hiding it", () => {
+      container.hidden = true;
+      const t = trap();
+      t.activate();
+      expect(t.active).toBe(false);
+    });
+
+    it("releases the trap of a controller that is closing already", () => {
+      byId("opener").focus();
+      const onDismiss = vi.fn();
+      const t = trap({ onDismiss });
+      t.activate();
+      const place = conceal();
+      place.hidden = false;
+      const reach = vi.spyOn(byId("opener"), "focus");
+
+      dismissWithin([place]);
+
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      expect(t.active).toBe(false);
+      expect(reach).toHaveBeenCalledTimes(1);
+      expect(document.body.style.overflow).toBe("");
+      expect(byId("background").inert).toBe(false);
+    });
+
+    it.each<[string, (t: FocusTrap) => void]>([
+      ["keeps the trap", () => {}],
+      [
+        "opens it anew",
+        (t) => {
+          t.deactivate();
+          t.activate();
+        },
+      ],
+    ])("holds a container the controller shows elsewhere meanwhile: %s", (_, reopen) => {
+      const elsewhere = document.createElement("div");
+      elsewhere.innerHTML = "<button>Next</button>";
+      document.body.append(elsewhere);
+      const t: FocusTrap = trap({
+        onDismiss: () => {
+          container = elsewhere;
+          reopen(t);
+        },
+      });
+      t.activate();
+      const place = conceal();
+      place.hidden = false;
+
+      dismissWithin([place]);
+
+      expect(t.active).toBe(true);
+      expect(document.body.style.overflow).toBe("hidden");
+      expect(byId("background").inert).toBe(true);
+    });
+
+    it("releases an active trap whose new container is in such a place", () => {
+      const first = container;
+      const t = trap();
+      t.activate();
+      container = document.createElement("div");
+      container.innerHTML = "<button>Next</button>";
+      first.after(container);
+      t.refreshContainer();
+      expect(t.active).toBe(true);
+
+      conceal();
+      t.refreshContainer();
+      expect(t.active).toBe(false);
+      expect(document.body.style.overflow).toBe("");
+      expect(byId("background").inert).toBe(false);
+    });
+  });
+
   /**
    * The container getter starts returning another element while the trap is active: a
    * replaced target. The trap moves onto it where it stands among the traps.
@@ -694,6 +900,21 @@ describe("FocusTrap", () => {
       t.refreshContainer();
 
       expect(inertAt("next")).toBe(false);
+      expect(document.activeElement).toBe(byId("next-first"));
+    });
+
+    it("releases the `inert` a new container cloned from the background carries", () => {
+      const t = trap();
+      t.activate();
+      const clone = byId("s2").cloneNode(true) as HTMLElement;
+      expect(clone.inert).toBe(true);
+      byId("s2").replaceWith(clone);
+
+      container = byId("next");
+      t.refreshContainer();
+
+      expect(inertAt("next")).toBe(false);
+      expect(inertAt("s1")).toBe(true);
       expect(document.activeElement).toBe(byId("next-first"));
     });
 
@@ -2030,6 +2251,59 @@ describe("FocusTrap", () => {
       typeKey(document.activeElement ?? document.body, event);
     };
 
+    it("keeps the isolating trap's backdrop clickable under a nested non-isolating trap", () => {
+      make(region1, { backdrop: () => byId("s1-text") }).activate();
+      make(byId("nested"), { isolate: false }).activate();
+
+      expect(document.activeElement).toBe(byId("n-a"));
+      expect(inertAt("s1-text")).toBe(false);
+      expect(inertAt("header")).toBe(true);
+      expect(inertAt("s2")).toBe(true);
+    });
+
+    it.each(["container", "ancestor"])(
+      "keeps the backdrop beside the %s clickable when a later trap opens another branch",
+      (level) => {
+        const backdrop = byId("s1-text");
+        if (level === "container") byId("s1").append(byId("s2"));
+        else byId("s1").before(backdrop);
+        make(region1, { backdrop: () => backdrop }).activate();
+        expect(inertAt("s1-text")).toBe(false);
+        expect(inertAt("region2")).toBe(true);
+
+        const above = make(region2, { isolate: false });
+        above.activate();
+        expect(inertAt("s1-text")).toBe(false);
+        expect(inertAt("region2")).toBe(false);
+        expect(inertAt("s2-text")).toBe(true);
+        expect(inertAt("header")).toBe(true);
+
+        above.deactivate();
+        expect(inertAt("s1-text")).toBe(false);
+        expect(inertAt("region2")).toBe(true);
+      },
+    );
+
+    it("exempts the backdrop beside an ancestor without exposing other siblings", () => {
+      byId("s1").before(byId("s1-text"));
+      make(byId("nested"), { backdrop: () => byId("s1-text") }).activate();
+
+      expect(inertAt("s1-text")).toBe(false);
+      expect(inertAt("header")).toBe(true);
+      expect(inertAt("s2")).toBe(true);
+      expect(inertAt("r1-a")).toBe(true);
+    });
+
+    it("keeps a buried backdrop isolated even when a later trap needs its branch", () => {
+      make(region1, { backdrop: () => byId("s2-text") }).activate();
+      expect(inertAt("s2")).toBe(true);
+      expect(inertAt("s2-text")).toBe(true);
+
+      make(region2, { isolate: false }).activate();
+      expect(inertAt("region2")).toBe(false);
+      expect(inertAt("s2-text")).toBe(true);
+    });
+
     it("keeps the container of a trap opened over a sibling trap out of the background", () => {
       make(region1).activate();
       expect(inertAt("region2")).toBe(true);
@@ -2197,6 +2471,29 @@ describe("FocusTrap", () => {
       expect(document.activeElement).toBe(byId("h"));
     });
 
+    it("isolates an unreadable backdrop while another trap activates and deactivates", () => {
+      const backdrop = byId("s1-text");
+      let readable = true;
+      const lower = make(region1, {
+        backdrop: () => {
+          if (!readable) throw new Error("target unavailable");
+          return backdrop;
+        },
+      });
+      lower.activate();
+      expect(backdrop.inert).toBe(false);
+      readable = false;
+      const upper = make(region2, { isolate: false });
+      upper.activate();
+      expect(backdrop.inert).toBe(true);
+      expect(inertAt("region2")).toBe(false);
+      upper.deactivate();
+      expect(inertAt("region2")).toBe(true);
+      readable = true;
+      lower.refreshContainer();
+      expect(backdrop.inert).toBe(false);
+    });
+
     /** A trap on `region2` whose container getter starts throwing once `readable` is off. */
     const brokenTrap = (options: FocusTrapOptions) => {
       const state = { readable: true };
@@ -2235,6 +2532,185 @@ describe("FocusTrap", () => {
       expect(inertAt("header")).toBe(false);
       expect(inertAt("region1")).toBe(false);
       expect(inertAt("region2")).toBe(true);
+    });
+  });
+
+  describe("the background beside another owner's inert", () => {
+    const MARK = "data-stimeo-focus-trap-inert";
+    const lease = () => new AttributeLease<HTMLElement>("inert", leaseHost("stimeo--other"));
+
+    it("leaves an element inert that another owner still holds when the trap releases it", () => {
+      const other = lease();
+      const t = trap();
+      t.activate();
+      other.write(byId("background"), "");
+
+      t.deactivate();
+
+      expect(byId("background").hasAttribute(MARK)).toBe(false);
+      expect(byId("background").hasAttribute("inert")).toBe(true);
+      expect(byId("opener").hasAttribute("inert")).toBe(false);
+
+      other.returnAll();
+      expect(byId("background").hasAttribute("inert")).toBe(false);
+    });
+
+    it("takes an element another owner made inert as background, and keeps it inert past that owner", () => {
+      const other = lease();
+      other.write(byId("background"), "");
+      const t = trap();
+      t.activate();
+      expect(byId("background").hasAttribute(MARK)).toBe(true);
+
+      other.returnAll();
+      expect(byId("background").hasAttribute("inert")).toBe(true);
+
+      t.deactivate();
+      expect(byId("background").hasAttribute("inert")).toBe(false);
+      expect(byId("background").hasAttribute(MARK)).toBe(false);
+    });
+
+    it("gives the author's own inert value back once both owners have let go, in either order", () => {
+      for (const trapFirst of [true, false]) {
+        const other = lease();
+        const t = trap();
+        t.activate();
+        other.write(byId("background"), "");
+        if (trapFirst) t.deactivate();
+        other.returnAll();
+        if (!trapFirst) t.deactivate();
+
+        expect(byId("background").getAttributeNames()).toEqual(["id"]);
+      }
+    });
+
+    it("keeps tracking an element whose author's inert another owner had lifted when the trap took it", () => {
+      byId("background").setAttribute("inert", "");
+      const other = lease();
+      other.write(byId("background"), null);
+      const t = trap();
+      t.activate();
+      expect(byId("background").hasAttribute("inert")).toBe(true);
+
+      t.refreshContainer();
+      expect(byId("background").hasAttribute(MARK)).toBe(true);
+      expect(byId("background").hasAttribute("inert")).toBe(true);
+
+      t.deactivate();
+      expect(byId("background").hasAttribute("inert")).toBe(false);
+      other.returnAll();
+      expect(byId("background").getAttributeNames().sort()).toEqual(["id", "inert"]);
+    });
+
+    it("takes an element back whose records another owner wrote again after a morph, and leaves no inert behind", async () => {
+      const other = lease();
+      const t = trap();
+      t.activate();
+      const background = byId("background");
+      other.write(background, "");
+      // The morph keeps only what the server sent; the other owner then covers the element again.
+      for (const name of background.getAttributeNames()) {
+        if (name !== "id") background.removeAttribute(name);
+      }
+      other.write(background, "");
+      document.documentElement.dispatchEvent(new CustomEvent("turbo:morph", { bubbles: true }));
+      await Promise.resolve();
+      expect(background.hasAttribute(MARK)).toBe(true);
+
+      other.returnAll();
+      expect(background.hasAttribute("inert")).toBe(true);
+      t.deactivate();
+      expect(background.getAttributeNames()).toEqual(["id"]);
+    });
+
+    it.each([
+      ["the trap", "the trap"],
+      ["the trap", "the other owner"],
+      ["the other owner", "the trap"],
+      ["the other owner", "the other owner"],
+    ])(
+      "keeps an element %s held first inert until both let go after a morph the traps repair first, %s letting go first",
+      async (heldFirst, releasedFirst) => {
+        const other = lease();
+        const t = trap();
+        const background = byId("background");
+        if (heldFirst === "the other owner") other.write(background, "");
+        t.activate();
+        if (heldFirst === "the trap") other.write(background, "");
+        // The morph keeps only what the server sent; the traps repair before the other owner does.
+        for (const name of background.getAttributeNames()) {
+          if (name !== "id") background.removeAttribute(name);
+        }
+        document.documentElement.dispatchEvent(new CustomEvent("turbo:morph", { bubbles: true }));
+        await Promise.resolve();
+        other.write(background, "");
+
+        if (releasedFirst === "the trap") t.deactivate();
+        else other.returnAll();
+        expect(background.hasAttribute("inert")).toBe(true);
+
+        if (releasedFirst === "the trap") other.returnAll();
+        else t.deactivate();
+        expect(background.getAttributeNames()).toEqual(["id"]);
+      },
+    );
+
+    it("keeps the background inert past an owner that took it for the first time between a morph and the traps' repair", async () => {
+      const other = lease();
+      const t = trap();
+      t.activate();
+      const background = byId("background");
+      morphAttributes(background);
+      other.write(background, "");
+      await Promise.resolve();
+
+      other.returnAll();
+      expect(background.hasAttribute("inert")).toBe(true);
+      expect(background.hasAttribute(MARK)).toBe(true);
+
+      t.deactivate();
+      expect(background.getAttributeNames()).toEqual(["id"]);
+    });
+
+    it("keeps an element inert whose author's inert the server stopped sending, when its other owner repairs a later morph first", async () => {
+      const background = byId("background");
+      background.setAttribute("inert", "");
+      const other = lease();
+      other.write(background, "");
+      const t = trap();
+      t.activate();
+      const morph = async (repairsFirst: boolean) => {
+        for (const name of background.getAttributeNames()) {
+          if (name !== "id") background.removeAttribute(name);
+        }
+        if (repairsFirst) other.write(background, "");
+        document.documentElement.dispatchEvent(new CustomEvent("turbo:morph", { bubbles: true }));
+        await Promise.resolve();
+        if (!repairsFirst) other.write(background, "");
+      };
+
+      await morph(false);
+      expect(background.hasAttribute(MARK)).toBe(true);
+      await morph(true);
+      expect(background.hasAttribute("inert")).toBe(true);
+      expect(background.hasAttribute(MARK)).toBe(true);
+
+      t.deactivate();
+      other.returnAll();
+      expect(background.getAttributeNames()).toEqual(["id"]);
+    });
+
+    it("leaves out an element its author made inert, also while another owner holds it", () => {
+      byId("background").setAttribute("inert", "");
+      const other = lease();
+      other.write(byId("background"), "");
+      const t = trap();
+      t.activate();
+      expect(byId("background").hasAttribute(MARK)).toBe(false);
+
+      t.deactivate();
+      other.returnAll();
+      expect(byId("background").getAttribute("inert")).toBe("");
     });
   });
 
@@ -2538,35 +3014,6 @@ describe("FocusTrap", () => {
       expect(() => close(upper, "b")).not.toThrow();
       expect(upper.active).toBe(false);
       expect(lower.active).toBe(true);
-    });
-
-    it("keeps a lower trap active when its shared entry has no return-target provider", () => {
-      byId("x").focus();
-      const lower = layer("a", { lockScroll: true });
-      lower.activate();
-      byId("y").focus();
-      const upper = layer("b");
-      upper.activate();
-      const panel = byId("a");
-      panel.remove();
-      lower.refreshContainer();
-      const registry = sharedRegistry(
-        "stimeo-ui.focus-trap.registry.v3",
-        () => new WeakMap<Document, { stack: { returnTargets?: () => Iterable<HTMLElement> }[] }>(),
-      );
-      const entry = registry.get(document)?.stack[0];
-      if (!entry) throw new Error("Missing lower trap");
-      delete entry.returnTargets;
-
-      close(upper, "b");
-      expect(lower.active).toBe(true);
-      expect(document.body.style.overflow).toBe("hidden");
-      document.body.append(panel);
-      lower.refreshContainer();
-      expect(focused()).toBe("a1");
-      close(lower, "a");
-      expect(focused()).toBe("x");
-      expect(document.body.style.overflow).toBe("");
     });
 
     it("sends focus into the trap below when the upper trap's opener left with a replaced container, and to the first opener after it", () => {
@@ -3358,7 +3805,13 @@ describe("FocusTrap", () => {
  */
 describe("FocusTrap and the Turbo cache", () => {
   const INERT_MARK = "data-stimeo-focus-trap-inert";
+  const INERT_RECORD = "data-stimeo-focus-trap-inert-lease";
   const OVERFLOW_MARK = "data-stimeo-focus-trap-overflow";
+  /** Takes the traps' records off an element, as a morph to markup without them does. */
+  const dropRecords = (element: HTMLElement): void => {
+    element.removeAttribute(INERT_MARK);
+    element.removeAttribute(INERT_RECORD);
+  };
   const LOAN_MARK = "data-stimeo-focus-trap-tabindex-loan";
   let traps: FocusTrap[];
 
@@ -3464,6 +3917,21 @@ describe("FocusTrap and the Turbo cache", () => {
     expect(restored.hasAttribute(OVERFLOW_MARK)).toBe(false);
   });
 
+  it("releases the inert and the scroll lock a restored copy carries when a trap that takes neither activates", () => {
+    const left = trapOn("box");
+    left.activate();
+    const restored = restore();
+    left.deactivate({ restoreFocus: false });
+    const next = trapOn("box", { isolate: false, lockScroll: false });
+
+    next.activate();
+
+    expect(document.querySelectorAll("[inert]")).toHaveLength(0);
+    expect(document.querySelectorAll(`[${INERT_MARK}], [${INERT_RECORD}]`)).toHaveLength(0);
+    expect(restored.style.overflow).toBe("scroll");
+    expect(restored.hasAttribute(OVERFLOW_MARK)).toBe(false);
+  });
+
   it.each(["light", "open shadow", "nested open shadow"])(
     "releases copied inert marks in %s while retaining active and authored inert",
     (location) => {
@@ -3478,9 +3946,11 @@ describe("FocusTrap and the Turbo cache", () => {
       }
       const active = trapOn("box");
       active.activate();
+      // What a copy of a background element carries: the `inert`, the mark and the lease's record.
       const copied = document.createElement("p");
       copied.inert = true;
       copied.setAttribute(INERT_MARK, "");
+      copied.setAttribute(INERT_RECORD, '[null,""]');
       const authored = document.createElement("p");
       authored.inert = true;
       scope.append(copied, authored);
@@ -3489,8 +3959,7 @@ describe("FocusTrap and the Turbo cache", () => {
 
       trapOn("other").connect();
 
-      expect(copied.inert).toBe(false);
-      expect(copied.hasAttribute(INERT_MARK)).toBe(false);
+      expect(copied.getAttributeNames()).toEqual([]);
       expect(authored.inert).toBe(true);
       expect(authored.hasAttribute(INERT_MARK)).toBe(false);
       expect(byId("background").inert).toBe(true);
@@ -3526,7 +3995,7 @@ describe("FocusTrap and the Turbo cache", () => {
     // Turbo's morph keeps only the attributes the server sent: the mark goes with the inert.
     for (const id of ["background", "other"]) {
       byId(id).removeAttribute("inert");
-      byId(id).removeAttribute(INERT_MARK);
+      dropRecords(byId(id));
     }
 
     trapOn("other", { autoFocus: false }).activate();
@@ -3546,16 +4015,14 @@ describe("FocusTrap and the Turbo cache", () => {
     (path) => {
       const earlier = trapOn("box", { autoFocus: false });
       earlier.activate();
-      // The server's markup makes the element inert, so the morph keeps `inert` and drops the mark.
-      byId("background").removeAttribute(INERT_MARK);
-      if (path !== "released alone") {
-        trapOn("other", { autoFocus: false }).activate();
-        expect(byId("background").hasAttribute(INERT_MARK)).toBe(false);
-      }
+      // The server's markup makes the element inert, so the morph keeps `inert` and drops the records.
+      morphAttributes(byId("background"), { inert: "" });
+      expect(byId("background").getAttributeNames().sort()).toEqual(["id", "inert"]);
+      if (path !== "released alone") trapOn("other", { autoFocus: false }).activate();
 
       for (const activeTrap of [...traps].reverse()) activeTrap.deactivate({ restoreFocus: false });
 
-      expect(byId("background").inert).toBe(true);
+      expect(byId("background").getAttributeNames().sort()).toEqual(["id", "inert"]);
       expect([byId("box").inert, byId("other").inert]).toEqual([false, false]);
     },
   );
@@ -3565,7 +4032,7 @@ describe("FocusTrap and the Turbo cache", () => {
     const morphAway = (overflow = "auto"): void => {
       for (const id of ["background", "other"]) {
         byId(id).removeAttribute("inert");
-        byId(id).removeAttribute(INERT_MARK);
+        dropRecords(byId(id));
       }
       document.body.setAttribute("style", `overflow: ${overflow}`);
       document.body.removeAttribute(OVERFLOW_MARK);
@@ -3574,6 +4041,20 @@ describe("FocusTrap and the Turbo cache", () => {
       target.dispatchEvent(new CustomEvent("turbo:morph", { bubbles: true }));
       await Promise.resolve();
     };
+
+    it("keeps a trap out of registries whose morph handler isolates its backdrop", async () => {
+      const incompatible = sharedRegistry(
+        "stimeo-ui.focus-trap.registry.v3",
+        () => new WeakMap<Document, { stack: unknown[] }>(),
+      );
+      trapOn("box", { backdrop: () => byId("background") }).activate();
+      morphAway();
+      await morphed();
+
+      expect(incompatible.get(document)?.stack ?? []).toHaveLength(0);
+      expect(byId("background").inert).toBe(false);
+      expect(byId("other").inert).toBe(true);
+    });
 
     it.each([
       ["turbo:morph", () => document.documentElement],
@@ -3607,7 +4088,7 @@ describe("FocusTrap and the Turbo cache", () => {
       later.activate();
       morphAway();
       byId("box").removeAttribute("inert");
-      byId("box").removeAttribute(INERT_MARK);
+      dropRecords(byId("box"));
 
       await morphed();
 
@@ -3621,18 +4102,33 @@ describe("FocusTrap and the Turbo cache", () => {
       expect(document.body.style.overflow).toBe("auto");
     });
 
-    it("leaves an inert the server sends with the morph untracked, so the release leaves it too", async () => {
+    it("leaves an inert the server sends with the morph in place past the release", async () => {
       const t = trapOn("box", { autoFocus: false });
       t.activate();
-      // The server's markup makes the element inert: the morph keeps it and drops the mark.
-      byId("background").removeAttribute(INERT_MARK);
+      // The server's markup makes the element inert: the morph keeps it and drops the records.
+      morphAttributes(byId("background"), { inert: "" });
 
       await morphed();
 
       expect(byId("background").inert).toBe(true);
-      expect(byId("background").hasAttribute(INERT_MARK)).toBe(false);
       t.deactivate({ restoreFocus: false });
+      expect(byId("background").getAttributeNames().sort()).toEqual(["id", "inert"]);
+    });
+
+    it("takes an element as background again once a later morph drops the inert the server had sent", async () => {
+      const t = trapOn("box", { autoFocus: false });
+      t.activate();
+      // The first morph renders the element with the server's own `inert`, the second without.
+      morphAttributes(byId("background"), { inert: "" });
+      await morphed();
+      morphAttributes(byId("background"));
+      await morphed();
+
       expect(byId("background").inert).toBe(true);
+      expect(byId("background").hasAttribute(INERT_MARK)).toBe(true);
+
+      t.deactivate({ restoreFocus: false });
+      expect(byId("background").getAttributeNames()).toEqual(["id"]);
     });
 
     it("leaves the page alone on a morph once no trap is active", async () => {

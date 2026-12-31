@@ -6,9 +6,18 @@ import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
+/** Where the lease of the element's `aria-busy` records the author's value. */
+const BUSY_RECORD = "data-stimeo--optimistic-aria-busy-lease";
+
+/** Where the lease of a face's `hidden` records it. */
+const HIDDEN_RECORD = "data-stimeo--optimistic-hidden-lease";
+
+/** The record of the `data-optimistic` a page was copied with. */
+const PENDING_RECORD = `data-stimeo--optimistic-data-optimistic-lease='[null,"true"]'`;
+
 /**
  * Behavioral tests for {@link OptimisticController}: the submit-start
- * optimistic toggle (marker-tracked), commit on success, exact rollback on
+ * optimistic toggle (recorded per face), commit on success, exact rollback on
  * failure, authored-state respect, cache-restore revert, and teardown.
  */
 describe("OptimisticController", () => {
@@ -110,25 +119,25 @@ describe("OptimisticController", () => {
   });
 
   it("reverts a cache snapshot taken mid-submit on connect", async () => {
-    // The snapshot carries the records the mid-submit writes left behind: the
-    // authored `hidden` of each toggled face and the authored `aria-busy`.
+    // The snapshot carries the records the mid-submit writes left behind, the authored
+    // `hidden` of each toggled face, and the `aria-busy` Turbo marked the form with.
     await mount(`
       <main>
         <form data-controller="stimeo--optimistic" data-optimistic="true" aria-busy="true"
-              data-optimistic-busy="absent" action="/likes" method="post">
-          <span id="off" hidden data-optimistic-toggled="absent"
+              ${PENDING_RECORD}
+              action="/likes" method="post">
+          <span id="off" hidden data-stimeo--optimistic-hidden-lease='[null,""]'
                 data-stimeo--optimistic-target="hide">♡</span>
-          <span id="on" data-optimistic-toggled="value:"
+          <span id="on" data-stimeo--optimistic-hidden-lease='["",null]'
                 data-stimeo--optimistic-target="show">♥</span>
           <button type="submit">Like</button>
         </form>
       </main>`);
     expect(form().hasAttribute("data-optimistic")).toBe(false);
     expect(form().hasAttribute("aria-busy")).toBe(false);
-    expect(form().hasAttribute("data-optimistic-busy")).toBe(false);
     expect(off().hidden).toBe(false);
     expect(on().hidden).toBe(true);
-    expect(document.querySelectorAll("[data-optimistic-toggled]")).toHaveLength(0);
+    expect(document.querySelectorAll(`[${HIDDEN_RECORD}]`)).toHaveLength(0);
   });
 
   it("stops reacting after disconnect", async () => {
@@ -147,8 +156,7 @@ describe("OptimisticController", () => {
   // --- Speech order -----------------------------------------------------------
 
   it("flips the announced face with the optimistic toggle and restores it on rollback", async () => {
-    // The button is named by its VISIBLE face (no aria-label), so the optimistic
-    // `hidden` flip is exactly what a screen reader hears.
+    // With no aria-label, the visible text gives the button its name in the virtual reader.
     await mount(`
       <main>
         <form data-controller="stimeo--optimistic" action="/likes" method="post">
@@ -160,17 +168,14 @@ describe("OptimisticController", () => {
       </main>`);
     const container = document.querySelector("main") as HTMLElement;
     const idle = await captureSpeech({ container, steps: 2 });
-    // Freeze the whole ordered array: only the authored (visible) face names the
-    // button — the hidden face is out of the accessibility tree.
     expect(idle).toEqual(["main", "form", "button, Like"]);
 
-    // Optimistic state: the faces flip, so the announced name flips with them
-    // (`aria-busy` is set on the form; the virtual reader does not voice it).
+    // The virtual reader reports the form as busy and the button by its updated name.
     submitStart();
     const optimistic = await captureSpeech({ container, steps: 2 });
-    expect(optimistic).toEqual(["main", "form", "button, Liked"]);
+    expect(optimistic).toEqual(["main", "form, busy", "button, Liked"]);
 
-    // Rollback restores exactly the authored faces — and the idle announcement.
+    // Rolling back restores the initial sequence.
     submitEnd(false);
     const rolledBack = await captureSpeech({ container, steps: 2 });
     expect(rolledBack).toEqual(idle);
@@ -224,7 +229,7 @@ describe("OptimisticController", () => {
       expect(seen).toEqual([]);
       expect(wrap().getAttribute("data-optimistic")).toBe("true");
       expect(on().hidden).toBe(false);
-      expect(on().hasAttribute("data-optimistic-toggled")).toBe(true);
+      expect(on().hasAttribute(HIDDEN_RECORD)).toBe(true);
     });
 
     it.each([undefined, null])(
@@ -237,7 +242,7 @@ describe("OptimisticController", () => {
         expect(seen).toEqual([]);
         expect(wrap().getAttribute("data-optimistic")).toBe("true");
         expect(wrap().getAttribute("aria-busy")).toBe("true");
-        expect(on().hasAttribute("data-optimistic-toggled")).toBe(true);
+        expect(on().hasAttribute(HIDDEN_RECORD)).toBe(true);
 
         endOf(like(), submission, false);
         expect(seen).toEqual(["rollback"]);
@@ -541,7 +546,7 @@ describe("OptimisticController", () => {
       expect(form().getAttribute("data-optimistic")).toBe("true");
       expect(form().getAttribute("aria-busy")).toBe("true");
       expect(on().hidden).toBe(false);
-      expect(on().hasAttribute("data-optimistic-toggled")).toBe(true);
+      expect(on().hasAttribute(HIDDEN_RECORD)).toBe(true);
 
       submitEnd(true);
       expect(events).toEqual(["commit"]);
@@ -569,10 +574,11 @@ describe("OptimisticController", () => {
       await mount(`
         <main>
           <form data-controller="stimeo--optimistic" data-optimistic="true" aria-busy="true"
-                data-optimistic-busy="absent" action="/likes" method="post">
-            <span id="on" data-optimistic-toggled="value:"
+              ${PENDING_RECORD}
+                action="/likes" method="post">
+            <span id="on" data-stimeo--optimistic-hidden-lease='["",null]'
                   data-stimeo--optimistic-target="show">♥</span>
-            <span id="off" hidden data-optimistic-toggled="absent"
+            <span id="off" hidden data-stimeo--optimistic-hidden-lease='[null,""]'
                   data-stimeo--optimistic-target="hide">♡</span>
           </form>
         </main>`);
@@ -596,7 +602,7 @@ describe("OptimisticController", () => {
       submitStart();
       submitEnd(false);
       expect(both.hasAttribute("hidden")).toBe(true);
-      expect(both.hasAttribute("data-optimistic-toggled")).toBe(false);
+      expect(both.hasAttribute(HIDDEN_RECORD)).toBe(false);
     });
 
     it("puts a visible element registered as both faces back on show", async () => {
@@ -660,7 +666,7 @@ describe("OptimisticController", () => {
       on().setAttribute("hidden", "until-found");
       submitEnd(false);
       expect(on().getAttribute("hidden")).toBe("until-found");
-      expect(on().hasAttribute("data-optimistic-toggled")).toBe(false);
+      expect(on().hasAttribute(HIDDEN_RECORD)).toBe(false);
       expect(off().hidden).toBe(false);
     });
 
@@ -670,12 +676,10 @@ describe("OptimisticController", () => {
       await mount();
       form().setAttribute("aria-busy", "true"); // Turbo's markAsBusy
       submitStart();
-      // Turbo owns the attribute here, so nothing of the author's is recorded.
-      expect(form().getAttribute("data-optimistic-busy")).toBe("absent");
       form().removeAttribute("aria-busy"); // Turbo's clearBusyState
       submitEnd(true);
       expect(form().hasAttribute("aria-busy")).toBe(false);
-      expect(form().hasAttribute("data-optimistic-busy")).toBe(false);
+      expect(form().hasAttribute(BUSY_RECORD)).toBe(false);
     });
 
     it("rewinds a form snapshot taken mid-submit without a stale aria-busy", async () => {
@@ -689,6 +693,20 @@ describe("OptimisticController", () => {
       expect(form().hasAttribute("data-optimistic")).toBe(false);
       expect(on().hidden).toBe(true);
       expect(form().hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("rewinds a copy taken once the page has left", async () => {
+      await mount();
+      form().setAttribute("aria-busy", "true"); // Turbo's markAsBusy, before submit-start
+      submitStart();
+      const page = document.querySelector("main") as HTMLElement;
+      page.remove();
+      await tick();
+      await remount(page.outerHTML);
+
+      expect(form().hasAttribute("data-optimistic")).toBe(false);
+      expect(form().hasAttribute("aria-busy")).toBe(false);
+      expect([off().hidden, on().hidden]).toEqual([false, true]);
     });
 
     it("keeps an authored aria-busy on a wrapper element", async () => {
@@ -709,7 +727,36 @@ describe("OptimisticController", () => {
         new CustomEvent("turbo:submit-end", { bubbles: true, detail: { success: true } }),
       );
       expect(wrap.getAttribute("aria-busy")).toBe("false");
-      expect(wrap.hasAttribute("data-optimistic-busy")).toBe(false);
+      expect(wrap.hasAttribute(BUSY_RECORD)).toBe(false);
+    });
+
+    it("gives the element its authored aria-busy back when the controller leaves mid-submit", async () => {
+      await mount(`
+        <main>
+          <div data-controller="stimeo--optimistic" aria-busy="false">
+            <form action="/likes" method="post"></form>
+          </div>
+        </main>`);
+      const wrap = document.querySelector("[data-controller]") as HTMLElement;
+      form().dispatchEvent(new CustomEvent("turbo:submit-start", { bubbles: true }));
+      expect(wrap.getAttribute("aria-busy")).toBe("true");
+
+      wrap.removeAttribute("data-controller");
+      await tick();
+
+      expect(wrap.getAttribute("aria-busy")).toBe("false");
+    });
+
+    it("keeps Turbo's mark on the form when the controller leaves mid-submit", async () => {
+      await mount();
+      const element = form();
+      element.setAttribute("aria-busy", "true"); // Turbo's markAsBusy
+      submitStart();
+
+      element.removeAttribute("data-controller");
+      await tick();
+
+      expect(element.getAttribute("aria-busy")).toBe("true");
     });
   });
 
@@ -719,21 +766,21 @@ describe("OptimisticController", () => {
     it("records only the faces it actually moved", async () => {
       await mount();
       submitStart();
-      expect(on().getAttribute("data-optimistic-toggled")).toBe("value:");
-      expect(off().getAttribute("data-optimistic-toggled")).toBe("absent");
-      expect(form().getAttribute("data-optimistic-busy")).toBe("absent");
+      expect(on().getAttribute(HIDDEN_RECORD)).toBe('["",null]');
+      expect(off().getAttribute(HIDDEN_RECORD)).toBe('[null,""]');
+      expect(form().getAttribute(BUSY_RECORD)).toBe('[null,"true"]');
     });
 
     it("drops the records on commit and on rollback alike", async () => {
       await mount();
       submitStart();
       submitEnd(true);
-      expect(document.querySelectorAll("[data-optimistic-toggled]")).toHaveLength(0);
-      expect(form().hasAttribute("data-optimistic-busy")).toBe(false);
+      expect(document.querySelectorAll(`[${HIDDEN_RECORD}]`)).toHaveLength(0);
+      expect(form().hasAttribute(BUSY_RECORD)).toBe(false);
 
       submitStart();
       submitEnd(false);
-      expect(document.querySelectorAll("[data-optimistic-toggled]")).toHaveLength(0);
+      expect(document.querySelectorAll(`[${HIDDEN_RECORD}]`)).toHaveLength(0);
     });
 
     it("never reverts a confirmed face on a later failure", async () => {

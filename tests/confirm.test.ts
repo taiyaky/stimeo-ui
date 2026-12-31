@@ -8,7 +8,7 @@ import { recordListeners } from "./helpers/listeners";
 import { expectUpperModalOnTop, openUpperModal, TARGET_SWAPS } from "./helpers/modal_stack";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /** Turbo's confirm method: the message, the form being submitted and its submitter. */
 type TurboConfirm = (
@@ -122,6 +122,7 @@ describe("ConfirmController", () => {
     expect(ledger.live(document, "keydown")).toHaveLength(2);
 
     controller().disconnect();
+    await flushMicrotasks();
 
     expect(ledger.live(document, "keydown")).toHaveLength(0);
     pressKey(opener, "Tab");
@@ -388,7 +389,6 @@ describe("ConfirmController", () => {
 
     const phrases = await captureSpeech({ container: dialog(), steps: 4 });
     expect(phrases).toEqual([
-      "alertdialog, Are you sure?, Delete this item?, modal",
       "alertdialog, Are you sure?, Delete this item?, modal",
       "heading, Are you sure?, level 2",
       "paragraph",
@@ -1231,6 +1231,26 @@ describe("ConfirmController", () => {
       expect(document.activeElement).toBe(opener());
     });
 
+    it("leaves the page operable when an open subscriber removes the dialog and settles the prompt", async () => {
+      opener().focus();
+      root().addEventListener(
+        "stimeo--confirm:open",
+        () => {
+          dialog().remove();
+          controller().confirm();
+        },
+        { once: true },
+      );
+
+      const answer = turboConfirm()("Delete?");
+      await tick();
+
+      await expect(answer).resolves.toBe(true);
+      expect(query("main").inert).toBe(false);
+      expect(document.body.style.overflow).toBe("");
+      expect(document.activeElement).toBe(opener());
+    });
+
     it("opens the next prompt on a dialog that arrived after the only one left", async () => {
       const arrival = dialogCopy();
       dialog().remove();
@@ -1462,6 +1482,21 @@ describe("ConfirmController", () => {
         await tick();
 
         expect(successor.textContent).toBe(text);
+      },
+    );
+
+    it.each(slots)(
+      "words the %s slot that stays when another one came and went as the prompt opened",
+      async (name, text) => {
+        const original = inside(dialog(), name);
+        const passing = blank(original);
+        original.before(passing);
+        turboConfirm()("Delete this item?");
+        expect(passing.textContent).toBe(text);
+        passing.remove();
+        await tick();
+
+        expect(original.textContent).toBe(text);
       },
     );
 

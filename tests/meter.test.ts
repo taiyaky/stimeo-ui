@@ -155,6 +155,75 @@ describe("MeterController", () => {
     }
   });
 
+  it("renders and announces segment labels while exposing stable segment codes", async () => {
+    await start(`
+      data-stimeo--meter-low-value="30" data-stimeo--meter-high-value="80"
+      data-stimeo--meter-state-labels-value='{"high":"高","low":"低","medium":"中"}'
+      data-stimeo--meter-value-text-value="{percent}%（{state}）"
+      data-stimeo--meter-announce-text-value="{state} {value}"`);
+    const announced: string[] = [];
+    const listener = (event: Event) => {
+      announced.push((event as CustomEvent<{ message: string }>).detail.message);
+    };
+    const changes: unknown[] = [];
+    root().addEventListener("stimeo--meter:change", (event) => {
+      changes.push((event as CustomEvent<unknown>).detail);
+    });
+    window.addEventListener("stimeo--announcer:announce", listener);
+    try {
+      expect(root().getAttribute("aria-valuetext")).toBe("0%（低）");
+      root().dispatchEvent(new CustomEvent("meter:set", { detail: { value: 50 } }));
+      expect(root().getAttribute("aria-valuetext")).toBe("50%（中）");
+      root().dispatchEvent(new CustomEvent("meter:set", { detail: { value: 90 } }));
+      expect(root().getAttribute("aria-valuetext")).toBe("90%（高）");
+      expect(root().getAttribute("data-state")).toBe("high");
+      expect(changes).toEqual([
+        { value: 50, ratio: 0.5, state: "medium" },
+        { value: 90, ratio: 0.9, state: "high" },
+      ]);
+      root().setAttribute("data-stimeo--meter-state-labels-value", '{"high":"満杯"}');
+      await tick();
+      expect(root().getAttribute("aria-valuetext")).toBe("90%（満杯）");
+      expect(announced).toEqual(["中 50", "高 90"]);
+      expect(changes).toHaveLength(2);
+    } finally {
+      window.removeEventListener("stimeo--announcer:announce", listener);
+    }
+  });
+
+  it("falls back per segment for absent, blank, and invalid labels", async () => {
+    await start(`
+      data-stimeo--meter-low-value="30" data-stimeo--meter-high-value="80"
+      data-stimeo--meter-value-text-value="{state}"`);
+    const labels = "data-stimeo--meter-state-labels-value";
+    for (const invalid of ["null", "[]", "broken", '{"high":true}', '{"high":"  "}']) {
+      root().setAttribute(labels, '{"high":"full"}');
+      root().dispatchEvent(new CustomEvent("meter:set", { detail: { value: 90 } }));
+      expect(root().getAttribute("aria-valuetext")).toBe("full");
+      root().setAttribute(labels, invalid);
+      await tick();
+      expect(root().getAttribute("aria-valuetext")).toBe("high");
+    }
+    root().setAttribute(labels, '{"low":12,"medium":"normal"}');
+    root().dispatchEvent(new CustomEvent("meter:set", { detail: { value: 60 } }));
+    expect(root().getAttribute("aria-valuetext")).toBe("normal");
+    root().dispatchEvent(new CustomEvent("meter:set", { detail: { value: 90 } }));
+    expect(root().getAttribute("aria-valuetext")).toBe("high");
+  });
+
+  it("preserves the author's later aria-valuetext when only the labels change", async () => {
+    await start(`data-stimeo--meter-value-text-value="{state}"
+      data-stimeo--meter-state-labels-value='{"medium":"normal"}'`);
+    expect(root().getAttribute("aria-valuetext")).toBe("normal");
+    root().setAttribute("aria-valuetext", "author's reading");
+    root().setAttribute("data-stimeo--meter-state-labels-value", '{"medium":"moderate"}');
+    await tick();
+    expect(root().getAttribute("aria-valuetext")).toBe("author's reading");
+    root().setAttribute("data-stimeo--meter-value-text-value", "Reading: {state}");
+    await tick();
+    expect(root().getAttribute("aria-valuetext")).toBe("Reading: moderate");
+  });
+
   it.each([
     ["the segment shown at connect", "50", 60],
     ["a segment a Value change showed", "90", 95],
@@ -256,7 +325,7 @@ describe("MeterController", () => {
     const spoken = await captureSpeech({ container: root(), steps: 0 });
     // Freeze the whole ordered array (not a name-only `toContain`): the meter role,
     // name, and value range are all in the virtual reader's announcement.
-    expect(spoken).toEqual(["meter, Disk usage, min value 0, max value 100, 72"]);
+    expect(spoken).toEqual(["meter, Disk usage, max value 100, min value 0, 72"]);
   });
 
   it.each([

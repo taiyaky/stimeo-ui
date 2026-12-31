@@ -4,8 +4,10 @@ import { FormFieldController } from "../src/controllers/form_field_controller";
 import { FormValidationController } from "../src/controllers/form_validation_controller";
 import { ListboxController } from "../src/controllers/listbox_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { reportLeaving } from "./helpers/removal_reports";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import { withoutAttribute } from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /*
@@ -121,6 +123,18 @@ describe("FormValidationController", () => {
     email.dispatchEvent(new Event("change", { bubbles: true }));
 
     expect(email.getAttribute("aria-invalid")).toBe("false");
+  });
+
+  it("shows no error on a field that a morph moves, which the user has not left", async () => {
+    const leave = async () => {
+      emailInput().focus();
+      reportLeaving(emailInput(), null);
+      await tick();
+      return emailInput().getAttribute("aria-invalid");
+    };
+    form().dispatchEvent(new CustomEvent("turbo:morph-element", { bubbles: true }));
+    expect(await leave()).not.toBe("true");
+    expect(await leave()).toBe("true");
   });
 
   it("removes the document-level focusout listener on disconnect", () => {
@@ -810,6 +824,13 @@ describe("FormValidationController with a listbox via a validatable mirror", () 
     // The invalid state lands on the visible control (form_field wiring, reused).
     expect(trigger().getAttribute("aria-invalid")).toBe("true");
     // The mirror cannot take focus — the field's control target does instead.
+    expect(document.activeElement).toBe(trigger());
+  });
+
+  it("delegates focus to the trigger whose target attribute is away for the submit", () => {
+    withoutAttribute(trigger(), "data-stimeo--form-field-target", () => void submit());
+
+    expect(trigger().getAttribute("aria-invalid")).toBe("true");
     expect(document.activeElement).toBe(trigger());
   });
 

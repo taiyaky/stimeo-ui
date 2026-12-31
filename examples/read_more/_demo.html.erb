@@ -3,35 +3,43 @@
     full text. The toggle carries both wordings: the library shows the half that belongs
     to the current state and hides the other. It also syncs aria-expanded / data-state and
     hides the whole toggle when there is no overflow (so no needless button appears).
-    The clamp itself lives in demo.css. %>
-<div class="read-more" data-controller="stimeo--read-more">
-  <p
-    class="read-more__content"
-    id="read-more-demo-content"
-    data-state="collapsed"
-    data-stimeo--read-more-target="content">
-    <%= t("components.read_more.demo.body") %>
-  </p>
-  <button
-    class="read-more__trigger"
-    type="button"
-    aria-expanded="false"
-    aria-controls="read-more-demo-content"
-    hidden
-    data-stimeo--read-more-target="trigger"
-    data-action="click->stimeo--read-more#toggle">
-    <span data-stimeo--read-more-target="collapsedLabel">
-      <%= t("components.read_more.demo.trigger") %>
-    </span>
-    <span data-stimeo--read-more-target="expandedLabel" hidden>
-      <%= t("components.read_more.demo.trigger_expanded") %>
-    </span>
-  </button>
-</div>
+    The clamp itself lives in demo.css.
+    demos--event-readout is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/read_more.
+    Save it as app/javascript/controllers/demos/event_readout_controller.js. %>
+<div data-controller="demos--event-readout"
+     data-action="stimeo--read-more:open->demos--event-readout#show
+                  stimeo--read-more:close->demos--event-readout#show">
+  <div class="read-more" data-controller="stimeo--read-more">
+    <p
+      class="read-more__content"
+      id="read-more-demo-content"
+      data-state="collapsed"
+      data-stimeo--read-more-target="content">
+      <%= t("components.read_more.demo.body") %>
+    </p>
+    <button
+      class="read-more__trigger"
+      type="button"
+      aria-expanded="false"
+      aria-controls="read-more-demo-content"
+      hidden
+      data-stimeo--read-more-target="trigger"
+      data-action="click->stimeo--read-more#toggle">
+      <span data-stimeo--read-more-target="collapsedLabel">
+        <%= t("components.read_more.demo.trigger") %>
+      </span>
+      <span data-stimeo--read-more-target="expandedLabel" hidden>
+        <%= t("components.read_more.demo.trigger_expanded") %>
+      </span>
+    </button>
+  </div>
 
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout>—</span>
-</p>
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--event-readout-target="output"
+          data-action="turbo:morph-element->demos--event-readout#keepText">—</span>
+  </p>
+</div>

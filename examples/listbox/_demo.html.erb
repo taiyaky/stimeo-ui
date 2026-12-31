@@ -6,8 +6,11 @@
     closing on Escape / outside click. Static placement is in demo.css. %>
 <div class="listbox" data-controller="stimeo--listbox">
   <span id="listbox-label" class="listbox__label"><%= t("components.listbox.demo.label") %></span>
+  <%# The trigger's id lets a Turbo morph tell that this is still the same field, so an open
+      list stays open. %>
   <button
     type="button"
+    id="listbox-trigger"
     class="demo-trigger listbox__trigger"
     role="combobox"
     aria-haspopup="listbox"

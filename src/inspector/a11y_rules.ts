@@ -1,4 +1,4 @@
-import type { A11yRules } from "./types";
+import type { A11yRequirement, A11yRules } from "./types";
 
 /**
  * Tags a form control's accessible name can reach through natively, via a
@@ -7,6 +7,23 @@ import type { A11yRules } from "./types";
  * where no single-file check can see it.
  */
 export const NATIVELY_LABELLED = ["input", "select", "textarea"];
+
+/**
+ * The `autocomplete` of a text field that opens its controller's own suggestion
+ * list. Without one, the browser may open its list of earlier entries over it, and
+ * Firefox gives `Enter` to that list without a keydown on the page.
+ *
+ * Any written value satisfies the rule: a field that collects information about
+ * the user needs its purpose value rather than `off`. The level is a warning
+ * because a `<form autocomplete="off">` in another file covers the field too.
+ */
+export const SUGGESTION_FIELD_AUTOCOMPLETE: A11yRequirement = {
+  target: "input",
+  attrs: ["autocomplete"],
+  severity: "warning",
+  suggestion:
+    'Add autocomplete="off" to the input target, or its purpose value where the field collects information about the user (for example, autocomplete="country-name").',
+};
 
 /**
  * Hand-written **accessibility rules** (Inspector stage 3).
@@ -182,6 +199,7 @@ export const a11yRules: A11yRules = {
       values: ["list"],
       suggestion: 'Add aria-autocomplete="list" to the input target.',
     },
+    SUGGESTION_FIELD_AUTOCOMPLETE,
     {
       target: "input",
       attrs: ["aria-labelledby", "aria-label"],
@@ -431,6 +449,7 @@ export const a11yRules: A11yRules = {
       values: ["list"],
       suggestion: 'Add aria-autocomplete="list" to the input target.',
     },
+    SUGGESTION_FIELD_AUTOCOMPLETE,
     {
       target: "input",
       attrs: ["aria-labelledby", "aria-label"],
@@ -471,6 +490,7 @@ export const a11yRules: A11yRules = {
       values: ["list"],
       suggestion: 'Add aria-autocomplete="list" to the input target.',
     },
+    SUGGESTION_FIELD_AUTOCOMPLETE,
     {
       target: "input",
       attrs: ["aria-labelledby", "aria-label"],

@@ -20,15 +20,18 @@ import {
   toISODateString,
   toISOMonthString,
 } from "../utils/dates";
-import { commitField, writeField } from "../utils/field_mirror";
+import { commitField, mirrorValue, writeField } from "../utils/field_mirror";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { intlFormatter } from "../utils/intl_format";
+import { ItemFocus } from "../utils/item_focus";
 import { resolveLocale } from "../utils/locale";
 import { MicrotaskCoalescer } from "../utils/microtask_coalescer";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import type { NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
+import { focusedItem } from "../utils/roving_tabindex";
 import { type StateReason, stateReasonFor } from "../utils/state_reason";
-import { targetSelector } from "../utils/target_selector";
 
 /**
  * Suffix of the marker on an `aria-disabled` this controller wrote, so a re-paint
@@ -81,6 +84,9 @@ const OWNED_DISABLED = "owns-disabled";
  *   it shows until a month step or the page writes `month` — a later connection
  *   of the same instance, after an in-page move or with the identifier added
  *   back, keeps it too. Opening on a month writes nothing to `month`.
+ * - The month on screen stays through a Turbo morph where the server renders the
+ *   same `id` for the element, until it renders another `month`. An element that
+ *   a morph renders another calendar into opens as a new one does.
  * - Roving tabindex focus tracking (exactly one focusable day at any time). The
  *   tab stop opens on the selected day, else on today when the shown month
  *   holds it, else on the 1st of the shown month; a selected day the grid does
@@ -111,7 +117,8 @@ const OWNED_DISABLED = "owns-disabled";
  * code or a morph, or `min` / `max` withholding the requested day or giving it
  * back. A pick — a user's choice or a `select()` call — is reported as
  * `select` alone. Connecting, or connecting again, reports neither
- * `monthchange` nor `reconcile`, whichever month the grid opens on.
+ * `monthchange` nor `reconcile`, whichever month the grid opens on, except a
+ * month or a selection that a morph changed as it moved the calendar.
  *
  * A pick is measured from the selection last published. Selecting it again
  * reports nothing; a page request still awaiting its paint is included in the
@@ -160,6 +167,12 @@ export class CalendarController extends Controller<HTMLElement> {
   readonly #numbers = new NumberValueReader();
 
   readonly #fieldWrites = new WeakMap<HTMLInputElement, number>();
+  /** The label and the form fields the calendar writes, and the earlier ones still held. */
+  readonly #labels = new HeldTarget(this, "label", () => this.labelTargets);
+  /** The element that holds the days, whose writing direction the arrow keys follow. */
+  readonly #grids = new HeldTarget(this, "grid", () => this.gridTargets);
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
+  readonly #monthFields = new HeldTarget(this, "monthField", () => this.monthFieldTargets);
 
   /** The marker above, in the namespace this controller is registered under. */
   get #ownedDisabled(): string {
@@ -184,15 +197,11 @@ export class CalendarController extends Controller<HTMLElement> {
   static actions = ["next", "onKeydown", "prev", "select"] as const;
   static events = ["monthchange", "reconcile", "select"] as const;
 
-  declare readonly labelTarget: HTMLElement;
-  declare readonly gridTarget: HTMLElement;
+  declare readonly labelTargets: HTMLElement[];
+  declare readonly gridTargets: HTMLElement[];
   declare readonly dayTargets: HTMLElement[];
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly monthFieldTarget: HTMLInputElement;
-  declare readonly hasLabelTarget: boolean;
-  declare readonly hasGridTarget: boolean;
-  declare readonly hasFieldTarget: boolean;
-  declare readonly hasMonthFieldTarget: boolean;
+  declare readonly fieldTargets: HTMLInputElement[];
+  declare readonly monthFieldTargets: HTMLInputElement[];
 
   declare monthValue: string;
   declare selectedValue: string;
@@ -203,13 +212,29 @@ export class CalendarController extends Controller<HTMLElement> {
   declare announceTextValue: string;
   declare selectedLabelValue: string;
 
-  readonly #daySelection = new AttributeLease<HTMLElement>("aria-selected", this.identifier);
-  readonly #dayTabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
-  readonly #dayDate = new AttributeLease<HTMLElement>("data-date", this.identifier);
-  readonly #dayOutside = new AttributeLease<HTMLElement>("data-outside", this.identifier);
-  readonly #dayToday = new AttributeLease<HTMLElement>("data-today", this.identifier);
-  readonly #dayLabel = new AttributeLease<HTMLElement>("aria-label", this.identifier);
-  readonly #dayInert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  readonly #daySelection = new AttributeLease<HTMLElement>("aria-selected", this);
+  readonly #dayTabindex = new AttributeLease<HTMLElement>("tabindex", this);
+  /**
+   * @stimeoFollowsServer It ties the page's own `aria-disabled` on a cell to a date. A morph brings
+   *   that mark for the date the server rendered the cell for, not for the one painted since.
+   */
+  readonly #dayDate = new AttributeLease<HTMLElement>("data-date", this, { afterMorph: "server" });
+  readonly #dayOutside = new AttributeLease<HTMLElement>("data-outside", this);
+  readonly #dayToday = new AttributeLease<HTMLElement>("data-today", this);
+  readonly #dayLabel = new AttributeLease<HTMLElement>("aria-label", this);
+  readonly #dayInert = new AttributeLease<HTMLElement>("inert", this);
+  /** The days in document order. */
+  readonly #days = new HeldTargets(
+    this,
+    "day",
+    () => this.dayTargets,
+    (day) => {
+      for (const lease of this.#dayLeases) lease.return(day);
+    },
+  );
+  readonly #monthAttribute = `data-${this.identifier}-month-value`;
+  /** The Value a month step moves, given back only with the identifier: a cached page restores it. */
+  readonly #month = new AttributeLease(this.#monthAttribute, this);
   readonly #dayLeases = [
     this.#daySelection,
     this.#dayTabindex,
@@ -283,9 +308,14 @@ export class CalendarController extends Controller<HTMLElement> {
    * connect. None of these Values decides the month on screen; `min` and `max`
    * decide whether the requested day is published.
    */
-  readonly #repaint = new MorphRenderWatcher(() => {
-    this.#repaintKeepingFocus();
-  });
+  readonly #repaint = new MorphRenderWatcher(
+    () => {
+      this.#repaintKeepingFocus();
+    },
+    { acrossMoves: true },
+  );
+  /** Where the focus goes from a day that a morph takes: it is on the day of the Tab stop. */
+  readonly #dayFocus = new ItemFocus(() => this.dayTargets, { isAtStop: true });
 
   /**
    * The cell DOM focus was on, its day and the month on screen, recorded by the
@@ -305,19 +335,28 @@ export class CalendarController extends Controller<HTMLElement> {
   });
 
   override connect(): void {
+    this.#labels.connect();
+    this.#grids.connect();
+    this.#fields.connect();
+    this.#monthFields.connect();
+    this.#days.connect();
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    this.#dayFocus.observe(this.element);
     this.#settleFocus.activate();
     // A record a paint left outside the connection has no pass coming.
     this.#focusOrigin = null;
     // No month declared: the first connection opens the grid on the month of the
     // published selection, else on the current one, and a later one keeps the
     // month on screen. The Value stays as the page wrote it.
-    if (!this.monthValue && !this.#opened) {
-      this.#paintedMonth = toISOMonthString(parseISODateString(this.#selection) ?? new Date());
-    }
+    if (!this.monthValue && !this.#opened) this.#paintedMonth = this.#initialMonth;
     this.#opened = true;
-    this.#initializeFocusedDate();
-    this.#render();
+    // As a morph moves the calendar, the pass it resumes paints what came with the move and
+    // reports it.
+    if (!isResuming) {
+      this.#initializeFocusedDate();
+      this.#render();
+    }
     this.#connected = true;
   }
 
@@ -328,12 +367,9 @@ export class CalendarController extends Controller<HTMLElement> {
   override disconnect(): void {
     this.#connected = false;
     this.#repaint.disconnect();
+    this.#dayFocus.disconnect();
     this.#settleFocus.cancel();
-    if (
-      !(this.element.getAttribute("data-controller") ?? "").split(/\s+/).includes(this.identifier)
-    ) {
-      this.#returnAllDayLeases();
-    }
+    if (!this.scope.containsElement(this.element)) this.#month.returnAll();
   }
 
   /**
@@ -412,9 +448,8 @@ export class CalendarController extends Controller<HTMLElement> {
     const { origin, reason } = actionSource(source);
     if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
       return;
-    const day = origin?.closest<HTMLElement>(targetSelector(this.identifier, "day"));
-    if (!day || !this.dayTargets.includes(day)) return;
-    this.#selectDay(day, reason);
+    const day = this.#days.ownerOf(origin);
+    if (day) this.#selectDay(day, reason);
   }
 
   /** Handles grid cell keyboard navigation and triggers selection. */
@@ -429,9 +464,7 @@ export class CalendarController extends Controller<HTMLElement> {
       (event.ctrlKey || event.altKey || event.metaKey)
     )
       return;
-    const dayElement = (event.target as HTMLElement | null)?.closest<HTMLElement>(
-      targetSelector(this.identifier, "day"),
-    );
+    const dayElement = this.#days.ownerOf(event.target);
     if (!dayElement) return;
 
     // A cell the paint never reached carries no `data-date`, and an empty string
@@ -441,9 +474,8 @@ export class CalendarController extends Controller<HTMLElement> {
 
     let handled = true;
     let nextDate = new Date(date);
-    const directionElement = this.hasGridTarget
-      ? gridDirectionElement(this.gridTarget, this.element)
-      : this.element;
+    const grid = this.#grids.resolve();
+    const directionElement = grid ? gridDirectionElement(grid, this.element) : this.element;
 
     // Logical, not physical: under a right-to-left grid `logicalArrowKey` trades ArrowLeft and
     // ArrowRight, so `ArrowLeft` below is always the previous day.
@@ -528,10 +560,24 @@ export class CalendarController extends Controller<HTMLElement> {
   /**
    * The month the grid is asked to paint: `month`, or while that is empty the
    * month on screen, which `connect()` opens on the month of the published
-   * selection, else on the current one.
+   * selection, else on the current one. A morph that rendered another calendar
+   * here opens that one the same way.
    */
   get #monthRequest(): string {
-    return this.monthValue || this.#paintedMonth;
+    if (this.monthValue) return this.monthValue;
+    return this.#month.isOther(this.element) ? this.#initialMonth : this.#paintedMonth;
+  }
+
+  /** Holds the month from the first paint on, so a morph tells whether it rendered this calendar. */
+  #holdMonth(): void {
+    const isHeld = this.#month.written(this.element) !== undefined;
+    if (isHeld && !this.#month.isOther(this.element)) return;
+    this.#month.write(this.element, this.element.getAttribute(this.#monthAttribute));
+  }
+
+  /** The month a grid with no `month` opens on: the published selection's, else the current one. */
+  get #initialMonth(): string {
+    return toISOMonthString(parseISODateString(this.#selection) ?? new Date());
   }
 
   /**
@@ -551,18 +597,19 @@ export class CalendarController extends Controller<HTMLElement> {
    */
   #render(): void {
     const monthStart = this.#paintedMonthStart();
+    this.#holdMonth();
     const year = monthStart.getFullYear();
     const month = monthStart.getMonth() + 1;
     const selection = this.#selection;
 
     // Update label with localized month/year
-    if (this.hasLabelTarget) {
+    this.#labels.show((label) => {
       const locale = resolveLocale(this.element, this.localeValue);
-      this.labelTarget.textContent = monthLabelFormatter(locale).format(monthStart);
-    }
+      label.textContent = monthLabelFormatter(locale).format(monthStart);
+    });
 
     const days = monthGridDays(year, month, this.#safeWeekStart);
-    const dayElements = this.dayTargets;
+    const dayElements = this.#days.all;
 
     // A consumer's `aria-disabled` belongs to the date its cell shows, so every
     // one is read off before this paint moves any date to another cell. Values
@@ -634,6 +681,11 @@ export class CalendarController extends Controller<HTMLElement> {
       }
     }
 
+    // A day beyond the last one painted shows no date of this month.
+    for (const extra of dayElements.slice(days.length)) {
+      for (const lease of this.#dayLeases) lease.return(extra);
+    }
+
     // Roving contract: exactly one focusable cell, always. `focusedDate` can sit
     // outside the rendered range — `selected` names a day in another month, and
     // nothing forces the two Values to agree — in which case no cell matched
@@ -696,8 +748,10 @@ export class CalendarController extends Controller<HTMLElement> {
    * outside the grid is left alone.
    */
   #repaintKeepingFocus(): void {
+    // A Value that changed with a morph's move is painted by the pass that the connection resumes.
+    if (this.#repaint.isResuming(this.element)) return;
     if (!this.#focusOrigin) {
-      const cell = this.dayTargets.find((day) => day === document.activeElement);
+      const cell = this.#days.all.find((day) => day === document.activeElement);
       if (cell) {
         this.#focusOrigin = {
           cell,
@@ -731,8 +785,8 @@ export class CalendarController extends Controller<HTMLElement> {
     const destination =
       (moved
         ? undefined
-        : this.dayTargets.find((cell) => cell.getAttribute("data-date") === origin.date)) ??
-      this.dayTargets.find((cell) => cell.getAttribute("tabindex") === "0");
+        : this.#days.all.find((cell) => cell.getAttribute("data-date") === origin.date)) ??
+      this.#days.all.find((cell) => cell.getAttribute("tabindex") === "0");
     destination?.focus();
   }
 
@@ -742,35 +796,59 @@ export class CalendarController extends Controller<HTMLElement> {
   }
 
   /** Repaints so the label that stays when an earlier one leaves names the month on screen. */
-  labelTargetDisconnected(): void {
+  labelTargetDisconnected(label: HTMLElement): void {
+    this.#labels.depart(label);
     this.#repaint.schedule();
   }
 
-  /** Returns day attributes only after a target no longer resolves in this grid. */
-  dayTargetDisconnected(day: HTMLElement): void {
-    queueMicrotask(() => {
-      if (this.dayTargets.includes(day)) return;
-      this.#returnDayLeases(day);
-    });
+  /** Takes hold of the grid when it arrives. */
+  gridTargetConnected(): void {
+    this.#grids.resolve();
   }
 
-  /** Fills a selected-day field inserted or replaced at runtime with the published selection. */
+  /** Lets go of a grid that no longer resolves as the target. */
+  gridTargetDisconnected(grid: HTMLElement): void {
+    this.#grids.depart(grid);
+  }
+
+  /** Repaints so a day that arrives, and every one behind it, shows its date. */
+  dayTargetConnected(): void {
+    this.#repaint.schedule();
+  }
+
+  /**
+   * Gives a day that no longer resolves as one its attributes back — after `disconnect()` too,
+   * since dropping the identifier leaves it on the page — and repaints so the ones behind it
+   * move up.
+   */
+  dayTargetDisconnected(day: HTMLElement): void {
+    this.#days.depart(day);
+    this.#repaint.schedule();
+  }
+
+  /**
+   * Fills a selected-day field inserted or replaced at runtime with the published selection.
+   * One that waits behind another keeps its own value until it is the first.
+   */
   fieldTargetConnected(field: HTMLInputElement): void {
-    this.#writeField(field, this.#selection);
+    if (field === this.#fields.resolve()) this.#writeField(field, this.#selection);
   }
 
   /** Repaints so the day field that stays when an earlier one leaves holds the selection. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     this.#repaint.schedule();
   }
 
-  /** Fills a painted-month field inserted or replaced at runtime. */
+  /** Fills a painted-month field inserted or replaced at runtime, unless it waits behind another. */
   monthFieldTargetConnected(field: HTMLInputElement): void {
-    this.#writeField(field, toISOMonthString(this.#paintedMonthStart()));
+    if (field === this.#monthFields.resolve())
+      this.#writeField(field, toISOMonthString(this.#paintedMonthStart()));
   }
 
   /** Repaints so the painted-month field that stays when an earlier one leaves holds the month. */
-  monthFieldTargetDisconnected(): void {
+  monthFieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#monthFields.depart(field);
     this.#repaint.schedule();
   }
 
@@ -779,14 +857,6 @@ export class CalendarController extends Controller<HTMLElement> {
     if (!writeField(field, value)) return false;
     this.#fieldWrites.set(field, (this.#fieldWrites.get(field) ?? 0) + 1);
     return true;
-  }
-
-  #returnDayLeases(day: HTMLElement): void {
-    for (const lease of this.#dayLeases) lease.return(day);
-  }
-
-  #returnAllDayLeases(): void {
-    for (const lease of this.#dayLeases) lease.returnAll();
   }
 
   /**
@@ -806,16 +876,12 @@ export class CalendarController extends Controller<HTMLElement> {
     const ownMove = this.#ownMove;
     this.#ownMove = false;
     const moved: [HTMLInputElement, string, number][] = [];
-    if (this.hasFieldTarget && this.#writeField(this.fieldTarget, selection) && !reconciled) {
-      moved.push([this.fieldTarget, selection, this.#fieldWrites.get(this.fieldTarget) ?? 0]);
-    }
-    if (this.hasMonthFieldTarget && this.#writeField(this.monthFieldTarget, painted)) {
-      moved.push([
-        this.monthFieldTarget,
-        painted,
-        this.#fieldWrites.get(this.monthFieldTarget) ?? 0,
-      ]);
-    }
+    const mirror = (held: HeldTarget<HTMLInputElement>, value: string, reported: boolean) => {
+      const field = mirrorValue(held, value, (each) => this.#writeField(each, value));
+      if (field && reported) moved.push([field, value, this.#fieldWrites.get(field) ?? 0]);
+    };
+    mirror(this.#fields, selection, !reconciled);
+    mirror(this.#monthFields, painted, true);
     return ownMove ? moved : [];
   }
 
@@ -896,13 +962,13 @@ export class CalendarController extends Controller<HTMLElement> {
       // A new month paints from the Value callback. A return to the painted
       // month can cancel a pending declaration before that callback observes it,
       // so the current paint and focus move complete synchronously below.
-      this.monthValue = targetMonthStr;
+      this.#month.write(this.element, targetMonthStr);
       if (targetMonthStr !== this.#paintedMonth) return;
     }
 
     this.#render();
     const dateStr = toISODateString(date);
-    this.dayTargets.find((el) => el.getAttribute("data-date") === dateStr)?.focus();
+    this.#days.all.find((el) => el.getAttribute("data-date") === dateStr)?.focus();
   }
 
   #isDateOutOfBounds(dateStr: string): boolean {
@@ -926,6 +992,12 @@ export class CalendarController extends Controller<HTMLElement> {
     return this.#publishable(this.#requestedDay);
   }
 
+  /**
+   * Moves the shown month by `delta` months.
+   *
+   * @stimeoRuntimeOnly `month` tells whether the write left the Value as it was painted, so that
+   *   no callback of it paints the move.
+   */
   #shiftMonth(delta: number): void {
     const monthInfo = parseISOMonthString(this.#monthRequest);
     if (!monthInfo) return;
@@ -933,7 +1005,7 @@ export class CalendarController extends Controller<HTMLElement> {
     const nextMonthDate = new Date(monthInfo.year, monthInfo.month - 1 + delta, 1);
     if (!isSupportedCalendarYear(nextMonthDate.getFullYear())) return;
     this.#ownMove = true;
-    this.monthValue = toISOMonthString(nextMonthDate);
+    this.#month.write(this.element, toISOMonthString(nextMonthDate));
     if (this.monthValue === this.#paintedMonth) {
       this.#syncFocusedDateWithMonth();
       this.#repaintKeepingFocus();
@@ -956,11 +1028,19 @@ export class CalendarController extends Controller<HTMLElement> {
   }
 
   /**
-   * Opens the tab stop on the published selection, else on today when the shown
-   * month holds it, else on the 1st of the shown month. A selection the grid
-   * does not show falls back to the 1st in the paint.
+   * Opens the tab stop on the day the user is on, whose cell the first paint has yet to fill,
+   * else on the published selection, else on today when the shown month holds it, else on the 1st
+   * of the shown month. A selection the grid does not show falls back to the 1st in the paint.
    */
   #initializeFocusedDate(): void {
+    const month = this.#paintedMonthStart();
+    const days = monthGridDays(month.getFullYear(), month.getMonth() + 1, this.#safeWeekStart);
+    const focused = days[this.#days.all.indexOf(focusedItem(this.#days.all) as HTMLElement)];
+    if (focused) {
+      this.focusedDate = focused;
+      return;
+    }
+
     const selection = parseISODateString(this.#selection);
     if (selection) {
       this.focusedDate = selection;

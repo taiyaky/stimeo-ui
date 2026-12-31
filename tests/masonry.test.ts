@@ -2,6 +2,7 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MasonryController } from "../src/controllers/masonry_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
@@ -17,34 +18,6 @@ import { flushMicrotasks, tick } from "./helpers/timing";
 const stubWidth = (element: HTMLElement, width: number) => {
   element.getBoundingClientRect = () => new DOMRect(0, 0, width, 0);
 };
-
-/** A ResizeObserver the test can fire, since happy-dom's never reports a resize. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-
-  disconnect(): void {
-    this.observed.clear();
-  }
-
-  trigger(): void {
-    this.#callback([], this);
-  }
-}
 
 const markup = (count: number, attrs = "") => `
   <div data-controller="stimeo--masonry" ${attrs}>
@@ -495,8 +468,7 @@ describe("MasonryController", () => {
     });
 
     it("keeps the column hooks when the controller disconnects", async () => {
-      // Teardown reports every target as disconnected, and the hooks have to
-      // survive it: a Turbo snapshot is taken from the DOM the teardown leaves.
+      // Disconnecting the controller leaves each item's column available on a copy of the grid.
       await start(3, 800);
       const controller = application.getControllerForElementAndIdentifier(
         root(),

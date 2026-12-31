@@ -2,12 +2,17 @@ import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnnouncerController } from "../src/controllers/announcer_controller";
 import { MultiSelectController } from "../src/controllers/multi_select_controller";
+import { StateRegions } from "../src/utils/state_regions";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { byId } from "./helpers/dom";
 import { captureFieldCommits } from "./helpers/field_commits";
+import { option as optionOf } from "./helpers/former_first";
 import { composeDraft } from "./helpers/ime";
 import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
+import { leaseHost } from "./helpers/lease_host";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { flushMicrotasks, tick } from "./helpers/timing";
 
 const option = (value: string, label: string) => `
@@ -693,6 +698,7 @@ describe("MultiSelectController", () => {
     root().style.direction = "rtl";
     input().style.direction = "ltr";
     row.removeAttribute("data-stimeo--multi-select-target");
+    await tick();
     input().value = "";
 
     expect(pressKey(input(), "ArrowRight").defaultPrevented).toBe(true);
@@ -1237,10 +1243,11 @@ describe("MultiSelectController", () => {
 
     it("keeps the selection when its only fields target leaves", async () => {
       await mountFields("", "apple");
-      fieldsTarget().remove();
+      const only = fieldsTarget();
+      only.remove();
       await tick();
 
-      expect(() => controller().fieldsTargetDisconnected()).not.toThrow();
+      expect(() => controller().fieldsTargetDisconnected(only)).not.toThrow();
       await tick();
       expect(selected()).toEqual(["true", "false"]);
     });
@@ -1251,7 +1258,7 @@ describe("MultiSelectController", () => {
       instance.disconnect();
       fieldsTarget().replaceChildren();
 
-      instance.fieldsTargetDisconnected();
+      instance.fieldsTargetDisconnected(fieldsTarget());
       await tick();
 
       expect(fields()).toEqual([]);
@@ -2011,6 +2018,19 @@ describe("MultiSelectController", () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
+  it("consumes the repeats of a held Escape without closing the list", async () => {
+    await mount();
+    input().focus();
+    expect(list().hidden).toBe(false);
+    expect(pressKey(input(), "Escape", { repeat: true }).defaultPrevented).toBe(true);
+    expect(list().hidden).toBe(false);
+
+    // With the list closed the widget owns no Escape, held or not.
+    pressKey(input(), "Escape");
+    expect(list().hidden).toBe(true);
+    expect(pressKey(input(), "Escape", { repeat: true }).defaultPrevented).toBe(false);
+  });
+
   it("removes aria-activedescendant when closed", async () => {
     await mount();
     // Focusing opens the list; close it so the key reaches the closed-state handler.
@@ -2053,7 +2073,7 @@ describe("MultiSelectController", () => {
     const phrases = await captureSpeech({ container: root(), steps: 1 });
     expect(phrases).toEqual([
       "list, Selected",
-      "combobox, Fruits, has popup listbox, not expanded, autocomplete in list, 1 control",
+      "combobox, Fruits, not expanded, has popup listbox, autocomplete in list, 1 control",
     ]);
   });
 
@@ -2760,6 +2780,22 @@ describe("MultiSelectController", () => {
 
     expect(replacement.getAttribute("aria-expanded")).toBe("true");
     expect(replacement.getAttribute("aria-activedescendant")).toBe(activeId);
+  });
+
+  it("describes the widget to an input swapped in before the reconcile pass runs", async () => {
+    await mount();
+    controller().open();
+    const activeId = active();
+    const former = input();
+    const fresh = former.cloneNode() as HTMLInputElement;
+    fresh.setAttribute("aria-expanded", "false");
+    fresh.removeAttribute("aria-activedescendant");
+    former.replaceWith(fresh);
+    controller().inputTargetDisconnected(former);
+
+    expect(fresh.getAttribute("aria-expanded")).toBe("true");
+    expect(fresh.getAttribute("aria-activedescendant")).toBe(activeId);
+    await tick();
   });
 
   it("re-describes a closed widget on an input swapped in", async () => {
@@ -3943,6 +3979,50 @@ describe("MultiSelectController", () => {
     });
   });
 
+  it.each(["available", "disabled", "missing"])(
+    "moves focus before hiding an empty result with the input %s",
+    async (state) => {
+      await mount();
+      const region = document.createElement("div");
+      region.setAttribute("data-stimeo--multi-select-target", "empty");
+      const reset = document.createElement("button");
+      region.append(reset);
+      root().append(region);
+      await tick();
+      const field = input();
+      field.value = "zzz";
+      controller().filter();
+      expect(region.hidden).toBe(false);
+      reset.focus();
+      if (state === "disabled") field.disabled = true;
+      if (state === "missing") field.remove();
+      const destination = state === "available" ? field : root();
+      const observed: HTMLElement["hidden"][] = [];
+      destination.addEventListener("focus", () => observed.push(region.hidden));
+      controller().close();
+      expect(observed).toEqual([false]);
+      expect(document.activeElement).toBe(destination);
+      expect(region.hidden).toBe(true);
+      expect(list().hidden).toBe(true);
+      if (field.isConnected) expect(field.getAttribute("aria-expanded")).toBe("false");
+      expect(root().getAttribute("tabindex")).toBe(state === "available" ? null : "-1");
+      if (state === "missing") {
+        application = await restoreFromCache(application, (restored) =>
+          restored.register("stimeo--multi-select", MultiSelectController),
+        );
+        expect(destination.hasAttribute("tabindex")).toBe(false);
+        expect(root()).not.toBe(destination);
+        expect(root().hasAttribute("tabindex")).toBe(false);
+        return;
+      }
+      destination.blur();
+      expect(root().hasAttribute("tabindex")).toBe(false);
+      field.disabled = false;
+      field.focus();
+      expect(list().hidden).toBe(false);
+    },
+  );
+
   describe("the declared empty-state region", () => {
     /**
      * The region sits outside the listbox, whose children are its options, and
@@ -3988,9 +4068,43 @@ describe("MultiSelectController", () => {
         "[data-stimeo--multi-select-target='empty']",
       ) as HTMLElement;
 
+    it.each(["connected", "unloaded", "outside the widget"] as const)(
+      "moves focus before another owner stops showing the empty result (%s)",
+      async (state) => {
+        await mountEmpty();
+        const region = emptyRegion();
+        const reset = document.createElement("button");
+        region.append(reset);
+        const previous = document.createElement("button");
+        const next = document.createElement("button");
+        region.before(previous);
+        root().after(next);
+        const cover = new StateRegions({ whenTrue: () => [region] }, leaseHost("other-owner"));
+        expect(region.hidden).toBe(true);
+        cover.reflect(region, true);
+        if (state === "unloaded") application.unload("stimeo--multi-select");
+        if (state === "outside the widget") next.after(previous, region);
+        await tick();
+        expect(region.hidden).toBe(false);
+        reset.focus();
+        expect(document.activeElement).toBe(reset);
+
+        const destination = { connected: input(), unloaded: next, "outside the widget": previous }[
+          state
+        ];
+        const onFocus = vi.fn(() => region.hidden);
+        destination.addEventListener("focus", onFocus);
+        cover.release(region);
+        expect(onFocus).toHaveReturnedWith(false);
+        expect(region.hidden).toBe(true);
+        expect(document.activeElement).toBe(destination);
+      },
+    );
+
     it("hides a stale empty message when open is called without an input", async () => {
       await mountEmpty();
       root().querySelector("input")?.remove();
+      await tick();
       emptyRegion().hidden = false;
 
       controller().open();
@@ -4066,15 +4180,16 @@ describe("MultiSelectController", () => {
       expect(replacement.hidden).toBe(false);
     });
 
-    it("takes the region down when an open attempt finds the list target gone", async () => {
+    it("takes the region down once the list target an open attempt still had is gone", async () => {
       // Without a list the widget cannot be open, so the empty result it was
-      // showing no longer holds; the open attempt settles that side at once.
+      // showing no longer holds.
       await mountEmpty();
       filterTo("zzz");
       expect(emptyRegion().hidden).toBe(false);
 
       list().removeAttribute("data-stimeo--multi-select-target");
       input().dispatchEvent(new FocusEvent("focus"));
+      await tick();
 
       expect(emptyRegion().hidden).toBe(true);
       expect(root().hasAttribute("data-stimeo--multi-select-empty")).toBe(false);
@@ -4154,4 +4269,36 @@ describe("MultiSelectController", () => {
       expect(commits.seen).toEqual([container(), container()]);
     });
   });
+});
+
+/** What MultiSelectController writes, or reads, while the token of one of its targets is briefly away. */
+describe("MultiSelectController with a target that is briefly not one", () => {
+  const chooses = (chosen: boolean) => (controller: gap.Actions) => {
+    const option = byId("multi-select-opt-1");
+    if (option.getAttribute("aria-selected") !== String(chosen)) controller.toggleOption?.(option);
+  };
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "multi-select",
+      MultiSelectController,
+      (part) => `
+    <ul ${part("tags")} aria-label="Selected"></ul>
+    <button ${part("trigger")} type="button">Topics</button>
+    <ul ${part("list")} role="listbox" aria-label="Topics" aria-multiselectable="true">
+      ${optionOf("multi-select", 1)}
+    </ul>
+    <template ${part("tagTemplate")}>
+      <li data-stimeo--multi-select-target="tag">
+        <span data-stimeo--multi-select-target="label"></span>
+        <button type="button" aria-label="Remove {label}"
+                data-stimeo--multi-select-target="remove">×</button>
+      </li>
+    </template>`,
+      "",
+      {
+        tagTemplate: gap.read(chooses(true), chooses(false)),
+      },
+    ),
+  ]);
 });

@@ -1,18 +1,26 @@
 <%# Rebuilding the two scroll regions disconnects and reconnects their contents.
     The first region restores its saved sessionStorage offset. The second starts at the top.
-    Restoring the offset leaves focus unchanged. %>
-<div class="scroll-restore-demo" data-scroll-restore-demo>
+    Restoring the offset leaves focus unchanged.
+    demos--scroll-restore is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/scroll_restore.
+    Save it as app/javascript/controllers/demos/scroll_restore_controller.js.
+    It rebuilds the regions, and its button stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
+<div class="scroll-restore-demo" data-controller="demos--scroll-restore">
   <p><%= t("components.scroll_restore.demo.hint") %></p>
 
   <div class="scroll-restore-demo__toolbar">
-    <button type="button" class="scroll-restore-demo__rebuild" data-scroll-restore-remount>
+    <button type="button" class="scroll-restore-demo__rebuild" disabled autocomplete="off"
+            data-demos--scroll-restore-target="button"
+            data-action="click->demos--scroll-restore#rebuild
+                         turbo:morph-element->demos--scroll-restore#enable">
       <%= t("components.scroll_restore.demo.rebuild") %>
     </button>
   </div>
 
-  <%# demo.js captures this slot's HTML and swaps it out/in to fire the controller's
-      disconnect (save) → connect (restore) cycle, mirroring a Turbo navigation. %>
-  <div class="scroll-restore-demo__cols" data-scroll-restore-slot>
+  <%# Swapping what is in here for copies runs the disconnect (save) → connect (restore)
+      cycle of the library's controller, mirroring a Turbo navigation. %>
+  <div class="scroll-restore-demo__cols" data-demos--scroll-restore-target="regions">
     <div class="scroll-restore-demo__col">
       <p class="scroll-restore-demo__label" id="scroll-restore-with-label"><%= t(
         "components.scroll_restore.demo.with_label"

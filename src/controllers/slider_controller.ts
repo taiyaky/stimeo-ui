@@ -1,7 +1,8 @@
 import { Controller } from "@hotwired/stimulus";
 import { hasModifierChord, isReservedArrowChord, logicalArrowKey } from "../utils/arrow_step";
 import { setAttributeIfChanged } from "../utils/attribute_write";
-import { commitField, writeField } from "../utils/field_mirror";
+import { commitField, mirrorValue } from "../utils/field_mirror";
+import { HeldTarget } from "../utils/held_target";
 import { isRtl } from "../utils/logical_scroll";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
@@ -48,9 +49,10 @@ const FRACTION_PROPERTY = "--stimeo--slider-fraction";
  * changes at runtime — a Turbo morph or application code — moves the published
  * value, `reconcile` reports it once per batch with the same detail, so a
  * consumer can tell its user's move from the page's. Connecting reports
- * neither. A move handled before a page write is repainted reads the written
- * value, so its `change` covers the write as well, and a move that ends on the
- * value last published reports nothing. An event dispatched from script runs
+ * neither, except a value that a morph changed as it moved the slider. A move
+ * handled before a page write is repainted reads the written value, so its
+ * `change` covers the write as well, and a move that ends on the value last
+ * published reports nothing. An event dispatched from script runs
  * every listener with no microtask between them, so a write made just before
  * it, or by a listener that runs ahead of the slider, is handled that way. An
  * event the browser dispatches runs microtasks between the listeners it calls
@@ -118,12 +120,9 @@ export class SliderController extends Controller<HTMLElement> {
   static actions = ["onKeydown", "onPointerDown"] as const;
   static events = ["change", "reconcile"] as const;
 
-  declare readonly trackTarget: HTMLElement;
-  declare readonly thumbTarget: HTMLElement;
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly hasTrackTarget: boolean;
-  declare readonly hasThumbTarget: boolean;
-  declare readonly hasFieldTarget: boolean;
+  declare readonly trackTargets: HTMLElement[];
+  declare readonly thumbTargets: HTMLElement[];
+  declare readonly fieldTargets: HTMLInputElement[];
   declare minValue: number;
   declare maxValue: number;
   declare stepValue: number;
@@ -134,25 +133,39 @@ export class SliderController extends Controller<HTMLElement> {
   #drag: SliderDrag | null = null;
 
   /**
-   * The value last published: taken on connect, then moved by each user commit
-   * and by each repaint that reports a page-driven move.
+   * The value last published: taken on connect, unless a morph moved the slider,
+   * then moved by each user commit and by each repaint that reports a page-driven
+   * move.
    */
   #settled = 0;
 
+  /** The track a press is measured on. */
+  readonly #tracks = new HeldTarget(this, "track", () => this.trackTargets);
+  /** The thumb that shows the value, and the earlier ones still held. */
+  readonly #thumbs = new HeldTarget(this, "thumb", () => this.thumbTargets);
+  /** The form field that submits the value, and the earlier ones still held. */
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
+
   /** Collapses a morph that swaps several render Values into one repaint. */
-  readonly #repaint = new MorphRenderWatcher(() => this.#render());
+  readonly #repaint = new MorphRenderWatcher(() => this.#render(), { acrossMoves: true });
 
   /** The current track owns direction; incomplete markup falls back to the root. */
   get #directionElement(): HTMLElement {
-    return this.hasTrackTarget ? this.trackTarget : this.element;
+    return this.#tracks.resolve() ?? this.element;
   }
 
   /**
    * Renders the normalized value as the starting position without writing it
-   * back, and takes it as the baseline, so connecting reports nothing.
+   * back, and takes it as the baseline, so connecting reports nothing. As a morph
+   * moves the slider, both are left to the pass it resumes.
    */
   override connect(): void {
+    this.#tracks.connect();
+    this.#thumbs.connect();
+    this.#fields.connect();
+    const isResuming = this.#repaint.isResuming(this.element);
     this.#repaint.observe(this.element);
+    if (isResuming) return;
     this.#settled = this.#currentValue();
     this.#render();
   }
@@ -183,14 +196,15 @@ export class SliderController extends Controller<HTMLElement> {
     this.#repaint.schedule();
   }
 
-  /** Hydrates a thumb inserted or replaced at runtime with the current ARIA state. */
+  /**
+   * Hydrates a thumb inserted or replaced at runtime with the current ARIA state, and gives it
+   * a live drag that has no thumb left, also when it is the dragged one that comes back. One
+   * that waits behind another is left alone until it is the first.
+   */
   thumbTargetConnected(thumb: HTMLElement): void {
-    const value = this.#currentValue();
-    this.#renderThumb(thumb, value);
-    if (this.#drag && this.#drag.thumb === null) {
-      this.#drag.thumb = thumb;
-      thumb.focus();
-    }
+    if (thumb !== this.#thumbs.resolve()) return;
+    this.#renderThumb(thumb, this.#currentValue());
+    if (this.#drag?.left) this.#handOver(this.#drag, thumb);
     this.#repaint.schedule();
   }
 
@@ -200,21 +214,37 @@ export class SliderController extends Controller<HTMLElement> {
   }
 
   /** Brings the field that stays to the current value when an earlier one leaves. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     this.#repaint.schedule();
   }
 
   /**
-   * Drops the stale focus owner while allowing a live track gesture to continue,
-   * and brings the thumb that stays to the current value.
+   * Brings the thumb that stays to the current value, and gives it a live drag of the one that
+   * left. It hears of no arrival when it already waited behind that one.
    */
   thumbTargetDisconnected(thumb: HTMLElement): void {
-    if (this.#drag?.thumb === thumb) this.#drag.thumb = null;
+    this.#thumbs.depart(thumb);
+    if (this.#drag?.thumb === thumb) {
+      const next = this.#thumbs.resolve();
+      if (next) {
+        this.#renderThumb(next, this.#currentValue());
+        this.#handOver(this.#drag, next);
+      } else {
+        this.#drag.left = true;
+      }
+    }
     this.#repaint.schedule();
+  }
+
+  /** Takes hold of the track a pointer is measured on when it arrives. */
+  trackTargetConnected(): void {
+    this.#tracks.resolve();
   }
 
   /** Ends a gesture whose geometry target disappeared or ceased being a target. */
   trackTargetDisconnected(track: HTMLElement): void {
+    this.#tracks.depart(track);
     if (this.#drag?.track === track) this.#endDrag();
   }
 
@@ -267,9 +297,9 @@ export class SliderController extends Controller<HTMLElement> {
 
   /** Begins a pointer drag: sets the value and tracks subsequent movement. */
   onPointerDown(event: PointerEvent): void {
-    if (event.button !== 0 || this.#drag || !this.hasTrackTarget || !this.hasThumbTarget) return;
-    const track = this.trackTarget;
-    const thumb = this.thumbTarget;
+    const track = this.#tracks.resolve();
+    const thumb = this.#thumbs.resolve();
+    if (event.button !== 0 || this.#drag || !track || !thumb) return;
     // Resolve the direction once for the whole gesture: reading it per move
     // would query computed style on every frame, and a drag that flipped
     // mid-gesture would be incoherent anyway.
@@ -280,7 +310,7 @@ export class SliderController extends Controller<HTMLElement> {
     this.#commit(value);
     thumb.focus();
 
-    const drag: SliderDrag = { pointer: null, track, thumb };
+    const drag: SliderDrag = { pointer: null, track, thumb, left: false };
     drag.pointer = new OwnedPointerSession(event, track, {
       move: (move) => {
         if (!track.isConnected) {
@@ -332,8 +362,8 @@ export class SliderController extends Controller<HTMLElement> {
 
   /** Mirrors `value` into the optional form field, reporting only a user's move. */
   #mirrorField(value: number, notify: boolean): void {
-    if (!this.hasFieldTarget) return;
-    if (writeField(this.fieldTarget, String(value)) && notify) commitField(this.fieldTarget);
+    const field = mirrorValue(this.#fields, String(value));
+    if (field && notify) commitField(field);
   }
 
   /**
@@ -355,9 +385,7 @@ export class SliderController extends Controller<HTMLElement> {
 
   /** Reflects one normalized value on the current target and CSS output. */
   #renderValue(value: number): void {
-    if (this.hasThumbTarget) {
-      this.#renderThumb(this.thumbTarget, value);
-    }
+    this.#thumbs.show((thumb) => this.#renderThumb(thumb, value));
     this.#renderFraction(value);
   }
 
@@ -390,6 +418,18 @@ export class SliderController extends Controller<HTMLElement> {
   /** Shared range configuration; finite endpoints remain allowed off the grid. */
   get #steppedRange() {
     return { min: this.#safeMin, max: this.#safeMax, step: this.#safeStep };
+  }
+
+  /**
+   * Moves a live drag onto `thumb`, and the focus with it, unless the user has taken that to
+   * another element than the thumb the drag was on.
+   */
+  #handOver(drag: SliderDrag, thumb: HTMLElement): void {
+    const { activeElement, body } = thumb.ownerDocument;
+    const focused = activeElement === body || activeElement === drag.thumb;
+    drag.thumb = thumb;
+    drag.left = false;
+    if (focused) thumb.focus({ preventScroll: true });
   }
 
   /** Ends the current pointer session without dispatching another change. */
@@ -447,5 +487,8 @@ export class SliderController extends Controller<HTMLElement> {
 interface SliderDrag {
   pointer: OwnedPointerSession | null;
   readonly track: HTMLElement;
-  thumb: HTMLElement | null;
+  /** The thumb the drag is on. It can have left with none to follow it. */
+  thumb: HTMLElement;
+  /** Whether its thumb left with none to take its place, so the next first one takes it. */
+  left: boolean;
 }

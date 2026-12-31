@@ -1,21 +1,33 @@
 <%# Highlight-on-insert demo: the list runs in container (observe) mode, so the
-    controller highlights each <li> added to it. demo.js appends a row on click to
-    simulate a Turbo Stream append. demo.css styles the flash/fade transition using
-    the controller's data-highlight attribute. %>
-<div class="highlight-demo">
+    controller highlights each <li> added to it. demo.css styles the flash/fade
+    transition using the controller's data-highlight attribute.
+    demos--highlight is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/highlight.
+    Save it as app/javascript/controllers/demos/highlight_controller.js.
+    It appends a row on click to simulate a Turbo Stream append, and its button
+    stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
+<div
+  class="highlight-demo"
+  data-controller="demos--highlight"
+  data-demos--highlight-item-label-value="<%= t("components.highlight.demo.item") %>">
   <button
     type="button"
     class="demo-trigger"
-    data-highlight-add
-    data-item-label="<%= t("components.highlight.demo.item") %>">
+    disabled
+    autocomplete="off"
+    data-demos--highlight-target="button"
+    data-action="click->demos--highlight#add
+                 turbo:morph-element->demos--highlight#enable">
     <%= t("components.highlight.demo.add") %>
   </button>
   <ul
     class="highlight-demo__list"
     data-controller="stimeo--highlight"
+    data-demos--highlight-target="list"
     data-stimeo--highlight-observe-value="true">
-    <li><%= t("components.highlight.demo.item") %> 1</li>
-    <li><%= t("components.highlight.demo.item") %> 2</li>
+    <li id="highlight-demo-1"><%= t("components.highlight.demo.item") %> 1</li>
+    <li id="highlight-demo-2"><%= t("components.highlight.demo.item") %> 2</li>
   </ul>
   <p class="highlight-demo__note"><%= t("components.highlight.demo.note") %></p>
 </div>

@@ -1,8 +1,13 @@
 import { Controller } from "@hotwired/stimulus";
 import { actionSource } from "../utils/action_source";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
+import { AttributeLease } from "../utils/attribute_lease";
+import { isOwnTarget } from "../utils/held_target";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
 import { type StateReason, stateReasonFor } from "../utils/state_reason";
 import { StateRegions } from "../utils/state_regions";
+import { SurfaceLease } from "../utils/surface_lease";
 import { targetSelector } from "../utils/target_selector";
 
 /**
@@ -57,6 +62,11 @@ import { targetSelector } from "../utils/target_selector";
  *   event per pair that actually moved, so a second `expandAll` says nothing.
  *   The controller establishes no baseline of its own — a header and the panel it
  *   controls keep the state their markup carries — so a connection reports nothing.
+ * - A pair it moved stays as it is through a Turbo morph while the server renders the
+ *   panel's `hidden` as before, wherever the pair is among the others then: the panel's `id`
+ *   says which one it is. Another `hidden` of the server's decides the pair again, and what
+ *   the header shows follows the panel. Neither is reported.
+ * - A header or a panel that stops being a target gets back what its author wrote.
  */
 export class AccordionController extends Controller<HTMLElement> {
   static override targets = ["trigger", "panel", "expandedLabel", "collapsedLabel"];
@@ -68,23 +78,48 @@ export class AccordionController extends Controller<HTMLElement> {
   declare readonly expandedLabelTargets: HTMLElement[];
   declare readonly collapsedLabelTargets: HTMLElement[];
 
+  /** Owns `aria-expanded` on the headers whose panel was moved. */
+  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this);
+  /** Owns `hidden` on the panels that were moved. */
+  readonly #hidden = new SurfaceLease(this, (panel) =>
+    retreatFocus(
+      panel,
+      this.triggerTargets.find((each) => this.#panelFor(each) === panel),
+    ),
+  );
   /** Owns `hidden` on the label pair a header declares, narrowed to that header. */
   readonly #labels = new StateRegions(
-    {
-      whenTrue: () => this.expandedLabelTargets,
-      whenFalse: () => this.collapsedLabelTargets,
-    },
-    this.identifier,
+    { whenTrue: () => this.expandedLabelTargets, whenFalse: () => this.collapsedLabelTargets },
+    this,
   );
+  /** Brings every pair in line once with what a morph rendered. */
+  readonly #morphs = new MorphRenderWatcher(() => this.#settle());
+
+  /** Takes over the pairs a copy of the page carries, and follows the morphs from then on. */
+  override connect(): void {
+    this.#settle();
+    this.#morphs.observe(this.element);
+  }
+
+  override disconnect(): void {
+    this.#morphs.disconnect();
+  }
 
   /** Settles the label pair of a header as it joins the group. */
   triggerTargetConnected(trigger: HTMLButtonElement): void {
     this.#reflectLabels(trigger);
   }
 
-  /** Gives a header that no longer resolves as a trigger the label pair its author wrote. */
+  /** Gives a header that no longer resolves as a trigger what its author wrote. */
   triggerTargetDisconnected(trigger: HTMLButtonElement): void {
-    if (!this.triggerTargets.includes(trigger)) this.#labels.release(trigger);
+    if (isOwnTarget(this, this.triggerTargets, trigger)) return;
+    this.#expanded.return(trigger);
+    this.#labels.release(trigger);
+  }
+
+  /** Gives a panel that no longer resolves as one the `hidden` its author wrote. */
+  panelTargetDisconnected(panel: HTMLElement): void {
+    if (!isOwnTarget(this, this.panelTargets, panel)) this.#hidden.return(panel);
   }
 
   /** Settles the pair of the header an arriving expanded half belongs to. */
@@ -134,21 +169,50 @@ export class AccordionController extends Controller<HTMLElement> {
     }
   }
 
-  /** Reflects one header/panel pair's state through `aria-expanded` + `hidden`. */
+  /**
+   * Reflects one header/panel pair's state through `aria-expanded` + `hidden`. The modals open
+   * inside a panel close before it does, and focus inside goes to its header.
+   */
   #setExpanded(
     trigger: HTMLButtonElement,
     panel: HTMLElement,
     open: boolean,
     reason: StateReason,
   ): void {
+    if (!open) retreatFocus(panel, trigger);
     const was = trigger.getAttribute("aria-expanded") === "true";
-    trigger.setAttribute("aria-expanded", open ? "true" : "false");
-    panel.hidden = !open;
+    this.#expanded.write(trigger, String(open));
+    this.#show(panel, open);
     this.#labels.reflect(trigger, open);
     if (was === open) return;
     const detail = { reason, index: this.triggerTargets.indexOf(trigger), trigger, panel };
     if (open) this.dispatch("open", { detail, cancelable: false });
     else this.dispatch("close", { detail, cancelable: false });
+  }
+
+  /** Writes whether a panel is open; one that stays closed keeps its kind of `hidden`. */
+  #show(panel: HTMLElement, open: boolean): void {
+    this.#hidden.write(panel, open ? null : (panel.getAttribute("hidden") ?? ""));
+  }
+
+  /**
+   * Brings the headers in line with the panels of the pairs this controller moved, and every
+   * label pair with its header. A panel says what was asked of it last, whatever hides it since,
+   * unless a morph put another `hidden` of the server's there. A pair never moved is the page's.
+   */
+  #settle(): void {
+    for (const trigger of this.triggerTargets) {
+      const panel = this.#panelFor(trigger);
+      const asked = panel ? this.#hidden.written(panel) : undefined;
+      if (panel && (asked !== undefined || this.#expanded.written(trigger) !== undefined)) {
+        const isRendered = this.#hidden.displaced(panel);
+        const open = asked === undefined || isRendered ? !panel.hidden : asked === null;
+        if (isRendered && !open) dismissWithin([panel]);
+        if (isRendered) this.#show(panel, open);
+        this.#expanded.write(trigger, String(open));
+      }
+      this.#reflectLabels(trigger);
+    }
   }
 
   /** Shows the half of a header's label pair that belongs to its `aria-expanded`. */

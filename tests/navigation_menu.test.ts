@@ -8,7 +8,8 @@ import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import * as gap from "./helpers/target_gap";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /*
  * Behavioral tests for `NavigationMenuController`: the APG disclosure
@@ -284,7 +285,7 @@ describe("NavigationMenuController", () => {
     expect(panelHidden("p1")).toBe(false);
   });
 
-  it("releases the dismissal listeners on disconnect", () => {
+  it("releases the dismissal listeners on disconnect", async () => {
     byId("t1").click();
     const nav = document.querySelector(
       "[data-controller='stimeo--navigation-menu']",
@@ -294,6 +295,7 @@ describe("NavigationMenuController", () => {
       "stimeo--navigation-menu",
     );
     controller?.disconnect();
+    await flushMicrotasks();
     document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     expect(panelHidden("p1")).toBe(false); // a surviving listener would have closed it
     keyboardPress(byId("t1"), "Escape");
@@ -514,6 +516,29 @@ describe("NavigationMenuController with openOnHover", () => {
     }
   });
 
+  it("returns focus to the trigger that opened the panel, past another that names it", async () => {
+    byId("t1").insertAdjacentHTML(
+      "afterend",
+      `<button id="more" data-stimeo--navigation-menu-target="trigger"
+               aria-expanded="false" aria-controls="p1">More products</button>`,
+    );
+    await tick();
+    vi.useFakeTimers();
+    try {
+      enter("more");
+      vi.advanceTimersByTime(150);
+      (byId("p1").querySelector("a") as HTMLElement).focus();
+
+      enter("t2");
+      vi.advanceTimersByTime(150);
+
+      expect([byId("p1").hidden, byId("p2").hidden]).toEqual([true, false]);
+      expect(document.activeElement).toBe(byId("more"));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores a click on a trigger whose panel the pointer is holding open", () => {
     vi.useFakeTimers();
     try {
@@ -675,7 +700,7 @@ describe("NavigationMenuController with openOnHover", () => {
     try {
       enter("t1");
       vi.advanceTimersByTime(150);
-      later.activate(document, { onDismiss: () => dismissed.push("later") });
+      later.activate(document, { onDismiss: () => dismissed.push("later"), regions: () => [] });
 
       enter("t1");
       vi.advanceTimersByTime(150);
@@ -750,7 +775,7 @@ describe("NavigationMenuController with openOnHover", () => {
     ["panel", "p1", "panelTargetDisconnected"],
   ] as const)("unwires a %s that leaves the targets", (_kind, id, callback) => {
     byId(id).removeAttribute("data-stimeo--navigation-menu-target");
-    controller()[callback]();
+    controller()[callback](byId(id));
 
     vi.useFakeTimers();
     try {
@@ -772,7 +797,7 @@ describe("NavigationMenuController with openOnHover", () => {
       expect(ledger.live(departed).map(({ type }) => type)).toEqual(["mouseenter", "mouseleave"]);
 
       departed.removeAttribute("data-stimeo--navigation-menu-target");
-      controller().triggerTargetDisconnected();
+      controller().triggerTargetDisconnected(departed);
 
       expect(ledger.live(departed)).toEqual([]);
       expect(ledger.live(byId("t2")).map(({ type }) => type)).toEqual(["mouseenter", "mouseleave"]);
@@ -1016,11 +1041,12 @@ describe("NavigationMenuController after the Stimulus definition is unloaded", (
     }
   });
 
-  it("drops a hover reservation made just before the teardown", () => {
+  it("drops a hover reservation made just before the teardown", async () => {
     vi.useFakeTimers();
     try {
       byId("t1").dispatchEvent(new MouseEvent("mouseenter")); // open scheduled
       unload();
+      await flushMicrotasks();
       vi.advanceTimersByTime(300);
       expect(byId("p1").hidden).toBe(true);
     } finally {
@@ -2719,5 +2745,26 @@ describe("NavigationMenuController with a nested pair marked during a click", ()
 
       expect(capture.names()).toEqual(["open"]);
     },
+  );
+});
+
+/** What NavigationMenuController reads while the token of one of its targets is briefly away. */
+describe("NavigationMenuController with a target that is briefly not one", () => {
+  const trigger = (id: string) =>
+    `<li><button id="${id}" type="button" aria-expanded="false"
+                 data-stimeo--navigation-menu-target="trigger"
+                 data-action="keydown->stimeo--navigation-menu#onTriggerKeydown">${id}</button></li>`;
+
+  gap.describeTargetGap(
+    gap.gapCases(
+      "navigation-menu",
+      NavigationMenuController,
+      (part) => `
+    <ul ${part("list")} style="direction: rtl">
+      ${trigger("one")}${trigger("two")}${trigger("three")}
+    </ul>`,
+      "",
+      { list: gap.read(gap.keys("ArrowRight", "one"), gap.keys("ArrowLeft", "three")) },
+    ),
   );
 });

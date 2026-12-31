@@ -1,8 +1,11 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StickToBottomController } from "../src/controllers/stick_to_bottom_controller";
+import { StateRegions } from "../src/utils/state_regions";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
+import { leaseHost } from "./helpers/lease_host";
+import { FakeResizeObserver } from "./helpers/resize_observer";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
@@ -28,31 +31,6 @@ const setReducedMotion = (reduce: boolean) => {
     onchange: null,
   })) as unknown as typeof window.matchMedia;
 };
-
-/** Minimal controllable ResizeObserver double, so the deferred jump is observable. */
-class FakeResizeObserver implements ResizeObserver {
-  static instances: FakeResizeObserver[] = [];
-  readonly observed = new Set<Element>();
-  readonly #callback: ResizeObserverCallback;
-
-  constructor(callback: ResizeObserverCallback) {
-    this.#callback = callback;
-    FakeResizeObserver.instances.push(this);
-  }
-  observe(element: Element): void {
-    this.observed.add(element);
-  }
-  unobserve(element: Element): void {
-    this.observed.delete(element);
-  }
-  disconnect(): void {
-    this.observed.clear();
-  }
-  /** Test helper: notify as if the observed element gained (or changed) its box. */
-  trigger(): void {
-    this.#callback([], this);
-  }
-}
 
 describe("StickToBottomController", () => {
   let application: Application;
@@ -847,6 +825,149 @@ describe("StickToBottomController", () => {
       controller().scrollToBottom();
       expect(box().hasAttribute("data-pinned")).toBe(false); // the container never arrived
       expect(jump().hidden).toBe(true); // the arrival is acknowledged all the same
+    });
+
+    it.each(["connected", "unloaded", "target removed"])(
+      "chooses the retreat for the current owner of a shared jump button (%s)",
+      async (state) => {
+        setupWithRegion("hidden");
+        setGeom(1000, 400, 100);
+        await start();
+        const following = document.createElement("button");
+        const preferred = document.createElement("button");
+        document.body.append(following, preferred);
+        const beforeHide = vi.fn(() => preferred.focus());
+        const cover = new StateRegions(
+          { whenTrue: () => [jump()], beforeHide },
+          leaseHost("cover"),
+        );
+        cover.reflect(box(), true);
+        jump().focus();
+        if (state === "unloaded") application.unload("stimeo--stick-to-bottom");
+        if (state === "target removed")
+          jump().removeAttribute("data-stimeo--stick-to-bottom-target");
+        await tick();
+        expect(document.activeElement).toBe(jump());
+        cover.release(box());
+        expect(jump().hidden).toBe(true);
+        expect(document.activeElement).toBe(state === "connected" ? box() : preferred);
+        expect(beforeHide).toHaveBeenCalledTimes(state === "connected" ? 0 : 1);
+        following.focus();
+        expect(box().hasAttribute("tabindex")).toBe(false);
+      },
+    );
+
+    it("leaves focus on a covered button until releasing the cover hides it", async () => {
+      setupWithRegion("hidden");
+      setGeom(1000, 400, 100);
+      await start();
+      box().scrollTo = vi.fn();
+      await appendChild();
+      const cover = new StateRegions({ whenTrue: () => [jump()] }, leaseHost("cover"));
+      cover.reflect(box(), true);
+      jump().focus();
+      const seen: HTMLElement["hidden"][] = [];
+      box().addEventListener("focus", () => seen.push(jump().hidden));
+      controller().scrollToBottom();
+      expect(jump().hidden).toBe(false);
+      expect(document.activeElement).toBe(jump());
+      expect(seen).toEqual([]);
+      cover.release(box());
+      expect(seen).toEqual([false]);
+      expect(jump().hidden).toBe(true);
+      expect(document.activeElement).toBe(box());
+    });
+
+    it("moves focus without scrolling before hiding every region, then returns the loan", async () => {
+      setupWithRegion("hidden");
+      const other = jump().cloneNode(true) as HTMLElement;
+      other.removeAttribute("id");
+      box().append(other);
+      setGeom(1000, 400, 100);
+      await start();
+      box().scrollTo = vi.fn();
+      await appendChild();
+      jump().focus();
+      const focus = vi.spyOn(box(), "focus");
+      const hidden: HTMLElement["hidden"][] = [];
+      box().addEventListener("focus", () => hidden.push(jump().hidden, other.hidden));
+      controller().scrollToBottom();
+
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(hidden).toEqual([false, false]);
+      expect(box().hasAttribute("data-has-new")).toBe(false);
+      expect(jump().hidden).toBe(true);
+      expect(other.hidden).toBe(true);
+      expect(document.activeElement).toBe(box());
+      expect(box().getAttribute("tabindex")).toBe("-1");
+      box().blur();
+      expect(box().hasAttribute("tabindex")).toBe(false);
+    });
+
+    it.each(["0", "-1", "3"])(
+      "leaves the log's authored tabindex=%s alone on pin",
+      async (index) => {
+        setupWithRegion("hidden", `tabindex="${index}"`);
+        setGeom(1000, 400, 100);
+        await start();
+        await appendChild();
+        jump().focus();
+        setGeom(1100, 400, 700);
+        box().dispatchEvent(new Event("scroll"));
+        expect(jump().hidden).toBe(true);
+        expect(document.activeElement).toBe(box());
+        expect(box().getAttribute("tabindex")).toBe(index);
+        expect(box().hasAttribute("data-stimeo--stick-to-bottom-tabindex-loan")).toBe(false);
+        box().blur();
+        expect(box().getAttribute("tabindex")).toBe(index);
+      },
+    );
+
+    it("drops its loan on disconnect, keeping an override made while the log held focus", async () => {
+      setupWithRegion("hidden");
+      setGeom(1000, 400, 100);
+      await start();
+      box().scrollTo = vi.fn();
+      await appendChild();
+      jump().focus();
+      controller().scrollToBottom();
+      expect(box().getAttribute("tabindex")).toBe("-1");
+      box().tabIndex = 0;
+      controller().disconnect();
+      expect(box().getAttribute("tabindex")).toBe("0");
+      expect(box().hasAttribute("data-stimeo--stick-to-bottom-tabindex-loan")).toBe(false);
+    });
+
+    it("reclaims a saved loan without moving focus outside the region", async () => {
+      setupWithRegion("", 'tabindex="-1" data-stimeo--stick-to-bottom-tabindex-loan="-1"');
+      const other = document.createElement("button");
+      box().append(other);
+      other.focus();
+      await start();
+      expect(jump().hidden).toBe(true);
+      expect(document.activeElement).toBe(other);
+      expect(box().hasAttribute("tabindex")).toBe(false);
+    });
+
+    it("returns a loan immediately if the log cannot take focus", async () => {
+      setupWithRegion();
+      jump().focus();
+      const focus = vi.spyOn(box(), "focus").mockImplementation(() => {});
+      await start();
+      expect(focus).toHaveBeenCalledOnce();
+      expect(box().hasAttribute("tabindex")).toBe(false);
+      expect(jump().hidden).toBe(true);
+    });
+
+    it("moves focus for a newly declared region before hiding it", async () => {
+      setupWithRegion();
+      jump().removeAttribute("data-stimeo--stick-to-bottom-target");
+      await start();
+      jump().focus();
+      jump().setAttribute("data-stimeo--stick-to-bottom-target", "hasNew");
+      await tick();
+      expect(document.activeElement).toBe(box());
+      expect(jump().hidden).toBe(true);
     });
 
     it("syncs a region that arrives while the flag is already up", async () => {

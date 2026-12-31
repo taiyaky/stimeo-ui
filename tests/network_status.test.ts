@@ -350,8 +350,8 @@ describe("NetworkStatusController", () => {
       "stimeo--network-status",
     ) as NetworkStatusController;
     controller.disconnect();
-    // The disconnected controller leaves the banner visible after the auto-hide deadline.
-    vi.advanceTimersByTime(5000);
+    // Within the microtask no `connect()` completes a move, so the timer goes with the controller.
+    await vi.advanceTimersByTimeAsync(5000);
     expect(banner.hidden).toBe(false);
     vi.useRealTimers();
   });

@@ -8,6 +8,7 @@
   data-stimeo--dismissible-mode-value="hide"
   data-stimeo--dismissible-close-on-escape-value="true">
   <div
+    id="dismissible-banner"
     class="dismissible__banner"
     role="status"
     data-stimeo--dismissible-target="root">
@@ -21,7 +22,8 @@
       <span aria-hidden="true">×</span>
     </button>
   </div>
-  <a class="dismissible__after" href="#" data-stimeo--dismissible-target="fallback">
+  <a class="dismissible__after" href="<%= components_path %>"
+     data-stimeo--dismissible-target="fallback">
     <%= t("components.dismissible.demo.fallback") %>
   </a>
 </div>

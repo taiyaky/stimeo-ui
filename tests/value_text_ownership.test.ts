@@ -1,9 +1,11 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, describe, expect, it } from "vitest";
 import { MeterController } from "../src/controllers/meter_controller";
+import { PasswordStrengthController } from "../src/controllers/password_strength_controller";
 import { ProgressController } from "../src/controllers/progress_controller";
 import { AttributeLease } from "../src/utils/attribute_lease";
-import { query } from "./helpers/dom";
+import { byId, query } from "./helpers/dom";
+import { leaseHost } from "./helpers/lease_host";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
 
@@ -124,7 +126,7 @@ describe.each([
 
   it("keeps the latest base reading beneath another owner's temporary text", async () => {
     await start();
-    const overlay = new AttributeLease("aria-valuetext", "temporary-reading");
+    const overlay = new AttributeLease("aria-valuetext", leaseHost("temporary-reading"));
     overlay.write(root(), "Temporary text");
     set(60);
     expect(root().getAttribute("aria-valuetext")).toBe("Temporary text");
@@ -191,6 +193,99 @@ describe.each([
     root().setAttribute("aria-valuetext", "40%");
     set(70);
     expect(root().getAttribute("aria-valuetext")).toBe("40%");
+  });
+});
+
+/** One meter element serves Password Strength and Meter, and the page writes its text between them. */
+describe("the value text of a meter Password Strength and Meter share", () => {
+  const TEMPLATE = "data-stimeo--meter-value-text-value";
+  let application: Application;
+  const text = () => byId("meter").getAttribute("aria-valuetext");
+
+  const type = async (password: string) => {
+    const input = byId("password") as HTMLInputElement;
+    input.value = password;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+  };
+  const setTemplate = async (template: string | null) => {
+    if (template === null) byId("meter").removeAttribute(TEMPLATE);
+    else byId("meter").setAttribute(TEMPLATE, template);
+    await tick();
+  };
+
+  /** Both contracts on one element, with a Meter segment named like the strength level "weak". */
+  const start = async (attributes = "") => {
+    document.body.innerHTML = `<div data-controller="stimeo--password-strength">
+      <label for="password">Password</label>
+      <input id="password" type="password" data-stimeo--password-strength-target="input"
+        data-action="input->stimeo--password-strength#evaluate">
+      <div id="meter" role="meter" aria-label="Password strength" ${attributes}
+        data-stimeo--password-strength-target="meter" data-controller="stimeo--meter"
+        data-action="reading:set->stimeo--meter#setValue"
+        data-stimeo--meter-max-value="4" data-stimeo--meter-value-value="1"
+        data-stimeo--meter-low-value="1" data-stimeo--meter-state-labels-value='{"low":"weak"}'></div>
+    </div>`;
+    application = Application.start();
+    application.register("stimeo--password-strength", PasswordStrengthController);
+    application.register("stimeo--meter", MeterController);
+    await tick();
+  };
+
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.innerHTML = "";
+  });
+
+  it.each([
+    ["the same text", "{state}", "weak"],
+    ["another text", "Level: {state}", "Level: weak"],
+  ])(
+    "stays the page's once Meter wrote %s over it and both let go",
+    async (_, template, written) => {
+      await start();
+      await type("abc");
+      expect(text()).toBe("weak");
+      byId("meter").setAttribute("aria-valuetext", "Too short");
+
+      await setTemplate(template);
+      expect(text()).toBe(written);
+      await setTemplate(null);
+      await type("");
+
+      expect(text()).toBe("Too short");
+    },
+  );
+
+  it.each([
+    ["the same text", "{state}", "weak"],
+    ["another text", "Level: {state}", "Level: weak"],
+  ])(
+    "stays removed once Password Strength wrote after Meter had %s and both let go",
+    async (_, template, written) => {
+      await start(`aria-valuetext="Author" ${TEMPLATE}="${template}"`);
+      expect(text()).toBe(written);
+      byId("meter").removeAttribute("aria-valuetext");
+
+      await type("abc");
+      expect(text()).toBe("weak");
+      await type("");
+      await setTemplate(null);
+
+      expect(text()).toBeNull();
+    },
+  );
+
+  it("stays removed across a Meter reading while Password Strength shows the same text", async () => {
+    await start(`aria-valuetext="Author" ${TEMPLATE}="{state}"`);
+    byId("meter").removeAttribute("aria-valuetext");
+    await type("abc");
+
+    byId("meter").dispatchEvent(new CustomEvent("reading:set", { detail: { value: 0 } }));
+    expect(text()).toBe("weak");
+    await type("");
+
+    expect(text()).toBeNull();
   });
 });
 

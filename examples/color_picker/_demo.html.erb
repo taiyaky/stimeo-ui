@@ -1,60 +1,76 @@
 <%# Hue, saturation and lightness have separate sliders. Each slider takes its
     localized value text from data-value-text. The controller keeps the sliders
-    and hex field in sync and sets --stimeo--color for the preview. %>
-<div
-  class="color-picker"
-  data-controller="stimeo--color-picker"
-  data-stimeo--color-picker-value-value="#3366cc">
+    and hex field in sync and sets --stimeo--color for the preview. The id of
+    the hex field keeps text that is still being typed across a Turbo morph.
+    demos--color-picker and demos--field-readout are controllers of the demos, not part
+    of stimeo-ui. The source of both files is in the JS tab at
+    https://stimeo-labs.com/components/color_picker.
+    Save them as app/javascript/controllers/demos/color_picker_controller.js and
+    app/javascript/controllers/demos/field_readout_controller.js. %>
+<div data-controller="demos--field-readout"
+     data-demos--field-readout-empty-value="<%= t("catalog.readout.empty") %>"
+     data-action="change->demos--field-readout#update
+                  stimeo--color-picker:reconcile->demos--field-readout#update">
   <div
-    class="color-picker__preview"
-    data-stimeo--color-picker-target="preview"
-    aria-hidden="true"></div>
+    class="color-picker"
+    data-controller="stimeo--color-picker demos--color-picker"
+    data-action="stimeo--color-picker:change->demos--color-picker#moveThumbs
+                 stimeo--color-picker:reconcile->demos--color-picker#moveThumbs"
+    data-stimeo--color-picker-value-value="#3366cc">
+    <div
+      class="color-picker__preview"
+      data-stimeo--color-picker-target="preview"
+      aria-hidden="true"></div>
 
-  <div class="color-picker__channels">
-    <% { hue: [t("components.color_picker.demo.hue"), 360, 210],
-         saturation: [t("components.color_picker.demo.saturation"), 100, 60],
-         lightness: [t("components.color_picker.demo.lightness"), 100, 50] }
-       .each do |channel, (label, max, now)| %>
-      <div class="color-picker__channel">
-        <span class="color-picker__channel-label"><%= label %></span>
-        <div
-          class="color-picker__track color-picker__track--<%= channel %>"
-          role="slider"
-          aria-label="<%= label %>"
-          data-channel="<%= channel %>"
-          data-value-text="<%= t("components.color_picker.demo.value_text.#{channel}") %>"
-          tabindex="0"
-          aria-valuemin="0"
-          aria-valuemax="<%= max %>"
-          aria-valuenow="<%= now %>"
-          data-stimeo--color-picker-target="slider"
-          data-action="
-            keydown->stimeo--color-picker#onKeydown
-            pointerdown->stimeo--color-picker#onPointerDown">
-          <span class="color-picker__thumb" aria-hidden="true"></span>
+    <div class="color-picker__channels">
+      <% { hue: [t("components.color_picker.demo.hue"), 360, 210],
+           saturation: [t("components.color_picker.demo.saturation"), 100, 60],
+           lightness: [t("components.color_picker.demo.lightness"), 100, 50] }
+         .each do |channel, (label, max, now)| %>
+        <div class="color-picker__channel">
+          <span class="color-picker__channel-label"><%= label %></span>
+          <div
+            class="color-picker__track color-picker__track--<%= channel %>"
+            role="slider"
+            aria-label="<%= label %>"
+            data-channel="<%= channel %>"
+            data-value-text="<%= t("components.color_picker.demo.value_text.#{channel}") %>"
+            tabindex="0"
+            aria-valuemin="0"
+            aria-valuemax="<%= max %>"
+            aria-valuenow="<%= now %>"
+            data-stimeo--color-picker-target="slider"
+            data-demos--color-picker-target="slider"
+            data-action="
+              keydown->stimeo--color-picker#onKeydown
+              pointerdown->stimeo--color-picker#onPointerDown
+              turbo:morph-element->demos--color-picker#updateThumbs">
+            <span class="color-picker__thumb" aria-hidden="true"></span>
+          </div>
         </div>
-      </div>
-    <% end %>
+      <% end %>
+    </div>
+
+    <label class="color-picker__hex">
+      <span><%= t("components.color_picker.demo.hex") %></span>
+      <input class="demo-input"
+        id="color-picker-hex"
+        type="text"
+        inputmode="text"
+        aria-label="<%= t("components.color_picker.demo.hex") %>"
+        value="#3366cc"
+        data-stimeo--color-picker-target="hex"
+        data-action="change->stimeo--color-picker#onHexInput" />
+    </label>
+
+    <input type="hidden" name="brand_color" data-stimeo--color-picker-target="field" />
   </div>
 
-  <label class="color-picker__hex">
-    <span><%= t("components.color_picker.demo.hex") %></span>
-    <input
-      type="text"
-      inputmode="text"
-      aria-label="<%= t("components.color_picker.demo.hex") %>"
-      value="#3366cc"
-      data-stimeo--color-picker-target="hex"
-      data-action="change->stimeo--color-picker#onHexInput" />
-  </label>
-
-  <input type="hidden" name="brand_color" data-stimeo--color-picker-target="field" />
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.field") %></span>
+    <span class="demo-readout__value" data-demos--field-readout-target="output"
+          data-action="turbo:morph-element->demos--field-readout#update">—</span>
+  </p>
 </div>
-
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.field") %></span>
-  <span class="demo-readout__value" data-readout
-        data-empty-text="<%= t("catalog.readout.empty") %>">—</span>
-</p>

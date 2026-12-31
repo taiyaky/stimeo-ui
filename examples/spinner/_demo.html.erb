@@ -1,7 +1,9 @@
 <%# Start and Stop update aria-busy on the controlled region. The shared announcer
     receives the loading and ready messages. The delay and minimum display time
-    control the visibility of the indicator. %>
+    control the visibility of the indicator. The id lets a Turbo morph tell that this is
+    still the same spinner, so a load in progress goes on. %>
 <div
+  id="spinner-demo"
   class="spinner-demo"
   data-controller="stimeo--spinner"
   data-stimeo--spinner-delay-value="150"

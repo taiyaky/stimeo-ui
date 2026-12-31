@@ -1,15 +1,18 @@
 import { Controller } from "@hotwired/stimulus";
 import { AttributeLease } from "../utils/attribute_lease";
-import { BlurDeferral } from "../utils/blur_deferral";
 import { validSelector } from "../utils/declared_value";
+import { DetachGate } from "../utils/detach_gate";
+import type { TabStopElement } from "../utils/focus_candidate";
 import { FrameCoalescer } from "../utils/frame_coalescer";
+import { HeldTarget } from "../utils/held_target";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { prefersReducedMotion } from "../utils/reduced_motion";
+import { retreatFocus, retreatFromCopy } from "../utils/retreat_focus";
 import { resolveScrollSource, type ScrollSource, scrollOffset } from "../utils/scroll_source";
-import { TabindexLoan } from "../utils/tabindex_loan";
+import { TemporaryFocus } from "../utils/temporary_focus";
 
 /** Default scroll threshold in px, and what a non-finite declaration falls back to. */
 const DEFAULT_OFFSET = 400;
@@ -21,10 +24,10 @@ const DEFAULT_OFFSET = 400;
  * practice.
  *
  * Markup contract (identifier: `stimeo--scroll-visibility`):
- *   <div data-controller="stimeo--scroll-visibility"
+ *   <div id="scrolling" data-controller="stimeo--scroll-visibility"
  *        data-stimeo--scroll-visibility-offset-value="400"
  *        data-stimeo--scroll-visibility-mode-value="offset">
- *     <button type="button" hidden
+ *     <button id="to-top" type="button" hidden
  *             data-stimeo--scroll-visibility-target="element"
  *             data-action="click->stimeo--scroll-visibility#toTop">Back to top</button>
  *   </div>
@@ -58,16 +61,19 @@ const DEFAULT_OFFSET = 400;
  * resolved now; the position found there is a baseline rather than a movement, and
  * the visibility is decided again from it. A selector (`root`, `focusSelector`) or
  * a threshold that cannot be parsed reads as its default, keeping the rest of the
- * element alive. **A scroll never hides the control while it owns focus**: that
- * hide waits for it to blur and is decided again from the scroll position at that
- * moment. `toTop` honors `prefers-reduced-motion` by forcing an
- * instant jump independently of the consumer's CSS `scroll-behavior`, and can
- * move focus to a `focusSelector` target (given `tabindex="-1"` if needed, and
- * focused without scrolling so the smooth scroll survives) to keep keyboard
- * users oriented after the scroll. A live disconnect removes only a
- * `tabindex="-1"` this controller instance added; authored tabindex values
- * remain. This teardown does not claim to rewrite a Turbo cache snapshot that
- * was cloned before disconnect.
+ * element alive. Before hiding a focused control or its contents, focus moves
+ * to the first available destination: the current `focusSelector`, scroll
+ * container, controller element, following Tab stop, or preceding Tab stop.
+ * The document body is the last resort. The focus move preserves the scroll
+ * position. An explicit destination that needs a temporary `tabindex="-1"`
+ * returns it on blur or disconnect, preserving authored values. `toTop` scrolls
+ * instantly under `prefers-reduced-motion` even when the page sets a smooth CSS
+ * scroll behavior, and optionally focuses the current `focusSelector` target
+ * without interrupting the scroll.
+ *
+ * **A Turbo morph leaves the element as it is**, so a shown button keeps the focus it has, where
+ * its authored `id` or `data-value` identifies it and every present key matches. With neither key,
+ * the morph writes the server's `hidden` before the controller restores visibility.
  */
 export class ScrollVisibilityController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
@@ -87,9 +93,7 @@ export class ScrollVisibilityController extends Controller<HTMLElement> {
   static actions = ["toTop"] as const;
   static events = ["change"] as const;
 
-  declare readonly elementTarget: HTMLElement;
   declare readonly elementTargets: HTMLElement[];
-  declare readonly hasElementTarget: boolean;
 
   declare offsetValue: number;
   declare modeValue: string;
@@ -109,35 +113,34 @@ export class ScrollVisibilityController extends Controller<HTMLElement> {
   #scrollSource: ScrollSource = window;
   /** The scroll listener on the current source; a move to another source releases it first. */
   readonly #scrollListeners = new ListenerSet();
-  /**
-   * Gates the declaration callbacks to the connected window.
-   *
-   * Stimulus delivers a Value callback ahead of `connect()` and again for every
-   * runtime change; without the gate, merely connecting would evaluate — and
-   * announce — before `connect()` runs its own first reflection.
-   */
-  #connected = false;
   /** Validated threshold; a non-finite declaration reads as the default. */
   #offset = DEFAULT_OFFSET;
   /** Validated `root` selector; an unparsable declaration reads as absent. */
   #rootSelector = "";
   /** Validated `focusSelector`; an unparsable declaration reads as absent. */
   #focusSelector = "";
-  /** Focus targets this instance lent a `tabindex` to. */
-  readonly #tabindex = new TabindexLoan("-1", this.identifier);
+  /** Loans focus destinations a tabindex while they need it. */
+  readonly #temporary = new TemporaryFocus(this.identifier);
   /** Owns the `hidden` written on each control, so one that departs gets its own back. */
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
-  /**
-   * The hide held back while the control itself owns focus.
-   *
-   * Completing the deferral re-runs the ordinary evaluation rather than applying
-   * the stale decision: by the time focus leaves, the scroll position may have
-   * moved back past the threshold.
-   */
-  readonly #pendingHide = new BlurDeferral((): void => {
-    if (this.#connected) this.#evaluate();
+  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this, {
+    restoredHide: retreatFromCopy,
   });
-
+  /** Owns the visibility hook on the controller element. */
+  readonly #state = new AttributeLease<HTMLElement>("data-state", this);
+  /** Tells an in-page move, which keeps the visibility, from a real detach. */
+  readonly #gate = new DetachGate();
+  /** The visibility a move carries over to the next connection. */
+  #carried: boolean | null = null;
+  /** The control that is shown and hidden, and the earlier ones still held. */
+  readonly #elements = new HeldTarget(
+    this,
+    "element",
+    () => this.elementTargets,
+    (element) =>
+      this.#hidden.return(element, () => {
+        if (!element.hidden) this.#retreat(element);
+      }),
+  );
   readonly #onScroll = (): void => this.#frames.schedule(() => this.#evaluate());
 
   /**
@@ -150,42 +153,40 @@ export class ScrollVisibilityController extends Controller<HTMLElement> {
   });
 
   override connect(): void {
-    this.#tabindex.reclaimWithin(document);
+    this.#visible = this.#carried;
+    this.#elements.connect();
+    this.#temporary.reclaimWithin(document);
     this.#morphRender.observe(this.element);
     this.#listenTo(resolveScrollSource(this.#rootSelector));
     this.#evaluate(false);
-    this.#connected = true;
   }
 
   override disconnect(): void {
     this.#morphRender.disconnect();
-    this.#connected = false;
     this.#scrollListeners.dispose();
     this.#frames.cancel();
-    this.#pendingHide.releaseAll();
-    this.#tabindex.returnAll();
+    this.#temporary.dispose();
+    this.#carried = this.#visible;
     this.#visible = null;
-  }
-
-  /** Writes the current visibility onto a control that arrives after connect. */
-  elementTargetConnected(element: HTMLElement): void {
-    if (this.#visible !== null) this.#show(element, this.#visible);
+    this.#gate.disconnected(this, () => {
+      this.#carried = null;
+      if (this.element.isConnected && DetachGate.isDetached(this)) this.#state.return(this.element);
+    });
   }
 
   /**
-   * Drops a held-back hide with its control, gives a control that no longer resolves its
-   * own `hidden` back, even after `disconnect()`, and writes the visibility onto the one
-   * that stays.
+   * Writes the current visibility onto a control that arrives after connect. One that waits
+   * behind another keeps the visibility its author gave it until it is the first.
    */
+  elementTargetConnected(element: HTMLElement): void {
+    if (element === this.#elements.resolve() && this.#visible !== null)
+      this.#show(element, this.#visible);
+  }
+
+  /** Returns a departing control's hidden state and synchronizes the remaining target. */
   elementTargetDisconnected(element: HTMLElement): void {
-    // At most one hide is ever held back, and it rides an element inside the
-    // target — the focus owner, which may be a descendant rather than the
-    // target itself. Losing the target ends that wait either way.
-    this.#pendingHide.releaseAll();
-    if (!this.elementTargets.includes(element)) this.#hidden.return(element);
-    if (this.#visible !== null && this.hasElementTarget) {
-      this.#show(this.elementTarget, this.#visible);
-    }
+    this.#elements.depart(element);
+    if (this.#visible !== null) this.#showAll(this.#visible);
   }
 
   /**
@@ -215,7 +216,7 @@ export class ScrollVisibilityController extends Controller<HTMLElement> {
     this.#morphRender.schedule();
   }
 
-  /** Validates `focusSelector` once so `toTop` never parses a selector that throws. */
+  /** Validates the selector once for both focus paths. */
   focusSelectorValueChanged(): void {
     this.#focusSelector = validSelector(this.element, this.focusSelectorValue, "");
   }
@@ -224,15 +225,14 @@ export class ScrollVisibilityController extends Controller<HTMLElement> {
   toTop(): void {
     const behavior: ScrollBehavior = prefersReducedMotion() ? "instant" : "smooth";
     this.#scrollSource.scrollTo({ top: 0, behavior });
-    if (this.#focusSelector) {
-      const target = document.querySelector<HTMLElement>(this.#focusSelector);
-      if (target) {
-        this.#tabindex.lend(target);
-        // Focusing scrolls the target into view by default, which lands the page
-        // instantly and discards the scroll above.
-        target.focus({ preventScroll: true });
-      }
-    }
+    const target = this.#focusTarget;
+    if (target) this.#temporary.focus(target, true);
+  }
+
+  /** The destination currently matching the selector, including after a DOM replacement. */
+  get #focusTarget(): TabStopElement | null {
+    const match = this.#focusSelector && document.querySelector(this.#focusSelector);
+    return match instanceof HTMLElement || match instanceof SVGElement ? match : null;
   }
 
   /**
@@ -291,37 +291,36 @@ export class ScrollVisibilityController extends Controller<HTMLElement> {
   /** Applies visibility to the target, syncing `hidden`, `data-state`, `change`. */
   #setVisible(next: boolean, notify: boolean): void {
     const changed = next !== this.#visible;
-    const focused = !next && this.hasElementTarget ? this.#focusedWithin() : null;
-    if (focused) {
-      // Hiding the element that holds focus drops it to the document body,
-      // stranding a keyboard user mid-interaction (WCAG 2.4.7 / 2.4.11). Hold
-      // the hide until it blurs; the state stays what the user can still see.
-      this.#pendingHide.deferOnly(focused);
-      return;
-    }
     this.#visible = next;
-    if (this.hasElementTarget) this.#show(this.elementTarget, next);
-    this.element.setAttribute("data-state", next ? "visible" : "hidden");
+    this.#showAll(next);
+    this.#state.write(this.element, next ? "visible" : "hidden");
     if (notify && changed) this.dispatch("change", { detail: { visible: next } });
+  }
+
+  /** Shows or hides the control in use, and an earlier one still held with it. */
+  #showAll(visible: boolean): void {
+    this.#elements.show((control) => this.#show(control, visible));
   }
 
   /** Shows or hides one control through the lease. */
   #show(control: HTMLElement, visible: boolean): void {
-    this.#hidden.write(control, visible ? null : "");
+    this.#hidden.write(control, visible ? null : "", (fallback) => {
+      if (visible) return;
+      if (this.#visible !== null) this.#retreat(control);
+      else if (fallback) fallback();
+      else retreatFromCopy(control);
+    });
   }
 
-  /**
-   * The focus owner inside the target, or `null` when focus is elsewhere.
-   *
-   * `blur` does not bubble, so the deferral has to ride the focused element
-   * itself: waiting on a container that never receives the event would hold the
-   * hide forever.
-   */
-  #focusedWithin(): HTMLElement | null {
-    const focused = document.activeElement;
-    if (focused instanceof HTMLElement && this.elementTarget.contains(focused)) return focused;
-    return null;
+  /** Moves focus before the control's hidden attribute takes effect. */
+  #retreat(control: HTMLElement): void {
+    const source = this.#scrollSource instanceof HTMLElement ? this.#scrollSource : null;
+    retreatFocus(control, [this.#focusTarget, source, this.element], {
+      temporary: this.#temporary,
+      preventScroll: true,
+    });
   }
+
   /** Current `offset` declaration resolved against its numeric contract. */
   get #safeOffset(): number {
     return this.#numbers.read(

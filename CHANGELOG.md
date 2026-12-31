@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While the version is `0.x`, the public API (the `stimeo--*` data attributes) may
 change between releases.
 
+## [Unreleased]
+
+## [0.20.0] - 2026-12-31
+
+### Added
+
+- dirty-form: call `refresh` after a Sortable reorder to recheck the form.
+
+### Changed
+
+- **Breaking** idle: activity inside a notice no longer dismisses it. Bind its
+  continue button to `stimeo--idle#resume`.
+- **Breaking** drawer and overlay sidebar: release the focus trap
+  and scroll lock when closing starts.
+- Preserve more component state and keyboard focus across Turbo morphs.
+
 ## [0.19.5] - 2026-12-19
 
 ### Changed
@@ -1543,6 +1559,7 @@ Initial public alpha: 101 behavior-only, accessible Stimulus controllers driven
 by `data-*` attributes, shipping no CSS. Published to npm (with provenance) and
 RubyGems.
 
+[0.20.0]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.20.0
 [0.19.5]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.5
 [0.19.4]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.4
 [0.19.3]: https://github.com/taiyaky/stimeo-ui/releases/tag/v0.19.3

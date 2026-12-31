@@ -3,9 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnnouncerController } from "../src/controllers/announcer_controller";
 import { ClipboardController } from "../src/controllers/clipboard_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
-import { query } from "./helpers/dom";
+import { byId, query } from "./helpers/dom";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { delay, tick } from "./helpers/timing";
 import { writeValueAttribute } from "./helpers/value_delivery";
 
@@ -787,10 +788,11 @@ describe("ClipboardController", () => {
         expect(announcements).toEqual(spoken);
         expect(copies.count).toBe(0);
 
+        // The reconnection of a move, which the result outlasts in the page's present wording.
         controller.connect();
-        expect(controllerEl().getAttribute("data-state")).toBe("idle");
-        expect(slot.textContent).toBe("");
-        expect(slot.hasAttribute("data-stimeo--clipboard-feedback-text")).toBe(false);
+        expect(controllerEl().getAttribute("data-state")).toBe(state);
+        expect(slot.textContent).toBe("Swapped");
+        expect(announcements).toEqual(spoken);
         await copyOnce(fails);
         expect(slot.textContent).toBe("Swapped");
         controllerEl().setAttribute(attribute, "Live");
@@ -1078,13 +1080,22 @@ describe("ClipboardController", () => {
       }
     });
 
-    it("keeps the page's wording when an in-page move returns the result to idle", async () => {
+    /** Takes the clipboard off the page for longer than a move does, and puts it back. */
+    const comeBackLater = async () => {
+      const settle = () => (vi.isFakeTimers() ? vi.advanceTimersByTimeAsync(0) : tick());
+      const element = controllerEl();
+      element.remove();
+      await settle();
+      document.body.append(element);
+      await settle();
+    };
+
+    it("keeps the page's wording when a later return to the page ends the result", async () => {
       await start('data-stimeo--clipboard-feedback-duration-value="0"');
       await instance().copy();
       feedback().textContent = "Saved by the page";
 
-      instance().disconnect();
-      instance().connect();
+      await comeBackLater();
 
       expect(controllerEl().getAttribute("data-state")).toBe("idle");
       expect(feedback().textContent).toBe("Saved by the page");
@@ -1102,10 +1113,7 @@ describe("ClipboardController", () => {
           const recorded = earlier.getAttribute(recordName);
           expect(recorded).not.toBeNull();
           if (end === "timer") await vi.advanceTimersByTimeAsync(20);
-          else {
-            instance().disconnect();
-            instance().connect();
-          }
+          else await comeBackLater();
           expect(earlier.textContent).toBe("");
           expect(earlier.hasAttribute(recordName)).toBe(false);
 
@@ -1150,15 +1158,39 @@ describe("ClipboardController", () => {
       expect(earlier.textContent).toBe("Copied");
     });
 
-    it("empties its own wording when an in-page move returns the result to idle", async () => {
+    it("empties its own wording when a later return to the page ends the result", async () => {
       await start('data-stimeo--clipboard-feedback-duration-value="0"');
       await instance().copy();
 
-      instance().disconnect();
-      instance().connect();
+      await comeBackLater();
 
       expect(controllerEl().getAttribute("data-state")).toBe("idle");
       expect(feedback().textContent).toBe("");
     });
   });
+});
+
+/** What ClipboardController writes, or reads, while the token of one of its targets is briefly away. */
+describe("ClipboardController with a target that is briefly not one", () => {
+  /** Opens a clipboard that writes what it gets into the page. */
+  const listens = () => {
+    const writeText = async (text: string) => {
+      byId("copied").textContent = text;
+    };
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+  };
+  const copies = (text: string) => (controller: gap.Actions) => {
+    gap.firstTarget("clipboard", "source").value = text;
+    void controller.copy?.();
+  };
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "clipboard",
+      ClipboardController,
+      (part) => `<input ${part("source")} aria-label="Link"><output id="copied"></output>`,
+      "",
+      { source: { ...gap.read(copies("a"), copies("b")), setup: listens } },
+    ),
+  ]);
 });

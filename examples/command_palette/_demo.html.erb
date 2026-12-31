@@ -1,8 +1,12 @@
 <%# The button or the default mod+k shortcut opens the palette and traps focus.
-    The input's keydown action handles option navigation. %>
+    The input's keydown action handles option navigation.
+    demos--command-palette is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/command_palette.
+    Save it as app/javascript/controllers/demos/command_palette_controller.js. %>
 <div
   class="command-palette-demo"
-  data-controller="stimeo--command-palette">
+  data-controller="stimeo--command-palette demos--command-palette"
+  data-action="stimeo--command-palette:select->demos--command-palette#showCommand">
   
   <button
     type="button"
@@ -13,6 +17,9 @@
   <p class="command-palette-demo__help">
     <%= t("components.command_palette.demo.help_text_html") %>
   </p>
+  <%# Names the command that was chosen last. %>
+  <p class="command-palette-demo__status" role="status"
+     data-demos--command-palette-target="status"></p>
 
   <%# Overlay backdrop. Closes only on a click on the backdrop itself
       (closeOnBackdrop ignores inner clicks). %>
@@ -21,6 +28,7 @@
     role="dialog"
     aria-modal="true"
     aria-label="<%= t("components.command_palette.demo.popular_title") %>"
+    id="command-palette-demo-surface"
     data-stimeo--command-palette-target="dialog"
     data-action="click->stimeo--command-palette#closeOnBackdrop"
     hidden>
@@ -48,7 +56,8 @@
           aria-expanded="false"
           aria-haspopup="listbox"
           aria-controls="playground-command-list"
-          aria-autocomplete="list" />
+          aria-autocomplete="list"
+          autocomplete="off" />
 
         <button
           type="button"
@@ -79,7 +88,7 @@
           role="option"
           data-stimeo--command-palette-target="option"
           data-action="click->stimeo--command-palette#select"
-          data-alert="<%= t("components.command_palette.demo.profile_alert") %>"
+          data-message="<%= t("components.command_palette.demo.profile_message") %>"
           class="command-palette__option">
           <svg class="command-palette__option-icon" viewBox="0 0 24 24" fill="none"
                stroke="currentColor" stroke-width="2">
@@ -97,7 +106,7 @@
           role="option"
           data-stimeo--command-palette-target="option"
           data-action="click->stimeo--command-palette#select"
-          data-alert="<%= t("components.command_palette.demo.settings_alert") %>"
+          data-message="<%= t("components.command_palette.demo.settings_message") %>"
           class="command-palette__option">
           <svg class="command-palette__option-icon" viewBox="0 0 24 24" fill="none"
                stroke="currentColor" stroke-width="2">
@@ -129,7 +138,7 @@
           role="option"
           data-stimeo--command-palette-target="option"
           data-action="click->stimeo--command-palette#select"
-          data-alert="<%= t("components.command_palette.demo.dark_alert") %>"
+          data-message="<%= t("components.command_palette.demo.dark_message") %>"
           class="command-palette__option">
           <svg class="command-palette__option-icon" viewBox="0 0 24 24" fill="none"
                stroke="currentColor" stroke-width="2">
@@ -145,7 +154,7 @@
           role="option"
           data-stimeo--command-palette-target="option"
           data-action="click->stimeo--command-palette#select"
-          data-alert="<%= t("components.command_palette.demo.light_alert") %>"
+          data-message="<%= t("components.command_palette.demo.light_message") %>"
           class="command-palette__option">
           <svg class="command-palette__option-icon" viewBox="0 0 24 24" fill="none"
                stroke="currentColor" stroke-width="2">

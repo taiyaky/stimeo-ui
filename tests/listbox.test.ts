@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ListboxController } from "../src/controllers/listbox_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { keyEvent, press as pressKey, typeKey } from "./helpers/keyboard";
+import { changedAttributes } from "./helpers/mutations";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
 import { flushMicrotasks, tick } from "./helpers/timing";
@@ -590,6 +591,17 @@ describe("ListboxController", () => {
     expect(listEl().hidden).toBe(false);
   });
 
+  it("consumes the repeats of a held Escape without closing the list", () => {
+    pressKey(trigger(), "ArrowDown");
+    expect(pressKey(trigger(), "Escape", { repeat: true }).defaultPrevented).toBe(true);
+    expect(listEl().hidden).toBe(false);
+
+    // With the list closed the widget owns no Escape, held or not.
+    pressKey(trigger(), "Escape");
+    expect(listEl().hidden).toBe(true);
+    expect(pressKey(trigger(), "Escape", { repeat: true }).defaultPrevented).toBe(false);
+  });
+
   it("closes on Tab without forcing focus back", () => {
     trigger().focus();
     pressKey(trigger(), "ArrowDown");
@@ -684,7 +696,7 @@ describe("ListboxController", () => {
     const phrases = await captureSpeech({ container: root(), steps: 2 });
     expect(phrases).toEqual([
       "Favorite fruit",
-      "combobox, Favorite fruit Choose…, has popup listbox, not expanded, 1 control",
+      "combobox, Favorite fruit Choose…, not expanded, has popup listbox, 1 control",
       "Choose…",
     ]);
   });
@@ -1876,7 +1888,7 @@ describe("ListboxController typeahead", () => {
     expect(active()).toBe("ta-1");
   });
 
-  it("drops the pending idle reset on disconnect", () => {
+  it("drops the pending idle reset on disconnect", async () => {
     vi.useFakeTimers();
     try {
       pressKey(trigger(), "ArrowDown"); // open
@@ -1884,7 +1896,23 @@ describe("ListboxController typeahead", () => {
       expect(vi.getTimerCount()).toBe(1);
 
       disconnectAndStopApplication(application);
+      await flushMicrotasks();
       /** Disconnect resets the typeahead and cancels its pending idle timer. */
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops the pending idle reset as it leaves the page", async () => {
+    vi.useFakeTimers();
+    try {
+      pressKey(trigger(), "ArrowDown"); // open
+      pressKey(trigger(), "s"); // arms the idle reset
+      expect(vi.getTimerCount()).toBe(1);
+
+      document.querySelector('[data-controller="stimeo--listbox"]')?.remove();
+      await flushMicrotasks();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -2222,11 +2250,12 @@ describe("ListboxController a selection the page moves", () => {
     ) as ListboxController;
     const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
-      field().remove();
-      byId("pm-value").remove();
+      const [goneField, goneValue] = [field(), byId("pm-value")];
+      goneField.remove();
+      goneValue.remove();
       await tick();
-      expect(() => instance.fieldTargetDisconnected()).not.toThrow();
-      expect(() => instance.valueTargetDisconnected()).not.toThrow();
+      expect(() => instance.fieldTargetDisconnected(goneField)).not.toThrow();
+      expect(() => instance.valueTargetDisconnected(goneValue)).not.toThrow();
       await tick();
       expect(errors).not.toHaveBeenCalled();
     } finally {
@@ -2573,22 +2602,21 @@ describe("ListboxController a selection the page moves", () => {
       root(),
       "stimeo--listbox",
     ) as ListboxController;
-    const probe = new MutationObserver(() => {});
-    probe.observe(root(), { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
 
     controller.disconnect();
+    await flushMicrotasks();
     byId("banana").setAttribute("aria-selected", "false");
     byId("apple").setAttribute("aria-selected", "true");
     controller.connect();
-    probe.takeRecords();
     expect(field().value).toBe("apple");
     witnessNoPass();
-    for (let turn = 0; turn < 10; turn += 1) await flushMicrotasks();
+    const written = await changedAttributes(root(), async () => {
+      for (let turn = 0; turn < 10; turn += 1) await flushMicrotasks();
+    });
 
     // Nothing watched the options while disconnected, so no pass runs for those writes.
-    expect(probe.takeRecords()).toEqual([]);
+    expect(written).toEqual([]);
     expect(field().value).toBe(UNTOUCHED);
-    probe.disconnect();
   });
 
   it("stops watching the options once disconnected", async () => {

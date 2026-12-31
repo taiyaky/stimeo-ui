@@ -1121,6 +1121,7 @@ describe("ConditionalFieldsController", () => {
     expect(former.hidden).toBe(true);
 
     controller().connect();
+    await flushMicrotasks();
 
     expect(former.hidden).toBe(false);
   });

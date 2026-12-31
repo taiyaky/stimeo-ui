@@ -131,6 +131,65 @@ describe("NumberInputController", () => {
     expect(field.hasAttribute("aria-valuetext")).toBe(false);
   });
 
+  it("returns the current field's text without reclaiming earlier or departed fields", async () => {
+    const original = input();
+    const first = document.createElement("input");
+    first.type = "number";
+    first.value = "20";
+    first.setAttribute("data-stimeo--number-input-target", "input");
+    original.before(first);
+    await tick();
+    expect(first.getAttribute("aria-valuetext")).toBe("20");
+    expect(original.hasAttribute("aria-valuetext")).toBe(false);
+    original.setAttribute("aria-valuetext", "By the box");
+    first.remove();
+    await tick();
+    expect(first.hasAttribute("aria-valuetext")).toBe(false);
+    first.setAttribute("aria-valuetext", "By the dozen");
+
+    const current = document.createElement("input");
+    current.type = "number";
+    current.value = "30";
+    current.setAttribute("data-stimeo--number-input-target", "input");
+    original.before(current);
+    await tick();
+    expect(current.getAttribute("aria-valuetext")).toBe("30");
+    controller().disconnect();
+    expect(current.hasAttribute("aria-valuetext")).toBe(false);
+    expect(original.getAttribute("aria-valuetext")).toBe("By the box");
+    expect(first.getAttribute("aria-valuetext")).toBe("By the dozen");
+  });
+
+  it.each(["generated", "changed", "removed"])(
+    "hands a field with %s value text to another live number input",
+    async (description) => {
+      const field = input();
+      const former = root();
+      const next = former.cloneNode(false) as HTMLElement;
+      document.body.append(next);
+      await tick();
+      expect(field.getAttribute("aria-valuetext")).toBe("0");
+      if (description === "removed") field.removeAttribute("aria-valuetext");
+      if (description === "changed") field.setAttribute("aria-valuetext", "One box");
+      next.append(field);
+      await tick();
+
+      const reports: (string | null)[] = [];
+      field.addEventListener("input", () => reports.push(field.getAttribute("aria-valuetext")));
+      keyboardPress(field, "ArrowUp");
+      const authored = description === "changed" ? "One box" : null;
+      const expected = description === "generated" ? "10" : authored;
+      expect(field.value).toBe("10");
+      expect(reports).toEqual([expected]);
+      former.remove();
+      await tick();
+      expect(field.getAttribute("aria-valuetext")).toBe(expected);
+      next.remove();
+      await tick();
+      expect(field.getAttribute("aria-valuetext")).toBe(authored);
+    },
+  );
+
   it("preserves an authored removal when a morph drops the field's ownership attributes", async () => {
     const field = input();
     field.removeAttribute("aria-valuetext");
@@ -2435,6 +2494,30 @@ describe("NumberInputController press-and-hold", () => {
   };
   const releaseOutside = () => window.dispatchEvent(new Event("pointerup"));
 
+  it("keeps a pending repeat when the composing input moves with focus", async () => {
+    const field = input();
+    field.type = "text";
+    field.setAttribute("role", "spinbutton");
+    const changes = vi.fn();
+    root().addEventListener("stimeo--number-input:change", changes);
+    pointerdown(incrementBtn());
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    vi.advanceTimersByTime(200);
+
+    // A move preserving focus delivers both target callbacks during the same conversion.
+    controller().inputTargetDisconnected(field);
+    controller().inputTargetConnected(field);
+    expect(document.activeElement).toBe(field);
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(199);
+    expect(field.value).toBe("0");
+    vi.advanceTimersByTime(1);
+    releaseOutside();
+    expect(field.value).toBe("10");
+    expect(field.getAttribute("aria-valuetext")).toBe("10");
+    expect(changes).toHaveBeenCalledOnce();
+  });
+
   it("steps once on a quick click without repeating before the hold delay", () => {
     pointerdown(incrementBtn());
     expect(input().value).toBe("0"); // pointerdown alone does not step
@@ -3584,14 +3667,28 @@ describe("NumberInputController with an unconfirmed draft", () => {
     expect(custom).toEqual(["reconcile:50"]);
   });
 
-  it.each(["nothing", "a reconnection", "a return to the targets"])(
+  it("confirms a draft as the user leaves it after a reconnection", async () => {
+    typeDraft("123");
+    reconnectKeepingFocus(instance);
+    await tick();
+    field.blur();
+    expect(custom).toEqual(["change:123"]);
+  });
+
+  it("leaves a draft alone that the user leaves once the identifier is gone", async () => {
+    typeDraft("123");
+    reconnectKeepingFocus(instance);
+    await tick();
+    root.setAttribute("data-controller", "");
+    await tick();
+    field.blur();
+    expect(custom).toEqual([]);
+  });
+
+  it.each(["nothing", "a return to the targets"])(
     "follows focus for a draft in sight after %s",
     async (route) => {
       typeDraft("123");
-      if (route === "a reconnection") {
-        reconnectKeepingFocus(instance);
-        await tick();
-      }
       if (route === "a return to the targets") {
         field.removeAttribute("data-stimeo--number-input-target");
         await tick();

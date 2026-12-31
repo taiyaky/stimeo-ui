@@ -19,14 +19,19 @@ import {
   toISODateString,
   toISOMonthString,
 } from "../utils/dates";
-import { commitField, writeField } from "../utils/field_mirror";
+import { DetachGate } from "../utils/detach_gate";
+import { commitField, mirrorValue, writeField } from "../utils/field_mirror";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { intlFormatter } from "../utils/intl_format";
+import { ItemFocus } from "../utils/item_focus";
+import { ListenerSet } from "../utils/listener_set";
 import { resolveLocale } from "../utils/locale";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { focusedItem } from "../utils/roving_tabindex";
 import { SafeTimeout } from "../utils/safe_timeout";
 import type { StateReason } from "../utils/state_reason";
 import { parseStringList } from "../utils/string_list";
-import { targetSelector } from "../utils/target_selector";
 import { fillTemplate } from "../utils/template";
 
 /** Number of cells in a six-week month grid (7 × 6). */
@@ -123,8 +128,16 @@ const GRID_SIZE = 42;
  * empty strings once cleared — rather than `change`, which reports
  * confirmations only.
  * `connect()` narrows the range it reads from the fields the same way,
- * silently. An in-progress selection whose start becomes unselectable is
- * dropped, as Escape would drop it, and the next pick starts a new one.
+ * silently. A picker that moved within the page reads none: it keeps its range,
+ * and reports one that the page narrowed as it moved. An in-progress selection
+ * whose start becomes unselectable is dropped, as Escape would drop it, and the
+ * next pick starts a new one.
+ *
+ * The fields are form values, so a Turbo morph returns them to the server's, as it
+ * does with any control. The picker reads them again after every morph: another
+ * range than the confirmed one takes its place and is reported by `reconcile` once.
+ * The month on screen and a selection in progress stay. A field put in place of
+ * another outside a morph receives the confirmed range instead.
  */
 export class DateRangePickerController extends Controller<HTMLElement> {
   readonly #fieldWrites = new WeakMap<HTMLInputElement, number>();
@@ -143,18 +156,12 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   static actions = ["applyPreset", "next", "onKeydown", "prev", "previewTo", "selectDate"] as const;
   static events = ["change", "monthchange", "reconcile"] as const;
 
-  declare readonly gridTarget: HTMLElement;
   declare readonly gridTargets: HTMLElement[];
-  declare readonly hasGridTarget: boolean;
-  declare readonly monthLabelTarget: HTMLElement;
+  declare readonly monthLabelTargets: HTMLElement[];
   declare readonly cellTargets: HTMLElement[];
-  declare readonly statusTarget: HTMLElement;
-  declare readonly startFieldTarget: HTMLInputElement;
-  declare readonly endFieldTarget: HTMLInputElement;
-  declare readonly hasMonthLabelTarget: boolean;
-  declare readonly hasStatusTarget: boolean;
-  declare readonly hasStartFieldTarget: boolean;
-  declare readonly hasEndFieldTarget: boolean;
+  declare readonly statusTargets: HTMLElement[];
+  declare readonly startFieldTargets: HTMLInputElement[];
+  declare readonly endFieldTargets: HTMLInputElement[];
   declare minValue: string;
   declare maxValue: string;
   declare disabledDatesValue: string;
@@ -195,14 +202,39 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   #announcedMonth: string | null = null;
 
   /** Borrows `aria-multiselectable` on the grid, to give back once an element stops being it. */
-  readonly #multiselectable = new AttributeLease<HTMLElement>(
-    "aria-multiselectable",
-    this.identifier,
+  readonly #multiselectable = new AttributeLease<HTMLElement>("aria-multiselectable", this);
+
+  /** The grid the days are in; an earlier one still held gets its attribute back. */
+  readonly #grids = new HeldTarget(
+    this,
+    "grid",
+    () => this.gridTargets,
+    (grid) => this.#multiselectable.return(grid),
+  );
+  /** The places the month and the confirmed range are written to. */
+  readonly #monthLabels = new HeldTarget(this, "monthLabel", () => this.monthLabelTargets);
+  readonly #statuses = new HeldTarget(this, "status", () => this.statusTargets);
+  readonly #startFields = new HeldTarget(this, "startField", () => this.startFieldTargets);
+  readonly #endFields = new HeldTarget(this, "endField", () => this.endFieldTargets);
+  /** The days in document order; one that leaves gets its name and its reachability back. */
+  readonly #cells = new HeldTargets(
+    this,
+    "cell",
+    () => this.cellTargets,
+    (cell) => {
+      this.#cellLabel.return(cell);
+      this.#cellInert.return(cell);
+    },
   );
 
   /** Borrows `aria-label` on a confirmed endpoint, to give back once the cell stops being one. */
-  readonly #cellLabel = new AttributeLease<HTMLElement>("aria-label", this.identifier);
-  readonly #cellInert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  readonly #cellLabel = new AttributeLease<HTMLElement>("aria-label", this);
+  readonly #cellInert = new AttributeLease<HTMLElement>("inert", this);
+
+  /** Hears that a morph rendered the picker, or something in it, again. */
+  readonly #listeners = new ListenerSet();
+  /** Whether the fields may hold a range of the server's that no paint has read yet. */
+  #isRendered = false;
 
   /**
    * Collapses a morph that swaps render inputs into one repaint, and refuses the
@@ -211,43 +243,60 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   readonly #repaint = new MorphRenderWatcher(() => {
     this.#render();
   });
+  /** Where the focus goes from a day that a morph takes: it is on the day of the Tab stop. */
+  readonly #cellFocus = new ItemFocus(() => this.cellTargets, { isAtStop: true });
+  /** Tells a move within the page, which a selection in progress goes on through, from a detach. */
+  readonly #gate = new DetachGate();
 
   /**
    * Seeds the range from optional hidden fields — ordered, and narrowed to the
    * days that can be chosen — then paints the grid, which writes the range back
-   * to the fields silently.
+   * to the fields silently. A picker that only moved within the page keeps its month
+   * and the selection in progress, and paints what a morph brought as after any other
+   * morph.
    */
   override connect(): void {
+    const isMove = this.#gate.pending;
+    this.#gate.cancel();
     this.#repaint.observe(this.element);
-    const authoredStart = this.hasStartFieldTarget ? normalizeISO(this.startFieldTarget.value) : "";
-    const authoredEnd = this.hasEndFieldTarget ? normalizeISO(this.endFieldTarget.value) : "";
-    [this.#startDate, this.#endDate] = this.#selectableRange(
-      ...orderRange(authoredStart, authoredEnd),
-    );
+    this.#cellFocus.observe(this.element);
+    this.#listeners.add(this.element, "turbo:morph-element", () => {
+      this.#isRendered = true;
+    });
+    for (const held of [this.#grids, this.#monthLabels, this.#statuses]) held.connect();
+    this.#startFields.connect();
+    this.#endFields.connect();
+    this.#cells.connect();
+    if (isMove) {
+      this.#repaint.schedule();
+      return;
+    }
+    [this.#startDate, this.#endDate] = this.#fieldRange("", "");
     this.#pendingStart = "";
     this.#previewDate = "";
     this.#announcedMonth = null;
 
     const anchor =
       parseISODateString(this.#startDate) ?? this.#clampToBounds(new Date()) ?? new Date();
-    this.#focusedDate = anchor;
+    // The first paint has yet to fill the cells, and the user can be on one already.
+    const days = monthGridDays(anchor.getFullYear(), anchor.getMonth() + 1, 0);
+    const at = this.#cells.all.indexOf(focusedItem(this.#cells.all) as HTMLElement);
+    this.#focusedDate = days[at] ?? anchor;
     this.#viewMonth = toISOMonthString(anchor);
     this.#render();
   }
 
   /**
-   * Cancels any pending deferred focus so it never fires on a detached element, and
-   * gives every borrowed `aria-label` back once the identifier has left the element.
+   * Cancels any pending deferred focus, so it never fires on a detached element, unless the
+   * picker is only on the way to another place on the page.
    */
   override disconnect(): void {
     this.#repaint.disconnect();
-    this.#focusTimer.clearAll();
-    if (
-      !(this.element.getAttribute("data-controller") ?? "").split(/\s+/).includes(this.identifier)
-    ) {
-      this.#cellLabel.returnAll();
-      this.#cellInert.returnAll();
-    }
+    this.#cellFocus.disconnect();
+    this.#listeners.dispose();
+    const letGo = () => this.#focusTimer.clearAll();
+    if (this.element.isConnected) this.#gate.disconnected(this, letGo);
+    else letGo();
   }
 
   /** Repaints the label when application code changes `locale` at runtime. */
@@ -276,13 +325,19 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     this.#repaint.schedule();
   }
 
-  /** Gives a cell that no longer resolves as one its own `aria-label` back. */
+  /** Repaints so a cell that arrives, and every one behind it, shows its day. */
+  cellTargetConnected(): void {
+    this.#repaint.schedule();
+  }
+
+  /**
+   * Gives a cell that no longer resolves as one its own `aria-label` back — after `disconnect()`
+   * too, since dropping the identifier leaves the cell on the page — and repaints so the ones
+   * behind it move up.
+   */
   cellTargetDisconnected(cell: HTMLElement): void {
-    queueMicrotask(() => {
-      if (this.cellTargets.includes(cell)) return;
-      this.#cellLabel.return(cell);
-      this.#cellInert.return(cell);
-    });
+    this.#cells.depart(cell);
+    this.#repaint.schedule();
   }
 
   /** Repaints so a grid inserted or replaced at runtime is painted and marked multiselectable. */
@@ -296,7 +351,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
    * repaints so the grid that stays is painted.
    */
   gridTargetDisconnected(grid: HTMLElement): void {
-    if (!this.gridTargets.includes(grid)) this.#multiselectable.return(grid);
+    this.#grids.depart(grid);
     this.#repaint.schedule();
   }
 
@@ -306,8 +361,19 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   }
 
   /** Repaints so the month label that stays when an earlier one leaves names the month. */
-  monthLabelTargetDisconnected(): void {
+  monthLabelTargetDisconnected(label: HTMLElement): void {
+    this.#monthLabels.depart(label);
     this.#repaint.schedule();
+  }
+
+  /** Takes hold of the status the announcements go to when it arrives. */
+  statusTargetConnected(): void {
+    this.#statuses.resolve();
+  }
+
+  /** Lets go of a status element that no longer resolves as the target. */
+  statusTargetDisconnected(status: HTMLElement): void {
+    this.#statuses.depart(status);
   }
 
   /** Repaints so a start field inserted or replaced at runtime holds the confirmed start. */
@@ -316,7 +382,8 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   }
 
   /** Repaints so the start field that stays when an earlier one leaves holds the start. */
-  startFieldTargetDisconnected(): void {
+  startFieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#startFields.depart(field);
     this.#repaint.schedule();
   }
 
@@ -326,7 +393,8 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   }
 
   /** Repaints so the end field that stays when an earlier one leaves holds the end. */
-  endFieldTargetDisconnected(): void {
+  endFieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#endFields.depart(field);
     this.#repaint.schedule();
   }
 
@@ -436,9 +504,11 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     if (event.key === "Escape") {
       // A press an inner handler already owned is yielded at the top of this
       // handler. What is checked here is the IME half: a press during a
-      // composition steers the conversion, not the range.
+      // composition steers the conversion, not the range. The repeats of a held key
+      // are consumed and leave the range pending.
       if (this.#pendingStart && !event.isComposing) {
         event.preventDefault();
+        if (event.repeat) return;
         this.#pendingStart = "";
         this.#previewDate = "";
         this.#render();
@@ -447,9 +517,8 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     }
 
     let next: Date | null = null;
-    const directionElement = this.hasGridTarget
-      ? gridDirectionElement(this.gridTarget, this.element)
-      : this.element;
+    const grid = this.#grids.resolve();
+    const directionElement = grid ? gridDirectionElement(grid, this.element) : this.element;
     // Logical, not physical: under a right-to-left grid `logicalArrowKey` trades
     // ArrowLeft and ArrowRight, so `ArrowLeft` below is always the previous day.
     switch (logicalArrowKey(event.key, directionElement)) {
@@ -560,7 +629,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     if (transition !== this.#transitions || !canFocus()) return;
     const focusCell = (): void => {
       if (!canFocus()) return;
-      this.cellTargets.find((c) => c.getAttribute("data-date") === dateStr)?.focus();
+      this.#cells.all.find((c) => c.getAttribute("data-date") === dateStr)?.focus();
     };
     if (isTransition) {
       // Let the synchronous render settle before focusing the freshly bound cell.
@@ -596,7 +665,10 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     // A confirmed range can carry `aria-selected="true"` on two cells, so the
     // grid has to say that more than one is selectable — otherwise a single-select
     // grid is claiming two selections.
-    if (this.hasGridTarget) this.#multiselectable.write(this.gridTarget, "true");
+    this.#grids.show((grid, isCurrent) => {
+      if (isCurrent) this.#multiselectable.write(grid, "true");
+      else this.#multiselectable.return(grid);
+    });
     const info = parseISOMonthString(this.#viewMonth);
     if (!info) return;
     const { year, month } = info;
@@ -611,19 +683,20 @@ export class DateRangePickerController extends Controller<HTMLElement> {
       this.#previewDate = "";
     }
     if (this.#previewDate && !this.#isSelectable(this.#previewDate)) this.#previewDate = "";
+    const served = this.#takeServedRange(confirmed);
     const narrowed = this.#narrowConfirmedRange();
 
-    if (this.hasMonthLabelTarget) {
+    this.#monthLabels.show((label) => {
       const formatter = monthLabelFormatter(resolveLocale(this.element, this.localeValue));
-      setText(this.monthLabelTarget, formatter.format(new Date(year, month - 1, 1)));
-    }
+      setText(label, formatter.format(new Date(year, month - 1, 1)));
+    });
 
     const [rangeStart, rangeEnd] = this.#visualRange();
     const days = monthGridDays(year, month, 0);
     const focusedStr = toISODateString(this.#focusedDate);
     const todayStr = toISODateString(new Date());
 
-    const cells = this.cellTargets;
+    const cells = this.#cells.all;
     for (let i = 0; i < GRID_SIZE; i++) {
       const el = cells[i];
       const date = days[i];
@@ -663,7 +736,11 @@ export class DateRangePickerController extends Controller<HTMLElement> {
 
     // Every declared cell is part of the roving composite, even when authored
     // beyond the documented 42-cell grid. Extras must never become a second stop.
-    for (const extra of cells.slice(GRID_SIZE)) extra.setAttribute("tabindex", "-1");
+    for (const extra of cells.slice(GRID_SIZE)) {
+      extra.setAttribute("tabindex", "-1");
+      this.#cellInert.return(extra);
+      this.#cellLabel.return(extra);
+    }
 
     // Malformed short markup still gets a usable entry point. Prefer a date in
     // the displayed month so arrow navigation begins from the visible context.
@@ -701,9 +778,40 @@ export class DateRangePickerController extends Controller<HTMLElement> {
     // A listener of an earlier report that moved the range on — a `monthchange`
     // listener that confirmed a range, say — has had that range reported, so a
     // report of this paint's narrowing would be stale.
-    if (narrowed && move === this.#rangeMoves) {
+    if ((served || narrowed) && move === this.#rangeMoves) {
       this.dispatch("reconcile", { detail: { start: this.#startDate, end: this.#endDate } });
     }
+  }
+
+  /**
+   * Makes the range a morph rendered into the fields the confirmed one: a form value is the
+   * server's again after a morph, and what the grid shows is what the form submits. A range
+   * confirmed since the morph stands.
+   *
+   * @returns Whether the range moved.
+   */
+  #takeServedRange(confirmed: boolean): boolean {
+    const isRendered = this.#isRendered && !confirmed;
+    this.#isRendered = false;
+    if (!isRendered) return false;
+    const [start, end] = this.#fieldRange(this.#startDate, this.#endDate);
+    if (start === this.#startDate && end === this.#endDate) return false;
+    this.#startDate = start;
+    this.#endDate = end;
+    this.#rangeMoves += 1;
+    return true;
+  }
+
+  /**
+   * The range the fields hold, ordered and narrowed to the days that can be chosen; `start` and
+   * `end` stand in for a field the picker does not have.
+   */
+  #fieldRange(start: string, end: string): [string, string] {
+    const from = this.#startFields.resolve();
+    const to = this.#endFields.resolve();
+    return this.#selectableRange(
+      ...orderRange(from ? normalizeISO(from.value) : start, to ? normalizeISO(to.value) : end),
+    );
   }
 
   /**
@@ -763,24 +871,16 @@ export class DateRangePickerController extends Controller<HTMLElement> {
   /**
    * Writes the confirmed range to the hidden fields.
    *
-   * @returns Each field whose value moved, with the value written to it.
+   * @returns Each field in use whose value moved, with the value written to it.
    */
   #mirrorFields(): [HTMLInputElement, string, number][] {
     const moved: [HTMLInputElement, string, number][] = [];
-    if (this.hasStartFieldTarget && this.#writeField(this.startFieldTarget, this.#startDate)) {
-      moved.push([
-        this.startFieldTarget,
-        this.#startDate,
-        this.#fieldWrites.get(this.startFieldTarget) ?? 0,
-      ]);
-    }
-    if (this.hasEndFieldTarget && this.#writeField(this.endFieldTarget, this.#endDate)) {
-      moved.push([
-        this.endFieldTarget,
-        this.#endDate,
-        this.#fieldWrites.get(this.endFieldTarget) ?? 0,
-      ]);
-    }
+    const mirror = (held: HeldTarget<HTMLInputElement>, value: string) => {
+      const field = mirrorValue(held, value, (each) => this.#writeField(each, value));
+      if (field) moved.push([field, value, this.#fieldWrites.get(field) ?? 0]);
+    };
+    mirror(this.#startFields, this.#startDate);
+    mirror(this.#endFields, this.#endDate);
     return moved;
   }
 
@@ -804,8 +904,9 @@ export class DateRangePickerController extends Controller<HTMLElement> {
 
   /** Announces the confirmed range in the live status region. */
   #announce(): void {
-    if (this.hasStatusTarget && this.#startDate && this.#endDate) {
-      this.statusTarget.textContent = `${this.#startDate} – ${this.#endDate}`;
+    const status = this.#statuses.resolve();
+    if (status && this.#startDate && this.#endDate) {
+      status.textContent = `${this.#startDate} – ${this.#endDate}`;
     }
   }
 
@@ -850,11 +951,7 @@ export class DateRangePickerController extends Controller<HTMLElement> {
 
   /** Resolves a currently owned cell from an event target or supplied element. */
   #cellFrom(target: EventTarget | null): HTMLElement | null {
-    const cell =
-      target instanceof Element
-        ? target.closest<HTMLElement>(targetSelector(this.identifier, "cell"))
-        : null;
-    return cell && this.cellTargets.includes(cell) ? cell : null;
+    return this.#cells.ownerOf(target);
   }
 }
 

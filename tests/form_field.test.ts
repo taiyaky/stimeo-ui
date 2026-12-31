@@ -5,6 +5,7 @@ import { AttributeLease } from "../src/utils/attribute_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import * as gap from "./helpers/target_gap";
 import { tick } from "./helpers/timing";
 
 /**
@@ -893,4 +894,135 @@ describe("FormFieldController with a control inserted after connect", () => {
     expect(control.getAttribute("aria-describedby")).toBe("late-hint");
     expect(control.getAttribute("aria-invalid")).toBe("false");
   });
+});
+
+/** The message an action supplies is shown in one error region, whichever is first by then. */
+describe("FormFieldController with more than one error region", () => {
+  let application: Application;
+  const error = (id: string) => document.getElementById(id) as HTMLElement;
+  const control = () => document.getElementById("name") as HTMLElement;
+  const shown = () =>
+    Array.from(
+      document.querySelectorAll<HTMLElement>("p"),
+      ({ id, hidden, textContent }) => `${id}: ${hidden ? "" : textContent}`,
+    );
+  const controller = () =>
+    application.getControllerForElementAndIdentifier(
+      document.querySelector("[data-controller='stimeo--form-field']") as HTMLElement,
+      "stimeo--form-field",
+    ) as FormFieldController;
+  const region = (id: string) => {
+    const created = document.createElement("p");
+    created.id = id;
+    created.hidden = true;
+    created.setAttribute("data-stimeo--form-field-target", "error");
+    return created;
+  };
+
+  beforeEach(async () => {
+    document.body.innerHTML = `
+      <div data-controller="stimeo--form-field">
+        <input id="name" aria-label="Name" data-stimeo--form-field-target="control">
+      </div>`;
+    control().after(region("first"));
+    application = Application.start();
+    application.register("stimeo--form-field", FormFieldController);
+    await tick();
+  });
+
+  afterEach(() => {
+    disconnectAndStopApplication(application);
+    document.body.innerHTML = "";
+  });
+
+  it("moves the message to a region that arrives ahead with the next one", async () => {
+    controller().setError("Required");
+    error("first").before(region("ahead"));
+    await tick();
+    expect(shown()).toEqual(["ahead: ", "first: Required"]);
+
+    controller().setError("Too short");
+    await tick();
+
+    expect(shown()).toEqual(["ahead: Too short", "first: "]);
+    expect(error("first").textContent).toBe("");
+    expect(control().getAttribute("aria-errormessage")).toBe("ahead");
+    expect(control().getAttribute("aria-describedby")).toBe("ahead");
+  });
+
+  it("keeps a message the page wrote over its own", async () => {
+    controller().setError("Required");
+    error("first").textContent = "Taken";
+    error("first").before(region("ahead"));
+    await tick();
+
+    controller().setError("Too short");
+
+    expect(shown()).toEqual(["ahead: Too short", "first: Taken"]);
+  });
+
+  it("rewrites the message in the region that shows it", async () => {
+    controller().setError("Required");
+    controller().setError("Too short");
+
+    expect(shown()).toEqual(["first: Too short"]);
+  });
+
+  it("shows one message when the first region's token is away and another one stands", async () => {
+    error("first").after(region("second"));
+    await tick();
+    controller().setError("Required");
+    await tick();
+
+    gap.withoutAttribute(error("first"), "data-stimeo--form-field-target", () =>
+      controller().setError("Too short"),
+    );
+    await tick();
+
+    expect(shown()).toEqual(["first: ", "second: Too short"]);
+    expect(control().getAttribute("aria-errormessage")).toBe("second");
+
+    controller().clearError();
+    expect(shown()).toEqual(["first: ", "second: "]);
+  });
+
+  it("names no message once its only region has left the field", async () => {
+    controller().setError("Required");
+    const former = error("first");
+    former.remove();
+    controller().setError("Too short");
+    await tick();
+
+    expect(control().getAttribute("aria-invalid")).toBe("true");
+    expect(control().hasAttribute("aria-errormessage")).toBe(false);
+
+    control().after(region("next"));
+    await tick();
+    controller().setError("Required");
+    expect(shown()).toEqual(["next: Required"]);
+  });
+});
+
+/** What FormFieldController writes, or reads, while the token of one of its targets is briefly away. */
+describe("FormFieldController with a target that is briefly not one", () => {
+  const sets = (controller: gap.Actions) => void controller.setError?.("Required");
+  const clears = (controller: gap.Actions) => void controller.clearError?.();
+
+  gap.describeTargetGap([
+    ...gap.gapCases(
+      "form-field",
+      FormFieldController,
+      (part) => `<input ${part("control")} aria-label="Email"><p ${part("error")} hidden></p>`,
+      "",
+      {
+        control: {
+          open: sets,
+          close: clears,
+          attributes: ["aria-invalid", "aria-errormessage", "aria-describedby"],
+          former: "authored",
+        },
+        error: gap.read(sets, clears),
+      },
+    ),
+  ]);
 });

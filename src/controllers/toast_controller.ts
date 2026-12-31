@@ -1,14 +1,25 @@
 import { Controller } from "@hotwired/stimulus";
 import { type ActionSource, actionSource } from "../utils/action_source";
-import { AttributeLease } from "../utils/attribute_lease";
+import { uniqueId } from "../utils/aria_ids";
+import { DetachGate } from "../utils/detach_gate";
+import { removeDismissed } from "../utils/dismissed_items";
+import { holdsEscapeLayer } from "../utils/escape_layer";
 import { ownerOf } from "../utils/event_owner";
-import { deepActiveElement, firstTabStop, flatTreeContains } from "../utils/focus_candidate";
+import { ExitCover } from "../utils/exit_cover";
+import {
+  deepActiveElement,
+  firstTabStop,
+  flatTreeContains,
+  isFocusWithin,
+} from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
 import { HoverRecheck } from "../utils/hover_recheck";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { PausableTimers } from "../utils/pausable_timers";
+import { dismissWithin, exitChecks, retreatFocus } from "../utils/retreat_focus";
 import type { StateReason } from "../utils/state_reason";
 import { TabindexLoan } from "../utils/tabindex_loan";
 import { targetSelector } from "../utils/target_selector";
@@ -55,6 +66,15 @@ const DELEGATED_EVENTS = ["click", "focusin", "focusout", "keydown", "mouseover"
  *   </div>
  *
  * Uses live regions for status and alert messages and limits the number of visible toasts.
+ * A toast that goes, whatever the reason, first hands focus inside it to the optional
+ * `fallback` target or a neighboring Tab stop. From then until it is removed — its exit
+ * transition — it is `inert`: `Tab`, a press and assistive technology pass over it. A toast
+ * still leaving as the controller disconnects is removed then, and its `dismiss` is reported
+ * once the same instance connects again; one a restored page was copied with while it was
+ * leaving is removed as that page connects, silently.
+ * A Turbo morph preserves toasts created by {@link show}. A dismissed server toast stays out of
+ * the same list if its words and all its authored keys match. It needs at least one key, `id` or
+ * `data-value`. A non-GET form submission clears the dismissal.
  * The dismissal timer pauses while the pointer is over the toast or the toast contains focus.
  * Pausing never dismisses: a deadline that lapsed while the timer sat queued settles
  * once the last of hover and focus is released, so the pointer's target and the
@@ -91,7 +111,7 @@ export class ToastController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
   readonly #numbers = new NumberValueReader();
 
-  static override targets = ["list", "template", "item"];
+  static override targets = ["list", "template", "item", "fallback"];
   static override values = {
     duration: { type: Number, default: 0 },
     max: { type: Number, default: 3 },
@@ -104,15 +124,17 @@ export class ToastController extends Controller<HTMLElement> {
   static actions = ["dismiss", "onKeydown", "pause", "resume", "show"] as const;
   static events = ["dismiss", "show"] as const;
 
-  declare readonly listTarget: HTMLElement;
   declare readonly listTargets: HTMLElement[];
-  declare readonly templateTarget: HTMLTemplateElement;
+  declare readonly templateTargets: HTMLTemplateElement[];
   declare readonly itemTargets: HTMLElement[];
-  declare readonly hasListTarget: boolean;
-  declare readonly hasTemplateTarget: boolean;
+  declare readonly fallbackTargets: HTMLElement[];
 
   declare durationValue: number;
   declare maxValue: number;
+
+  /** What a toast is made from, and where focus goes from one that leaves. */
+  readonly #templates = new HeldTarget(this, "template", () => this.templateTargets);
+  readonly #fallbacks = new HeldTarget(this, "fallback", () => this.fallbackTargets);
 
   /** A polite message's reveal, then a leaving item's removal; both pause behind another list. */
   readonly #timers = new PausableTimers<HTMLElement>();
@@ -130,12 +152,36 @@ export class ToastController extends Controller<HTMLElement> {
   readonly #outside = new WeakSet<HTMLElement>();
   /** Already taken toasts whose list temporarily follows the current one. */
   readonly #suspended = new Set<HTMLElement>();
-  /** Following lists are inactive even while empty, with authored inert retained. */
-  readonly #listInert = new AttributeLease<HTMLElement>("inert", this.identifier);
+  /** Keeps each following list out of use, even while empty, with authored inert retained. */
+  readonly #listCover = new ExitCover(this.identifier);
   readonly #focusLoan = new TabindexLoan("-1", this.identifier);
 
   /** The phase of each retained toast, independent of its rendered state hook. */
   readonly #phases = new WeakMap<HTMLElement, "entering" | "visible" | "leaving">();
+  /** The toasts on their way out: each `inert`, and no destination for focus, until removed. */
+  readonly #exit = new ExitCover(this.identifier);
+  /** The list each of them leaves and why, until its `dismiss` is reported. */
+  readonly #departures = new Map<HTMLElement, { list: Element | null; reason: StateReason }>();
+  /** An item the page marked `leaving` itself is no destination for focus either. */
+  readonly #leaving = (candidate: Element): boolean =>
+    this.itemTargets.some((item) => this.#isLeaving(item) && item.contains(candidate));
+
+  /** The toasts {@link show} made, which no page the server renders has. */
+  readonly #made = new WeakSet<EventTarget>();
+  /**
+   * Keeps a morph from taking those off the list. One that takes the controller off its element,
+   * or the list off the controller, has done so by now, and takes the toasts as well: nothing
+   * would time them or close them.
+   */
+  readonly #morphListeners = new ListenerSet();
+  readonly #onBeforeMorph = (event: Event): void => {
+    const item = event.target as Element;
+    const { newElement } = (event as CustomEvent<{ newElement?: Element }>).detail;
+    if (newElement || !this.#made.has(item) || DetachGate.isDetached(this)) return;
+    if (item.parentElement?.matches(targetSelector(this.identifier, "list"))) {
+      event.preventDefault();
+    }
+  };
 
   /** Applies the `max` limit again once the event that released a hold has run its course. */
   readonly #reapply = new MorphRenderWatcher(() => this.#reapplyLimit());
@@ -162,6 +208,8 @@ export class ToastController extends Controller<HTMLElement> {
 
   /** Whether the controller is between `connect()` and `disconnect()`. */
   #connected = false;
+  /** Tells a move within the page, which every toast outlives as it is, from a detach. */
+  readonly #gate = new DetachGate();
   /** Intake order retained while the same instance reconnects. */
   readonly #arrivals = new Set<HTMLElement>();
 
@@ -176,19 +224,31 @@ export class ToastController extends Controller<HTMLElement> {
    * Stimulus reports every toast the list already holds before this runs, and each is
    * taken on then with its holds, meeting no limit. The limit is applied here once, over
    * all of them, unless the list was already held to the current `max`.
+   *
+   * After a move within the page the toasts are still taken on, with their timers, holds and
+   * exits: only what the way there took off them is written again.
    */
   override connect(): void {
+    const moved = this.#gate.pending;
+    this.#gate.cancel();
     this.#connected = true;
+    this.#templates.connect();
+    this.#fallbacks.connect();
+    exitChecks(this.element).add(this.#leaving);
     const current = this.itemTargets;
     for (const item of this.#arrivals) {
       if (!current.includes(item)) this.#arrivals.delete(item);
     }
+    this.#morphListeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
     this.#reapply.observe(this.element);
     this.#focusLoan.reclaim(this.element);
+    if (!moved) this.#settleDepartures();
     this.#settleLists();
-    for (const item of this.itemTargets) {
-      if (!this.#dismiss.tracks(item) && item.dataset.state !== "leaving") {
-        this.#startTimer(item);
+    if (!this.#connected) return;
+    if (moved) this.#restoreStates();
+    else {
+      for (const item of this.itemTargets) {
+        if (!this.#dismiss.tracks(item)) this.#startTimer(item);
       }
     }
     if (!Object.is(this.#appliedMax, this.#safeMax)) {
@@ -199,17 +259,34 @@ export class ToastController extends Controller<HTMLElement> {
 
   override disconnect(): void {
     this.#connected = false;
+    exitChecks(this.element).delete(this.#leaving);
+    this.#disconnectDelegatedEvents();
+    this.#morphListeners.dispose();
+    this.#reapply.disconnect();
+    // An element that is out of the page by now can come back on another one, where its toasts
+    // are taken on anew; one that is still here can be on the way to its new place.
+    if (this.element.isConnected) this.#gate.disconnected(this, () => this.#letAllGo());
+    else this.#letAllGo();
+  }
+
+  /** Lets go of every toast, and takes the leaving ones off, as nothing drives them any more. */
+  #letAllGo(): void {
     // Both registries own every timer the controller schedules, so a call each
     // leaves none to fire against the detached controller.
-    this.#disconnectDelegatedEvents();
     for (const item of this.#pendingText.keys()) this.#reveal(item);
     this.#timers.clearAll();
     this.#dismiss.clearAll();
     this.#taken.clear();
     this.#suspended.clear();
-    this.#listInert.returnAll();
+    // Nothing runs their transitions to the end from here on. They go now, so neither this
+    // page nor a copy of it keeps one that no control can dismiss.
+    // Their exit is over, so one the page puts back is judged by what it carries then.
+    for (const item of this.#exit.elements) {
+      this.#takeOff(item);
+      this.#phases.delete(item);
+    }
+    this.#listCover.releaseAll();
     this.#focusLoan.returnAll();
-    this.#reapply.disconnect();
     this.#spared = [];
     this.#pointer.dispose();
     for (const handle of this.#rafHandles.values()) {
@@ -218,9 +295,54 @@ export class ToastController extends Controller<HTMLElement> {
     this.#rafHandles.clear();
   }
 
-  /** Keeps delegated interaction on the first list when a list arrives. */
+  /**
+   * The list that shows, removes and delegates for its toasts, or `null` with none: the first
+   * one. The list followed so far counts among them while it is in this controller's scope,
+   * because its target attribute can be away for part of a task that no callback reports. A
+   * toast put into the list behind it meanwhile would stay in one nobody sees.
+   */
+  get #list(): HTMLElement | null {
+    const first = this.listTargets[0] ?? null;
+    const followed = this.#delegatedList;
+    if (!followed || !this.scope.containsElement(followed)) return first;
+    const { DOCUMENT_POSITION_PRECEDING } = Node;
+    const ahead = first && followed.compareDocumentPosition(first) & DOCUMENT_POSITION_PRECEDING;
+    return ahead ? first : followed;
+  }
+
+  /** Takes hold of the template a toast is made from when it arrives. */
+  templateTargetConnected(): void {
+    this.#templates.resolve();
+  }
+
+  /** Lets go of a template that no longer resolves as the target, for the one that stays. */
+  templateTargetDisconnected(template: HTMLTemplateElement): void {
+    this.#templates.depart(template);
+  }
+
+  /** Takes hold of the element focus goes to from a dismissed toast when it arrives. */
+  fallbackTargetConnected(): void {
+    this.#fallbacks.resolve();
+  }
+
+  /** Lets go of a fallback that no longer resolves as the target, for the one that stays. */
+  fallbackTargetDisconnected(fallback: HTMLElement): void {
+    this.#fallbacks.depart(fallback);
+  }
+
+  /**
+   * Settles the exits a disconnection cut short. A toast that was leaving when this copy of
+   * the page was taken — Turbo restores one from its cache — goes silently: it was dismissed
+   * on the page it was copied from. One this instance took off as it disconnected is reported.
+   */
+  #settleDepartures(): void {
+    for (const item of this.itemTargets) if (this.#exit.release(item)) removeDismissed(item);
+    for (const [item, { reason }] of [...this.#departures]) this.#reportDeparture(item, reason);
+  }
+
+  /** Keeps delegated interaction on the first list when a list arrives after `connect()`. */
   listTargetConnected(): void {
-    this.#settleLists();
+    if (this.#connected) this.#settleLists();
   }
 
   /**
@@ -229,9 +351,9 @@ export class ToastController extends Controller<HTMLElement> {
    * `itemTargetConnected`, which applies the limit.
    */
   listTargetDisconnected(element: HTMLElement): void {
-    if (!this.listTargets.includes(element)) this.#listInert.return(element);
+    if (!this.listTargets.includes(element)) this.#listCover.release(element);
     if (this.#delegatedList === element) this.#disconnectDelegatedEvents();
-    if (!this.#connected || (this.hasListTarget && this.listTarget === element)) return;
+    if (!this.#connected || this.#list === element) return;
     this.#settleLists();
   }
 
@@ -292,9 +414,9 @@ export class ToastController extends Controller<HTMLElement> {
 
   /**
    * Lets go of a toast that left the list or stopped being an item: its timer, holds,
-   * `data-paused` and pending frame. After a move within the list the node is already
-   * back, still an item, when Stimulus reports it, so it keeps all of those, and only the
-   * holds the move may have ended are read again.
+   * `data-paused`, pending frame and running exit. After a move within the list the node is
+   * already back, still an item, when Stimulus reports it, so it keeps all of those, and only
+   * the holds the move may have ended are read again.
    */
   itemTargetDisconnected(element: HTMLElement): void {
     if (!this.#taken.has(element)) return;
@@ -306,7 +428,8 @@ export class ToastController extends Controller<HTMLElement> {
     )
       return;
     const moved =
-      this.#isShown(element) && element.matches(targetSelector(this.identifier, "item"));
+      (this.#isShown(element) || (this.#exit.has(element) && this.#onList(element))) &&
+      element.matches(targetSelector(this.identifier, "item"));
     if (moved) {
       this.#afterMove(element);
       return;
@@ -335,7 +458,9 @@ export class ToastController extends Controller<HTMLElement> {
    * `stimeo--auto-submit:done` — wires straight into this action.
    */
   show(event: Event): void {
-    if (!this.hasTemplateTarget || !this.hasListTarget) return;
+    const list = this.#list;
+    const template = this.#templates.resolve();
+    if (!template || !list) return;
 
     const message = this.#readField(event, "message");
     if (!message) return;
@@ -343,7 +468,6 @@ export class ToastController extends Controller<HTMLElement> {
     // The toast is the template's only element, cloned on its own, so the node
     // appended here is exactly the one a later dismissal takes back and the list
     // holds nothing but toasts. Anything standing beside it would never be shown.
-    const template = this.templateTarget;
     const item = cloneTemplateRoot(template);
     if (template.content.children.length !== 1) return;
     if (!item?.matches(targetSelector(this.identifier, "item"))) return;
@@ -366,7 +490,10 @@ export class ToastController extends Controller<HTMLElement> {
       this.#pendingText.set(item, text);
     }
 
-    this.listTarget.appendChild(item);
+    // Without an `id` of its own, a morph renders the server's next toast into this one.
+    item.id ||= uniqueId(this.identifier);
+    this.#made.add(item);
+    list.appendChild(item);
     if (this.#pendingText.has(item)) this.#timers.set(item, () => this.#reveal(item), 150);
     this.dispatch("show", { detail: { item } });
   }
@@ -378,7 +505,7 @@ export class ToastController extends Controller<HTMLElement> {
     if (
       text?.parentElement &&
       text.parentElement === item.querySelector(MESSAGE_SLOT) &&
-      item.dataset.state !== "leaving"
+      !this.#isLeaving(item)
     )
       publishText(text);
   }
@@ -407,10 +534,13 @@ export class ToastController extends Controller<HTMLElement> {
     const item = this.#itemFromSource(source);
     if (!item) return;
 
-    this.#removeWithTransition(item, source.reason);
+    this.#dismissItem(item, source.reason);
   }
 
-  /** Dismisses the focused toast when Escape is pressed. */
+  /**
+   * Dismisses the focused toast when Escape is pressed. Focus moves on to the next toast
+   * by then, so the repeats of a held key reach that one: it consumes them and stays.
+   */
   onKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape") {
       // Leave a press an inner handler already owned.
@@ -418,10 +548,11 @@ export class ToastController extends Controller<HTMLElement> {
       // the conversion, never the toast.
       if (event.defaultPrevented || event.isComposing) return;
       const item = this.#itemFromSource(actionSource(event));
-      if (!item) return;
+      // A layer open inside the toast is what this press closes.
+      if (!item || holdsEscapeLayer(item)) return;
 
       event.preventDefault();
-      this.#removeWithTransition(item, "user");
+      if (!event.repeat) this.#dismissItem(item, "user");
     }
   }
 
@@ -489,6 +620,15 @@ export class ToastController extends Controller<HTMLElement> {
   /** Applies the limit again, sparing every toast gathered since the last pass. */
   #reapplyLimit(): void {
     this.#settleLists();
+    this.#restoreStates();
+    const spared = this.#spared;
+    this.#spared = [];
+    this.#enforceMax(spared);
+  }
+
+  /** Writes the state of every toast again where a morph took it. */
+  #restoreStates(): void {
+    this.#exit.repair();
     for (const item of this.itemTargets) {
       if (!this.#taken.has(item) || !this.#onList(item)) continue;
       const phase = this.#phases.get(item);
@@ -496,9 +636,6 @@ export class ToastController extends Controller<HTMLElement> {
       else if (phase) item.setAttribute("data-state", phase);
       this.#renderPause(item);
     }
-    const spared = this.#spared;
-    this.#spared = [];
-    this.#enforceMax(spared);
   }
 
   /**
@@ -508,7 +645,7 @@ export class ToastController extends Controller<HTMLElement> {
    * `:hover` can answer from before the move. A toast still held waits for that movement.
    */
   #afterMove(item: HTMLElement): void {
-    if (!item.contains(document.activeElement)) this.#release(item, "focus", null);
+    if (!isFocusWithin(item)) this.#release(item, "focus", null);
     if (this.#dismiss.isHeld(item)) this.#pointer.wait(item);
   }
 
@@ -518,7 +655,7 @@ export class ToastController extends Controller<HTMLElement> {
    * hold taken on it waits for the next pointer movement to be confirmed.
    */
   #readHolds(item: HTMLElement): void {
-    if (item.contains(document.activeElement)) this.#dismiss.pause(item, "focus");
+    if (isFocusWithin(item)) this.#dismiss.pause(item, "focus");
     if (!item.matches(":hover")) return;
     this.#dismiss.pause(item, "hover");
     this.#pointer.wait(item);
@@ -541,6 +678,8 @@ export class ToastController extends Controller<HTMLElement> {
     this.#reveal(item);
     this.#letGo(item);
     this.#timers.clear(item);
+    this.#departures.delete(item);
+    this.#exit.release(item);
     this.#cancelAnimation(item);
     item.removeAttribute("data-paused");
   }
@@ -548,10 +687,10 @@ export class ToastController extends Controller<HTMLElement> {
   /** Resolves a current owned item from an action's origin or binding host. */
   #itemFromSource(source: ActionSource): HTMLElement | null {
     const target = source.origin ?? source.host;
-    if (!target || !this.hasListTarget) return null;
+    if (!target) return null;
     if (target.closest(`[data-controller~="${this.identifier}"]`) !== this.element) return null;
     const item = target.closest<HTMLElement>(targetSelector(this.identifier, "item"));
-    return item && this.itemTargets.includes(item) && this.listTarget.contains(item) ? item : null;
+    return item && this.itemTargets.includes(item) && this.#list?.contains(item) ? item : null;
   }
 
   /** Classifies a pause/resume event as a hover or focus reason. */
@@ -573,11 +712,7 @@ export class ToastController extends Controller<HTMLElement> {
 
     const armed = this.#safeDuration > 0;
     if (armed) {
-      this.#dismiss.set(
-        element,
-        () => this.#removeWithTransition(element, "timeout"),
-        this.#safeDuration,
-      );
+      this.#dismiss.set(element, () => this.#dismissItem(element, "timeout"), this.#safeDuration);
     }
     this.#renderPause(element, armed);
   }
@@ -588,27 +723,48 @@ export class ToastController extends Controller<HTMLElement> {
     else item.removeAttribute("data-paused");
   }
 
-  #removeWithTransition(element: HTMLElement, reason: StateReason): void {
-    if (!this.#activeItem(element)) return;
+  /**
+   * Starts a toast's exit: moves focus out of it, marks it leaving, makes it `inert`, and
+   * removes it once its transition has run. Whatever takes the toast away comes through here,
+   * so none turns `inert` around the focus. A focus handler can remove, release or dismiss the
+   * item itself, which leaves nothing to start.
+   */
+  #dismissItem(item: HTMLElement, reason: StateReason): void {
+    if (!this.#activeItem(item)) return;
+    retreatFocus(item, this.#fallbacks.resolve());
+    if (!this.#connected || !this.itemTargets.includes(item) || !this.#activeItem(item)) return;
 
-    this.#pendingText.delete(element);
-    this.#letGo(element);
-    this.#timers.clear(element);
-    this.#cancelAnimation(element);
-    this.#setPhase(element, "leaving");
+    this.#pendingText.delete(item);
+    this.#letGo(item);
+    this.#timers.clear(item);
+    this.#cancelAnimation(item);
+    this.#departures.set(item, { list: item.parentElement, reason });
+    this.#setPhase(item, "leaving");
+    this.#exit.cover(item);
 
-    const finalize = () => {
-      if (!this.#onList(element)) return;
-      this.listTarget.removeChild(element);
-      this.dispatch("dismiss", { detail: { item: element, reason } });
+    const depart = (): void => {
+      this.#takeOff(item);
+      this.#reportDeparture(item, reason);
     };
+    const transitionDelay = maxTransitionTotalMs(window.getComputedStyle(item));
+    if (transitionDelay > 0) this.#timers.set(item, depart, transitionDelay);
+    else depart();
+  }
 
-    const transitionDelay = maxTransitionTotalMs(window.getComputedStyle(element));
-    if (transitionDelay > 0) {
-      this.#timers.set(element, finalize, transitionDelay);
-    } else {
-      finalize();
-    }
+  /**
+   * Removes a leaving toast, then gives its `inert` back: one that is no longer on the list it
+   * was leaving belongs to the page and stays there, and nothing is left to report.
+   */
+  #takeOff(item: HTMLElement): void {
+    if (item.parentElement !== this.#departures.get(item)?.list) this.#departures.delete(item);
+    else if (this.#made.has(item)) item.remove();
+    else removeDismissed(item);
+    this.#exit.release(item);
+  }
+
+  /** Reports the `dismiss` of a toast that has been removed, once however often it is asked. */
+  #reportDeparture(item: HTMLElement, reason: StateReason): void {
+    if (this.#departures.delete(item)) this.dispatch("dismiss", { detail: { item, reason } });
   }
 
   /**
@@ -640,7 +796,7 @@ export class ToastController extends Controller<HTMLElement> {
     for (const item of [...this.#arrivals]) {
       if (this.#shownCount() <= this.#safeMax) return;
       if (this.#isShown(item) && !spared.includes(item) && !this.#dismiss.isHeld(item)) {
-        this.#removeWithTransition(item, "limit");
+        this.#dismissItem(item, "limit");
       }
     }
   }
@@ -657,12 +813,22 @@ export class ToastController extends Controller<HTMLElement> {
 
   /** Whether an item still belongs to the first list and has not started leaving. */
   #activeItem(item: HTMLElement): boolean {
-    return this.#onList(item) && item.dataset.state !== "leaving";
+    return this.#onList(item) && !this.#isLeaving(item);
+  }
+
+  /**
+   * Whether an item is on its way out: this controller started its exit, or found the page's
+   * mark on it. The recorded phase answers first, because a morph can take `data-state` away
+   * and a dismissal can arrive before it is written again; without a record the mark does.
+   */
+  #isLeaving(item: HTMLElement): boolean {
+    return this.#phases.get(item) === "leaving" || item.dataset.state === "leaving";
   }
 
   /** Whether the first list currently owns this direct child. */
   #onList(item: HTMLElement): boolean {
-    return this.hasListTarget && item.parentNode === this.listTarget;
+    const list = this.#list;
+    return list !== null && item.parentElement === list;
   }
 
   /** Wires stable-container delegation so newly appended items work immediately. */
@@ -679,11 +845,15 @@ export class ToastController extends Controller<HTMLElement> {
   /**
    * Keeps delegation and timers on the first list. A previously current list banks
    * its deadlines while following another, and a newly promoted list takes in the
-   * toasts it held untouched. Following lists retain their authored contents.
+   * toasts it held untouched. Following lists retain their authored contents. The modals
+   * open inside one close first, while the lists still stand as they were.
    */
   #settleLists(): void {
+    dismissWithin(this.listTargets.slice(1));
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
     const [current, ...behind] = this.listTargets;
-    if (current) this.#listInert.return(current);
+    if (current) this.#listCover.release(current);
     if (this.#delegatedList !== (current ?? null)) this.#connectDelegatedEvents(current ?? null);
     for (const item of this.#taken) {
       if (item.parentElement === current) continue;
@@ -710,10 +880,15 @@ export class ToastController extends Controller<HTMLElement> {
           this.#focusLoan.lend(this.element);
           this.element.focus();
         }
+        // A listener of that focus move can turn the controller off, or put another list first.
+        if (!this.#connected) return;
+        if (this.listTargets[0] !== current) {
+          this.#settleLists();
+          return;
+        }
       }
-      this.#listInert.write(list, "");
+      this.#listCover.cover(list);
     }
-    if (!this.#connected || !current) return;
     for (const item of this.itemTargets) {
       if (item.parentElement !== current) continue;
       if (this.#suspended.delete(item)) {

@@ -1,9 +1,13 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IdleController } from "../src/controllers/idle_controller";
 import { ScrollVisibilityController } from "../src/controllers/scroll_visibility_controller";
+import { AttributeLease } from "../src/utils/attribute_lease";
 import { expectNoA11yViolations } from "./helpers/a11y";
+import { leaseHost } from "./helpers/lease_host";
 import { captureSpeech } from "./helpers/speech";
 import { disconnectAndStopApplication, restoreFromCache } from "./helpers/stimulus";
+import { describeTargetGap, gapCases } from "./helpers/target_gap";
 import { delay, tick } from "./helpers/timing";
 
 /*
@@ -150,6 +154,49 @@ describe("ScrollVisibilityController", () => {
     const main = document.getElementById("main") as HTMLElement;
     expect(main.getAttribute("tabindex")).toBe("-1");
     expect(document.activeElement).toBe(main);
+  });
+
+  it("prefers the selected SVG element on both activation and automatic hiding", async () => {
+    await start(`<svg><g id="chart"><text>Overview</text></g></svg>${offsetMarkup}`);
+    root().setAttribute("data-stimeo--scroll-visibility-focus-selector-value", "#chart");
+    await scrollToY(600);
+    const chart = document.querySelector("svg g");
+    if (!(chart instanceof SVGElement)) throw new Error("Missing chart");
+    element().click();
+    expect(document.activeElement).toBe(chart);
+    expect(chart.getAttribute("tabindex")).toBe("-1");
+    element().focus();
+    expect(chart.hasAttribute("tabindex")).toBe(false);
+    await scrollToY(100);
+    expect(element().hidden).toBe(true);
+    expect(document.activeElement).toBe(chart);
+    chart.blur();
+    expect(chart.hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("reads focusSelector anew on each toTop without moving focus on a declaration change", async () => {
+    await start(`
+      <div data-controller="stimeo--scroll-visibility"
+           data-stimeo--scroll-visibility-focus-selector-value="#main">
+        <button type="button" data-stimeo--scroll-visibility-target="element"
+                data-action="stimeo--scroll-visibility#toTop">Top</button>
+      </div>
+      <main id="main">Content</main>
+      <h2 id="other">Other</h2>`);
+    const main = document.getElementById("main") as HTMLElement;
+    const other = document.getElementById("other") as HTMLElement;
+    element().click();
+    expect(document.activeElement).toBe(main);
+    root().setAttribute("data-stimeo--scroll-visibility-focus-selector-value", "#other");
+    await tick();
+    expect(document.activeElement).toBe(main);
+    expect(main.getAttribute("tabindex")).toBe("-1");
+    element().click();
+    expect(document.activeElement).toBe(other);
+    expect(main.hasAttribute("tabindex")).toBe(false);
+    expect(other.getAttribute("tabindex")).toBe("-1");
+    other.blur();
+    expect(other.hasAttribute("tabindex")).toBe(false);
   });
 
   it("removes a focus tabindex it added when the controller disconnects", async () => {
@@ -475,18 +522,18 @@ describe("ScrollVisibilityController", () => {
     expect(changes).toEqual([]);
   });
 
-  it("holds a hide the new source asks for while the control owns focus", async () => {
+  it("retreats to the new scroll source when changing roots hides the control", async () => {
     await start(twoPanesMarkup());
     await scrollPaneTo(pane("pane-a"), 500);
     element().focus();
 
     root().setAttribute("data-stimeo--scroll-visibility-root-value", "#pane-b");
     await tick();
-    expect(element().hidden).toBe(false);
-
-    element().blur();
-    await settle();
     expect(element().hidden).toBe(true);
+    expect(document.activeElement).toBe(pane("pane-b"));
+    expect(pane("pane-b").getAttribute("tabindex")).toBe("-1");
+    pane("pane-b").blur();
+    expect(pane("pane-b").hasAttribute("tabindex")).toBe(false);
   });
 
   it("does not move to a new root from a change outside the connected window", async () => {
@@ -673,62 +720,80 @@ describe("ScrollVisibilityController", () => {
 
   // --- Focus retention ---------------------------------------------------------
 
-  it("holds a hide back while the control itself owns focus", async () => {
+  it("moves focus before hiding and announces the transition once", async () => {
     await start(offsetMarkup);
-    const changes: boolean[] = [];
-    root().addEventListener("stimeo--scroll-visibility:change", (event) => {
-      changes.push((event as CustomEvent<{ visible: boolean }>).detail.visible);
-    });
+    const changes = recordChanges();
     await scrollToY(500);
-    element().focus();
-    expect(document.activeElement).toBe(element());
+    const control = element();
+    control.focus();
+    const visibilityAtFocus: HTMLElement["hidden"][] = [];
+    root().addEventListener("focus", () => visibilityAtFocus.push(control.hidden));
 
     await scrollToY(100);
-    // Still reachable: hiding it here would drop focus to the document body.
-    expect(element().hidden).toBe(false);
-    expect(changes).toEqual([true]);
-
-    element().blur();
-    await settle();
-    expect(element().hidden).toBe(true);
+    expect(visibilityAtFocus).toEqual([false]);
+    expect(control.hidden).toBe(true);
+    expect(document.activeElement).toBe(root());
+    expect(root().getAttribute("data-state")).toBe("hidden");
     expect(changes).toEqual([true, false]);
+    expect(root().getAttribute("tabindex")).toBe("-1");
+
+    await scrollToY(700);
+    root().blur();
+    expect(root().hasAttribute("tabindex")).toBe(false);
+    expect(control.hidden).toBe(false);
+    expect(changes).toEqual([true, false, true]);
   });
 
-  it("re-decides a held-back hide from the scroll position at blur time", async () => {
-    await start(offsetMarkup);
-    await scrollToY(500);
-    element().focus();
-    await scrollToY(100); // deferred
-    await scrollToY(700); // back past the threshold before focus leaves
-    element().blur();
-    await settle();
-    expect(element().hidden).toBe(false);
-  });
-
-  it("applies a hide deferred by a focused descendant once that descendant blurs", async () => {
+  it("resolves the preferred destination again for each hide of a focused descendant", async () => {
     await start(`
+      <main id="landing"></main>
       <div data-controller="stimeo--scroll-visibility"
-           data-stimeo--scroll-visibility-offset-value="400">
-        <div hidden data-stimeo--scroll-visibility-target="element">
-          <button type="button" id="nested"
-                  data-action="stimeo--scroll-visibility#toTop">Back to top</button>
-        </div>
+           data-stimeo--scroll-visibility-root-value="#pane"
+           data-stimeo--scroll-visibility-mode-value="direction"
+           data-stimeo--scroll-visibility-focus-selector-value="#landing">
+        <div id="pane"></div>
+        <section data-stimeo--scroll-visibility-target="element"><button>Top</button></section>
       </div>`);
     const panel = element();
-    const nested = document.getElementById("nested") as HTMLElement;
-    await scrollToY(500);
-    expect(panel.hidden).toBe(false);
-
-    // `blur` does not bubble, so the deferral has to ride the focused button
-    // itself: a listener on the panel would never fire and the hide would be
-    // held forever.
-    nested.focus();
-    await scrollToY(100);
-    expect(panel.hidden).toBe(false);
-
-    nested.blur();
-    await settle();
+    const button = panel.querySelector("button") as HTMLElement;
+    const landing = pane("landing");
+    button.focus();
+    await scrollPaneTo(pane("pane"), 600);
     expect(panel.hidden).toBe(true);
+    expect(document.activeElement).toBe(landing);
+    expect(landing.getAttribute("tabindex")).toBe("-1");
+
+    await scrollPaneTo(pane("pane"), 500);
+    button.focus();
+    expect(landing.hasAttribute("tabindex")).toBe(false);
+    const replacement = document.createElement("button");
+    replacement.id = "landing";
+    landing.replaceWith(replacement);
+    await scrollPaneTo(pane("pane"), 600);
+    expect(panel.hidden).toBe(true);
+    expect(document.activeElement).toBe(replacement);
+    expect(replacement.hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("skips a preferred destination inside the hidden target and an inert scroll source", async () => {
+    await start(twoPanesMarkup().replace('id="pane-a"', 'id="pane-a" inert'));
+    root().setAttribute("data-stimeo--scroll-visibility-focus-selector-value", "button");
+    await scrollPaneTo(pane("pane-a"), 600);
+    element().focus();
+    await scrollPaneTo(pane("pane-a"), 100);
+    expect(element().hidden).toBe(true);
+    expect(document.activeElement).toBe(root());
+    expect(pane("pane-a").hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("leaves an outside focus owner in place when the scroll hides the control", async () => {
+    await start(`<button id="outside">Outside</button>${offsetMarkup}`);
+    await scrollToY(500);
+    pane("outside").focus();
+    await scrollToY(100);
+    expect(element().hidden).toBe(true);
+    expect(document.activeElement).toBe(pane("outside"));
+    expect(root().hasAttribute("tabindex")).toBe(false);
   });
 
   it("reflects state without a control to show, and without consulting focus", async () => {
@@ -748,73 +813,209 @@ describe("ScrollVisibilityController", () => {
 
   // --- Target lifecycle --------------------------------------------------------
 
-  it("drops a hide held by a descendant when the target is disconnected", async () => {
+  it("keeps focus when revealing a control the page renders even with hidden set", async () => {
+    await start(offsetMarkup);
+    const control = element();
+    control.style.display = "block";
+    expect(control.hidden).toBe(true);
+    control.focus();
+    expect(document.activeElement).toBe(control);
+    await scrollToY(500);
+    expect(control.hidden).toBe(false);
+    expect(document.activeElement).toBe(control);
+    expect(root().hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("retreats from a focused control that becomes a target while hidden", async () => {
+    await start(offsetMarkup);
+    const arriving = document.createElement("button");
+    root().prepend(arriving);
+    arriving.focus();
+    const changes = recordChanges();
+    arriving.setAttribute("data-stimeo--scroll-visibility-target", "element");
+    await tick();
+    expect(arriving.hidden).toBe(true);
+    expect(document.activeElement).toBe(root());
+    expect(changes).toEqual([]);
+  });
+
+  it("leaves the focus on a control that is visible as the controller connects", async () => {
+    await start(offsetMarkup);
+    const identifier = root().getAttribute("data-controller") as string;
+    const [host, control] = [root(), element()];
+    host.removeAttribute("data-controller");
+    await tick();
+    control.hidden = false;
+    control.focus();
+    setScrollY(500);
+
+    host.setAttribute("data-controller", identifier);
+    await tick();
+
+    expect(host.getAttribute("data-state")).toBe("visible");
+    expect(control.hidden).toBe(false);
+    expect(document.activeElement).toBe(control);
+  });
+
+  it("retreats before synchronizing a focused successor after the first target leaves", async () => {
+    await start(offsetMarkup);
+    await scrollToY(500);
+    const first = element();
+    const second = first.cloneNode(true) as HTMLElement;
+    first.after(second);
+    await tick();
+    second.focus();
+    await scrollToY(100);
+    expect(second.hidden).toBe(false);
+    expect(document.activeElement).toBe(second);
+    const changes = recordChanges();
+    first.remove();
+    await tick();
+    expect(second.hidden).toBe(true);
+    expect(document.activeElement).toBe(root());
+    expect(changes).toEqual([]);
+  });
+
+  it("keeps focus when another hidden lease covers the requested hide", async () => {
+    await start(offsetMarkup);
+    await scrollToY(500);
+    const control = element();
+    const overlay = new AttributeLease("hidden", leaseHost("other-owner"));
+    overlay.write(control, null);
+    const seen: HTMLElement["hidden"][] = [];
+    root().addEventListener("focus", () => seen.push(control.hidden));
+    control.focus();
+    await scrollToY(100);
+    expect(control.hidden).toBe(false);
+    expect(document.activeElement).toBe(control);
+    expect(root().getAttribute("data-state")).toBe("hidden");
+    expect(seen).toEqual([]);
+    overlay.return(control);
+    expect(seen).toEqual([false]);
+    expect(control.hidden).toBe(true);
+    expect(document.activeElement).toBe(root());
+    root().blur();
+    expect(root().hasAttribute("tabindex")).toBe(false);
+  });
+
+  it.each([
+    ["connected", "pane"],
+    ["unloaded", "next"],
+    ["identifier removed", "top"],
+  ])(
+    "settles visibility and focus when another owner releases the scroll control (%s)",
+    async (state, destination) => {
+      await start(`
+        <div data-controller="stimeo--scroll-visibility"
+             data-stimeo--scroll-visibility-root-value="#pane">
+          <div id="pane"></div>
+          <button id="top" data-stimeo--scroll-visibility-target="element">Top</button>
+        </div>
+        <button id="next">Next</button>`);
+      const control = element();
+      const cover = new AttributeLease("hidden", leaseHost("other-owner"));
+      expect(control.hidden).toBe(true);
+      cover.write(control, null);
+      control.focus();
+      if (state === "unloaded") application.unload("stimeo--scroll-visibility");
+      if (state === "identifier removed") root().removeAttribute("data-controller");
+      await tick();
+      expect(control.hidden).toBe(false);
+      expect(document.activeElement).toBe(control);
+
+      cover.return(control);
+      expect(control.hidden).toBe(state !== "identifier removed");
+      expect(document.activeElement).toBe(pane(destination));
+    },
+  );
+
+  it("uses the releasing lease's retreat when the scroll controller has been unloaded", async () => {
     await start(`
       <div data-controller="stimeo--scroll-visibility"
-           data-stimeo--scroll-visibility-offset-value="400">
-        <div hidden data-stimeo--scroll-visibility-target="element">
-          <button type="button" id="nested">Back to top</button>
+           data-stimeo--scroll-visibility-root-value="#pane">
+        <div id="pane"></div>
+        <button id="top" data-stimeo--scroll-visibility-target="element">Top</button>
+      </div>
+      <button id="next">Next</button><button id="preferred">Preferred</button>`);
+    const control = element();
+    const cover = new AttributeLease("hidden", leaseHost("other-owner"));
+    cover.write(control, null);
+    control.focus();
+    application.unload("stimeo--scroll-visibility");
+    cover.return(control, () => pane("preferred").focus());
+    expect(control.hidden).toBe(true);
+    expect(document.activeElement).toBe(pane("preferred"));
+    expect(pane("pane").hasAttribute("tabindex")).toBe(false);
+  });
+
+  it.each(["next", "preferred"])(
+    "leaves a copied control for the %s destination while its controller is absent",
+    async (id) => {
+      await start(`
+        <div data-controller="stimeo--scroll-visibility"
+             data-stimeo--scroll-visibility-focus-selector-value="#old">
+          <button id="old">Article</button>
+          <button data-stimeo--scroll-visibility-target="element">Top</button>
+          <button id="next">Next</button><button id="preferred">Preferred</button>
+        </div>`);
+      const cover = new AttributeLease("hidden", leaseHost("cover"));
+      expect(element().hidden).toBe(true);
+      cover.write(element(), null);
+      application = await restoreFromCache(application, () => {});
+      const control = element();
+      control.focus();
+      expect(document.activeElement).toBe(control);
+      const onFocus = vi.fn(() => control.hidden);
+      pane(id).addEventListener("focus", onFocus);
+      cover.return(control, id === "preferred" ? () => pane(id).focus() : undefined);
+      expect(onFocus.mock.results.map((result) => result.value)).toEqual([false]);
+      expect(document.activeElement).toBe(pane(id));
+      expect(control.hidden).toBe(true);
+    },
+  );
+
+  it.each([
+    ["connected", "idle-fallback"],
+    ["unloaded", "scroll-fallback"],
+  ])("restores a hidden prompt when the scroll target leaves and Idle is %s", async (idle, id) => {
+    setScrollY(500);
+    await start(`
+      <div data-controller="stimeo--scroll-visibility"
+           data-stimeo--scroll-visibility-focus-selector-value="#scroll-fallback">
+        <div data-controller="stimeo--idle">
+          <button id="idle-fallback" data-stimeo--idle-target="fallback">Settings</button>
+          <section id="notice" data-stimeo--idle-target="prompt"><button id="warning">Extend</button></section>
+          <button id="next">Next</button>
         </div>
+        <h2 id="scroll-fallback">Article</h2>
       </div>`);
-    const panel = element();
-    const nested = document.getElementById("nested") as HTMLElement;
-    await scrollToY(500);
-    nested.focus();
-    await scrollToY(100); // held back while the nested button owns focus
-    expect(panel.hidden).toBe(false);
+    application.register("stimeo--idle", IdleController);
+    await tick();
+    const notice = pane("notice");
+    expect(notice.hidden).toBe(true);
+    const changes = recordChanges();
+    notice.setAttribute("data-stimeo--scroll-visibility-target", "element");
+    await tick();
+    expect(notice.hidden).toBe(false);
+    pane("warning").focus();
+    if (idle === "unloaded") application.unload("stimeo--idle");
+    expect(document.activeElement).toBe(pane("warning"));
 
-    const changes: boolean[] = [];
-    root().addEventListener("stimeo--scroll-visibility:change", (event) => {
-      changes.push((event as CustomEvent<{ visible: boolean }>).detail.visible);
-    });
-    panel.remove();
-    await settle();
-    // The held-back hide left with its target: blurring the detached button must
-    // not drive the host from off-page state.
-    nested.blur();
-    await settle();
+    const destination = pane(id);
+    const onFocus = vi.fn(() => notice.hidden);
+    destination.addEventListener("focus", onFocus);
+    notice.removeAttribute("data-stimeo--scroll-visibility-target");
+    await tick();
+    expect(notice.hidden).toBe(true);
+    expect(onFocus.mock.results.map((result) => result.value)).toEqual([false]);
+    expect(document.activeElement).toBe(destination);
     expect(changes).toEqual([]);
     expect(root().getAttribute("data-state")).toBe("visible");
-  });
-
-  it("lets a blur of the departed control decide nothing once the target is gone", async () => {
-    await start(offsetMarkup);
-    const control = element();
-    await scrollToY(500);
-    control.focus();
-    await scrollToY(100); // held back while the control owns focus
-    const changes: boolean[] = [];
-    root().addEventListener("stimeo--scroll-visibility:change", (event) => {
-      changes.push((event as CustomEvent<{ visible: boolean }>).detail.visible);
-    });
-    const controller = application.getControllerForElementAndIdentifier(
-      root(),
-      "stimeo--scroll-visibility",
-    ) as ScrollVisibilityController;
-
-    control.remove();
-    controller.elementTargetDisconnected(control);
-    control.dispatchEvent(new FocusEvent("blur"));
-    await settle();
-    expect(changes).toEqual([]);
-    expect(root().getAttribute("data-state")).toBe("visible");
-  });
-
-  it("releases a held-back hide's blur listener on disconnect", async () => {
-    await start(offsetMarkup);
-    const control = element();
-    await scrollToY(500);
-    control.focus();
-    await scrollToY(100); // held back while the control owns focus
-    const remove = vi.spyOn(control, "removeEventListener");
-    const controller = application.getControllerForElementAndIdentifier(
-      root(),
-      "stimeo--scroll-visibility",
-    ) as ScrollVisibilityController;
-
-    controller.disconnect();
-    expect(remove.mock.calls.filter(([type]) => type === "blur")).toHaveLength(1);
-    remove.mockRestore();
+    expect(pane("scroll-fallback").getAttribute("tabindex")).toBe(
+      idle === "unloaded" ? "-1" : null,
+    );
+    destination.blur();
+    expect(pane("scroll-fallback").hasAttribute("tabindex")).toBe(false);
   });
 
   it("writes the current visibility onto a control that arrives after connect", async () => {
@@ -857,16 +1058,17 @@ describe("ScrollVisibilityController", () => {
 
     it("carries a visibility the scroll changed while both were present", async () => {
       await start(offsetMarkup);
-      await scrollToY(500);
+      await scrollToY(100);
       const [original, successor] = await insertSuccessor();
-      expect(successor.hidden).toBe(false);
-      await scrollToY(100); // hides the earlier control only
+      await scrollToY(500); // shows the earlier control only
+      expect(original.hidden).toBe(false);
+      expect(successor.hidden).toBe(true);
       original.remove();
       await tick();
 
       expect(element()).toBe(successor);
-      expect(root().getAttribute("data-state")).toBe("hidden");
-      expect(successor.hidden).toBe(true);
+      expect(root().getAttribute("data-state")).toBe("visible");
+      expect(successor.hidden).toBe(false);
     });
 
     it("reports nothing while it synchronizes the control that stays", async () => {
@@ -902,9 +1104,9 @@ describe("ScrollVisibilityController", () => {
 
     it("writes nothing into the control that stays once it has disconnected", async () => {
       await start(offsetMarkup);
-      await scrollToY(500);
-      const [original, successor] = await insertSuccessor();
       await scrollToY(100);
+      const [original, successor] = await insertSuccessor();
+      await scrollToY(500);
       const controller = application.getControllerForElementAndIdentifier(
         root(),
         "stimeo--scroll-visibility",
@@ -914,7 +1116,7 @@ describe("ScrollVisibilityController", () => {
       controller.elementTargetDisconnected(original);
       await tick();
 
-      expect(successor.hidden).toBe(false);
+      expect(successor.hidden).toBe(true);
     });
   });
 
@@ -930,12 +1132,14 @@ describe("ScrollVisibilityController", () => {
       await scrollToY(500);
       const departed = element();
       expect(departed.hidden).toBe(false);
+      departed.focus();
       const changes: unknown[] = [];
       root().addEventListener("stimeo--scroll-visibility:change", (event) => changes.push(event));
 
       await dropElementToken(departed);
 
       expect(departed.hidden).toBe(true);
+      expect(document.activeElement).toBe(root());
       expect(root().getAttribute("data-state")).toBe("visible");
       expect(changes).toEqual([]);
     });
@@ -1049,3 +1253,36 @@ describe("ScrollVisibilityController", () => {
     expect(shown).toEqual(["button, Back to top", "button, Back to top"]);
   });
 });
+
+let offset = 0;
+let frame: FrameRequestCallback = () => undefined;
+/** Scrolls the page to `y` and runs the frame that follows at once. */
+const scrolls = (y: number) => () => {
+  offset = y;
+  window.dispatchEvent(new Event("scroll"));
+  frame(0);
+};
+describeTargetGap(
+  gapCases(
+    "scroll-visibility",
+    ScrollVisibilityController,
+    (part) => `<button ${part("element")} type="button">Back to top</button>`,
+    "",
+    {
+      element: {
+        setup: () => {
+          offset = 0;
+          vi.spyOn(window, "scrollY", "get").mockImplementation(() => offset);
+          vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+            frame = run;
+            return 1;
+          });
+        },
+        open: scrolls(1000),
+        close: scrolls(0),
+        attributes: ["hidden"],
+        former: "same",
+      },
+    },
+  ),
+);

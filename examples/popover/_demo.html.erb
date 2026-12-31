@@ -1,42 +1,58 @@
 <%# Markup for the popover demo.
     A non-modal floating panel toggled by a trigger click. The panel is role="dialog"
-    with no aria-modal (the background stays interactive). Static placement lives in
-    this Playground's CSS; the library only handles open/close, focus, and dismiss. %>
-<div class="popover" data-controller="stimeo--popover">
-  <button
-    class="demo-trigger"
-    type="button"
-    data-stimeo--popover-target="trigger"
-    aria-haspopup="dialog"
-    aria-expanded="false"
-    aria-controls="popover-panel"
-    data-action="click->stimeo--popover#toggle">
-    <%= t("components.popover.demo.trigger") %>
-  </button>
-
-  <div
-    class="popover__panel"
-    id="popover-panel"
-    role="dialog"
-    aria-label="<%= t("components.popover.demo.title") %>"
-    data-stimeo--popover-target="panel"
-    hidden>
-    <label class="popover__field">
-      <%= t("components.popover.demo.name_label") %>
-      <input type="text" name="display_name" />
-    </label>
+    with no aria-modal (the background stays interactive). The library handles open/close,
+    focus, and dismiss. demo.css places the panel, and demos--popover keeps the open one
+    inside the viewport.
+    demos--popover and demos--event-readout are controllers of the demos, not part
+    of stimeo-ui. The source of both files is in the JS tab at
+    https://stimeo-labs.com/components/popover.
+    Save them as app/javascript/controllers/demos/popover_controller.js and
+    app/javascript/controllers/demos/event_readout_controller.js. %>
+<div data-controller="demos--event-readout"
+     data-action="stimeo--popover:open->demos--event-readout#show
+                  stimeo--popover:close->demos--event-readout#show">
+  <div class="popover" data-controller="stimeo--popover demos--popover"
+       data-action="stimeo--popover:open->demos--popover#place
+                    stimeo--popover:close->demos--popover#place">
     <button
       class="demo-trigger"
       type="button"
-      data-action="click->stimeo--popover#close">
-      <%= t("components.popover.demo.done") %>
+      data-stimeo--popover-target="trigger"
+      data-demos--popover-target="trigger"
+      aria-haspopup="dialog"
+      aria-expanded="false"
+      aria-controls="popover-panel"
+      data-action="click->stimeo--popover#toggle">
+      <%= t("components.popover.demo.trigger") %>
     </button>
-  </div>
-</div>
 
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout>—</span>
-</p>
+    <div
+      class="popover__panel"
+      id="popover-panel"
+      role="dialog"
+      aria-label="<%= t("components.popover.demo.title") %>"
+      data-stimeo--popover-target="panel"
+      data-demos--popover-target="panel"
+      data-action="turbo:morph-element->demos--popover#place"
+      hidden>
+      <label class="popover__field">
+        <%= t("components.popover.demo.name_label") %>
+        <input class="demo-input" type="text" name="display_name" />
+      </label>
+      <button
+        class="demo-trigger"
+        type="button"
+        data-action="click->stimeo--popover#close">
+        <%= t("components.popover.demo.done") %>
+      </button>
+    </div>
+  </div>
+
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--event-readout-target="output"
+          data-action="turbo:morph-element->demos--event-readout#keepText">—</span>
+  </p>
+</div>

@@ -1,22 +1,23 @@
-<%# The markup sets the final values. Entering the viewport triggers the start action. %>
+<%# The markup sets the final values. Entering the viewport triggers the start action.
+    The ids keep a finished count finished when a Turbo morph renders the page again. %>
 <div class="count-up-demo">
   <p class="count-up-demo__hint"><%= t("components.count_up.demo.hint") %></p>
   <dl class="count-up-demo__stats">
     <div class="count-up-demo__stat">
       <dt><%= t("components.count_up.demo.stats.users") %></dt>
-      <dd data-controller="stimeo--intersection stimeo--count-up"
+      <dd id="count-up-demo-users" data-controller="stimeo--intersection stimeo--count-up"
           data-stimeo--intersection-once-value="true"
           data-action="stimeo--intersection:enter->stimeo--count-up#start">12,480</dd>
     </div>
     <div class="count-up-demo__stat">
       <dt><%= t("components.count_up.demo.stats.stars") %></dt>
-      <dd data-controller="stimeo--intersection stimeo--count-up"
+      <dd id="count-up-demo-stars" data-controller="stimeo--intersection stimeo--count-up"
           data-stimeo--intersection-once-value="true"
           data-action="stimeo--intersection:enter->stimeo--count-up#start">3,200</dd>
     </div>
     <div class="count-up-demo__stat">
       <dt><%= t("components.count_up.demo.stats.uptime") %></dt>
-      <dd data-controller="stimeo--intersection stimeo--count-up"
+      <dd id="count-up-demo-uptime" data-controller="stimeo--intersection stimeo--count-up"
           data-stimeo--intersection-once-value="true"
           data-action="stimeo--intersection:enter->stimeo--count-up#start">99</dd>
     </div>

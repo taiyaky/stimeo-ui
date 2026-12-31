@@ -3,16 +3,18 @@ import { actionSource } from "../utils/action_source";
 import { hasModifierChord, isReservedArrowChord, logicalArrowStep } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
-import { ownerOf } from "../utils/event_owner";
-import { commitField, writeFields } from "../utils/field_mirror";
+import { isHandedOver } from "../utils/element_morphs";
+import { commitField, mirrorValues, writeFields } from "../utils/field_mirror";
 import { inheritsFieldsetDisabled } from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { isInteractiveHost } from "../utils/interactive_host";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
 import { RovingTabindex, rovingMove } from "../utils/roving_tabindex";
 import type { StateReason } from "../utils/state_reason";
-import { targetSelector } from "../utils/target_selector";
 
 /** Item attributes whose retained-element changes can alter this controller's contract. */
 const ITEM_ATTRIBUTES = [
@@ -86,8 +88,9 @@ const ITEM_ATTRIBUTES = [
  * - `stimeo--toggle-group:reconcile` reports a pressed set the page moved
  *   instead — items arriving or leaving, a `mode` change, an in-place
  *   `aria-pressed` or `data-value` write, first-wins in `single` mode, a host
- *   the group stands down on — once per batch and never on connect. Its detail
- *   is `{ values: string[] }` alone, unlike `change`: a page-driven move changes
+ *   the group stands down on — once per batch, and on connect only for a set
+ *   that a morph changed as it moved the group. Its detail is
+ *   `{ values: string[] }` alone, unlike `change`: a page-driven move changes
  *   the set, not one item's press.
  * - With a `fields` target the pressed values are mirrored into `name`d hidden
  *   inputs so the group can be submitted and read server-side — one per pressed
@@ -96,8 +99,7 @@ const ITEM_ATTRIBUTES = [
  *   a native bubbling `change` from the container, the way a form control does,
  *   so `stimeo--auto-submit` and form-level validation hear it. The mirror is
  *   refreshed silently on connect, on item churn, whenever `mode`, `name` or
- *   `form` changes, and — through the group's own mutation observer — when the
- *   container itself is replaced.
+ *   `form` changes, and when another element becomes the container.
  */
 export class ToggleGroupController extends Controller<HTMLElement> {
   readonly #moves = new MoveCounter();
@@ -112,28 +114,44 @@ export class ToggleGroupController extends Controller<HTMLElement> {
   static events = ["change", "reconcile"] as const;
 
   declare readonly itemTargets: HTMLElement[];
-  declare readonly fieldsTarget: HTMLElement;
-  declare readonly hasFieldsTarget: boolean;
+  declare readonly fieldsTargets: HTMLElement[];
   declare modeValue: string;
   declare nameValue: string;
   declare formValue: string;
 
-  readonly #pressed = new AttributeLease<HTMLElement>("aria-pressed", this.identifier);
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
+  /** @stimeoFollowsServer The choice is a form value, read back from the items. */
+  readonly #pressed = new AttributeLease<HTMLElement>("aria-pressed", this, {
+    afterMorph: "server",
+  });
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
   readonly #roving = new RovingTabindex(
     () => this.#managedTargets,
     (item, value) => this.#writeAttribute(item, "tabindex", String(value)),
   );
+  /** The items in document order; one that leaves the group gets its own attributes back. */
+  readonly #items = new HeldTargets(
+    this,
+    "item",
+    () => this.itemTargets,
+    (item) => this.#releaseItem(item),
+  );
+  /** The container that submits the pressed values, and the earlier ones still held. */
+  readonly #fieldSets = new HeldTarget(this, "fields", () => this.fieldsTargets);
   readonly #handledEvents = new WeakSet<Event>();
   readonly #managedItems = new Set<HTMLElement>();
   /** One pass per batch of item, Value, and retained-element changes. */
-  readonly #pass = new MorphRenderWatcher(() => this.#reconcileDom());
+  readonly #pass = new MorphRenderWatcher(() => this.#reconcileDom(), { acrossMoves: true });
   readonly #observer = new AuthoredMutationWatcher((records) => {
     this.#releaseAuthoredPressed(records);
     this.#pass.schedule();
   });
+  /** Where the focus goes from an item that a morph takes. */
+  readonly #itemFocus = new ItemFocus(() => this.itemTargets);
   #connected = false;
-  /** The pressed set last published: read on connect, then committed or reported. */
+  /**
+   * The pressed set last published: read on connect, unless a morph moved the group, then
+   * committed or reported.
+   */
   #committedValues: string[] = [];
 
   /** The listeners of one connection, released together on `disconnect()`. */
@@ -144,15 +162,14 @@ export class ToggleGroupController extends Controller<HTMLElement> {
    * `tabindex="0"` survives reconnect; otherwise the first pressed, navigable
    * item wins, falling back to the first navigable item. The pressed set it
    * settles on is the one a later move is measured from; connecting reports
-   * nothing.
+   * nothing. As a morph moves the group, the pass it resumes measures from the
+   * set published last.
    */
   override connect(): void {
     this.#releaseDefaultsRewrittenWhileAway();
-    const currentItems = new Set(this.itemTargets);
-    for (const item of this.#managedItems) {
-      if (!currentItems.has(item)) this.#releaseItem(item);
-    }
-    const authoredStops = this.itemTargets.filter(
+    this.#fieldSets.connect();
+    this.#items.connect();
+    const authoredStops = this.#items.all.filter(
       (item) =>
         this.#isSupportedHost(item) &&
         item.getAttribute("tabindex") === "0" &&
@@ -160,11 +177,11 @@ export class ToggleGroupController extends Controller<HTMLElement> {
     );
     const preferred = authoredStops.length === 1 ? authoredStops[0] : null;
 
-    for (const item of this.itemTargets) this.#reconcileHost(item, false);
+    for (const item of this.#items.all) this.#reconcileHost(item, false);
     this.#normalizeSelection();
     this.#ensureTabStop(preferred);
     this.#mirrorFields(false);
-    this.#committedValues = this.#pressedValues();
+    if (!this.#pass.isResuming(this.element)) this.#committedValues = this.#pressedValues();
 
     this.#listeners.add(this.element, "click", this.#onClickCapture, { capture: true });
     this.#listeners.add(this.element, "keydown", this.#onKeydownCapture, { capture: true });
@@ -173,6 +190,7 @@ export class ToggleGroupController extends Controller<HTMLElement> {
     this.#listeners.add(this.element, "focusin", this.#onFocusin);
     this.#connected = true;
     this.#pass.observe(this.element);
+    this.#itemFocus.observe(this.element);
     this.#observeMutations();
   }
 
@@ -185,6 +203,7 @@ export class ToggleGroupController extends Controller<HTMLElement> {
     this.#connectionGeneration += 1;
     this.#connected = false;
     this.#pass.disconnect();
+    this.#itemFocus.disconnect();
     this.#listeners.dispose();
     this.#observer.disconnect();
   }
@@ -198,10 +217,20 @@ export class ToggleGroupController extends Controller<HTMLElement> {
 
   /** Restores attributes owned only while an element is an item, then reconciles the batch. */
   itemTargetDisconnected(item: HTMLElement): void {
-    if (this.scope.containsElement(item) && this.itemTargets.includes(item)) return;
     this.#releaseAuthoredPressed(this.#observer.take());
-    this.#releaseItem(item);
+    this.#items.depart(item);
     if (this.#connected) this.#pass.schedule();
+  }
+
+  /** Fills a container of the hidden fields that arrives after connect, on the next pass. */
+  fieldsTargetConnected(): void {
+    this.#pass.schedule();
+  }
+
+  /** Lets go of a container that is not one any more, and fills the one that stays. */
+  fieldsTargetDisconnected(fields: HTMLElement): void {
+    this.#fieldSets.depart(fields);
+    this.#pass.schedule();
   }
 
   /** Reconciles the single-selection invariant when the Stimulus Value changes. */
@@ -225,8 +254,8 @@ export class ToggleGroupController extends Controller<HTMLElement> {
    */
   toggle(source: Event | HTMLElement): void {
     const { event, host, origin, reason } = actionSource(source);
-    const item = host?.closest<HTMLElement>(targetSelector(this.identifier, "item"));
-    if (!item || !this.itemTargets.includes(item)) return;
+    const item = this.#items.ownerOf(host);
+    if (!item) return;
     if (origin && origin.closest(`[data-controller~="${this.identifier}"]`) !== this.element)
       return;
     if (event?.defaultPrevented) return;
@@ -240,7 +269,7 @@ export class ToggleGroupController extends Controller<HTMLElement> {
    */
   onKeydown(event: KeyboardEvent): void {
     const item = event.currentTarget as HTMLElement | null;
-    if (!item || !this.itemTargets.includes(item)) return;
+    if (!item || !this.#items.includes(item)) return;
     this.#handleKeydown(event, item);
   }
 
@@ -371,19 +400,23 @@ export class ToggleGroupController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #mirrorFields(notify: boolean): void {
-    if (!this.hasFieldsTarget) return;
     const options = { name: this.nameValue, form: this.formValue };
-    const removed = [...this.fieldsTarget.childNodes];
-    const changed = writeFields(this.fieldsTarget, this.#pressedValues(), options);
-    if (changed)
-      this.#observer.claimChildList(this.fieldsTarget, [...this.fieldsTarget.childNodes], removed);
-    if (changed && notify) commitField(this.fieldsTarget);
+    const write: typeof writeFields = (container, values) => {
+      const removed = [...container.childNodes];
+      const changed = writeFields(container, values, options);
+      if (changed) {
+        this.#observer.claimChildList(container, [...container.childNodes], removed);
+      }
+      return changed;
+    };
+    const fields = mirrorValues(this.#fieldSets, this.#pressedValues(), options, write);
+    if (fields && notify) commitField(fields);
   }
 
   /** Repairs authored state while excluding own writes before notifying subscribers. */
   #reconcileDom(): void {
     this.#releaseAuthoredPressed(this.#observer.take());
-    for (const item of this.itemTargets) this.#reconcileHost(item, true);
+    for (const item of this.#items.all) this.#reconcileHost(item, true);
     this.#normalizeSelection();
     this.#ensureTabStop();
     this.#mirrorFields(false);
@@ -482,7 +515,7 @@ export class ToggleGroupController extends Controller<HTMLElement> {
   /** Finds this group's item containing an event target, excluding nested groups. */
   #itemForEventTarget(target: EventTarget | null): HTMLElement | null {
     if (!this.#ownsEventTarget(target)) return null;
-    return ownerOf(this.itemTargets, target);
+    return this.#items.ownerOf(target);
   }
 
   /**
@@ -530,10 +563,14 @@ export class ToggleGroupController extends Controller<HTMLElement> {
     return false;
   }
 
-  /** Takes in attribute writes the page made while observation stayed active. */
+  /**
+   * Takes in attribute writes the page made while observation stayed active. The observer goes on
+   * reporting an item that went over to another group, which writes there itself.
+   */
   #releaseAuthoredPressed(records: MutationRecord[]): void {
     for (const record of records) {
       const item = record.target as HTMLElement;
+      if (isHandedOver(this, item)) continue;
       if (record.attributeName === "aria-pressed") this.#pressed.adopt(item);
       else if (record.attributeName === "tabindex") this.#tabindex.adopt(item);
     }
@@ -559,7 +596,7 @@ export class ToggleGroupController extends Controller<HTMLElement> {
 
   /** Supported targets currently managed by the roving primitive. */
   get #managedTargets(): HTMLElement[] {
-    return this.itemTargets.filter((item) => this.#managedItems.has(item));
+    return this.#items.all.filter((item) => this.#managedItems.has(item));
   }
 
   /** Managed items eligible for the roving Tab stop. */

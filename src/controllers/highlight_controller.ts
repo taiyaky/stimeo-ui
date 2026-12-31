@@ -1,4 +1,6 @@
 import { Controller } from "@hotwired/stimulus";
+import { AttributeLease } from "../utils/attribute_lease";
+import { DetachGate } from "../utils/detach_gate";
 import { KeyedTimers } from "../utils/keyed_timers";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
@@ -25,7 +27,7 @@ interface HighlightOwner {
  * controller's element — reachable for as long as the row is in the DOM. So an entry
  * is dropped as soon as the timer that owns it fires, is replaced when another
  * highlight takes the hook over, and `connect()` drops the claims the connection
- * before it left behind.
+ * before it left behind with no timer.
  */
 const hookOwners = sharedRegistry(
   "stimeo-ui.highlight.registry.v1",
@@ -40,7 +42,7 @@ const hookOwners = sharedRegistry(
  *
  * Markup contract (identifier: `stimeo--highlight`):
  *   <!-- self-highlight: put it on the inserted row itself -->
- *   <li data-controller="stimeo--highlight">New item</li>
+ *   <li id="item-1" data-controller="stimeo--highlight">New item</li>
  *
  *   <!-- container mode: watch for added children and highlight each -->
  *   <ul data-controller="stimeo--highlight" data-stimeo--highlight-observe-value="true"></ul>
@@ -57,10 +59,15 @@ const hookOwners = sharedRegistry(
  * with `stimeo--announcer` / `stimeo--flash` for non-visual notice). Under
  * `prefers-reduced-motion: reduce` the emphasis is suppressed entirely (the element
  * simply appears), so no hook or event is emitted. `disconnect()` stops observing
- * and cancels pending removal timers. `connect()` clears the root's inherited
- * hook before applying the current mode. Highlighting an element again, such as
+ * and cancels pending removal timers, except where the element only moves within the
+ * page: the children of a container keep their emphasis and its deadline. `connect()`
+ * clears the root's inherited hook before applying the current mode. Highlighting an element again, such as
  * when reordering it or moving it to another watched container, replaces the
  * pending timer. The latest highlight's timer determines when `end` fires.
+ *
+ * The server renders a row without the hook. A Turbo morph preserves the emphasis when the row
+ * keeps an authored `id` or `data-value` and every present key matches. With neither, the hook goes
+ * with the morph. `end` still follows `start` on its deadline.
  *
  * `observe` follows a runtime change (a Turbo morph, an author script): turned on, the
  * element starts watching its children and drops any hook a child carries that no
@@ -87,10 +94,12 @@ export class HighlightController extends Controller<HTMLElement> {
   declare observeValue: boolean;
 
   /**
-   * The removal timer this connection has outstanding for each element. Which
-   * connection owns an element's hook is answered by the shared owner registry above.
+   * The removal timer this instance has outstanding for each element. Which
+   * instance owns an element's hook is answered by the shared owner registry above.
    */
   readonly #removal = new KeyedTimers<Element>();
+  /** Owns the `data-highlight` of each element this connection highlights. */
+  readonly #hook = new AttributeLease<Element>("data-highlight", this);
   #observer: MutationObserver | null = null;
   /** Whether this connection watches its children: the mode it last built. */
   #watching = false;
@@ -99,11 +108,13 @@ export class HighlightController extends Controller<HTMLElement> {
    * `connect()`, which builds the mode itself.
    */
   #connected = false;
+  /** Tells a move within the page, which the children's emphases outlive, from a detach. */
+  readonly #gate = new DetachGate();
 
   override connect(): void {
-    // A hook that arrived with the DOM was written by an earlier connection, whose
-    // removal timer is gone; this connection owns no timer for it either, so nothing
-    // would ever take it off. Drop it before anything else — in self mode
+    this.#gate.cancel();
+    // The element's own hook dates from an earlier connection, or arrived with the DOM
+    // with no timer to take it off. Drop it before anything else — in self mode
     // `#highlight()` re-adds it with a fresh timer below, except under reduced
     // motion, where the element must carry no hook at all.
     this.#clearArrivedHook(this.element);
@@ -118,7 +129,17 @@ export class HighlightController extends Controller<HTMLElement> {
   override disconnect(): void {
     this.#connected = false;
     this.#stopWatching();
+    // An element that is out of the page by now can come back on another one; one that is
+    // still here can be on the way to its new place, with its children as they are.
+    if (this.element.isConnected) this.#gate.disconnected(this, () => this.#letGo());
+    else this.#letGo();
+  }
+
+  /** Gives up every emphasis under way. */
+  #letGo(): void {
     this.#removal.clearAll();
+    // No connection is left to end what stays on the page.
+    if (this.element.isConnected && DetachGate.isDetached(this)) this.#hook.returnAll();
   }
 
   /**
@@ -158,10 +179,12 @@ export class HighlightController extends Controller<HTMLElement> {
 
   /** Drops a hook that arrived with the DOM, along with this connection's claim on it. */
   #clearArrivedHook(el: Element): void {
-    // Another connection may still hold a live timer for this element, and that timer
-    // has to stay reachable so the next highlight can release it. Only our own claim,
-    // whose timer went down with the previous disconnect, is dropped here.
+    // Another instance may still hold a live timer for this element, and that timer
+    // has to stay reachable so the next highlight can release it. Only our own claim
+    // is dropped here, with the timer a move has left it.
     if (hookOwners.get(el)?.owner === this) hookOwners.delete(el);
+    this.#removal.clear(el);
+    this.#hook.return(el);
     TRANSIENT.reset(el);
   }
 
@@ -188,13 +211,12 @@ export class HighlightController extends Controller<HTMLElement> {
     // reorder takes — owns the hook from here on. Release the first timer, or it
     // ends the new emphasis early and then reports an `end` for a hook already gone.
     this.#releasePending(el);
-    el.setAttribute("data-highlight", "true");
-    this.dispatch("start", { target: el, detail: { element: el } });
+    this.#hook.write(el, "true");
     this.#removal.set(
       el,
       () => {
         hookOwners.delete(el);
-        el.removeAttribute("data-highlight");
+        this.#hook.return(el);
         this.dispatch("end", { target: el, detail: { element: el } });
       },
       this.#safeDuration,
@@ -204,6 +226,8 @@ export class HighlightController extends Controller<HTMLElement> {
       pending: () => this.#removal.has(el),
       cancel: () => this.#cancelPending(el),
     });
+    // Last, since a listener can turn the controller off, which clears the timer.
+    this.dispatch("start", { target: el, detail: { element: el } });
   }
 
   /**
@@ -216,10 +240,12 @@ export class HighlightController extends Controller<HTMLElement> {
     if (owner !== undefined && owner.owner !== this) owner.cancel();
   }
 
-  /** Releases `el`'s pending removal timer, if this connection has one. */
+  /** Releases `el`'s pending removal timer and its hook, for the connection that takes it over. */
   #cancelPending(el: HTMLElement): void {
     this.#removal.clear(el);
+    this.#hook.return(el);
   }
+
   /** Current `duration` declaration resolved against its numeric contract. */
   get #safeDuration(): number {
     return this.#numbers.read(

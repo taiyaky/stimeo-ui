@@ -1,13 +1,26 @@
 <%# The select-all checkbox reflects the rows on this page. The controller
     handles added rows, displays the toolbar when the selection is nonempty
-    and sends the selected count to the shared announcer. %>
+    and sends the selected count to the shared announcer.
+    demos--bulk-select is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/bulk_select.
+    Save it as app/javascript/controllers/demos/bulk_select_controller.js.
+    It adds the row, and its button stays disabled until it is ready.
+    autocomplete="off" keeps Firefox from enabling that button early on a reload. %>
 <%# Sample rows come from the locale file so the table reads in the page language. %>
 <%
   rows = t("components.bulk_select.demo.rows")
   announce_text = t("components.bulk_select.demo.announce_text")
+  add = %i[name_template role row_label].index_with do |part|
+    t("components.bulk_select.demo.add_#{part}")
+  end
 %>
-<%# The selectAllPages button extends the selection to all 42 records. %>
-<div class="bulk-demo" data-controller="stimeo--bulk-select"
+<%# The selectAllPages button extends the selection to all 42 records. The id of the list
+    keeps that selection across a Turbo morph, and the id of the bar keeps the focus in it. %>
+<div id="bulk-select-people" class="bulk-demo"
+     data-controller="stimeo--bulk-select demos--bulk-select"
+     data-demos--bulk-select-name-template-value="<%= add[:name_template] %>"
+     data-demos--bulk-select-role-value="<%= add[:role] %>"
+     data-demos--bulk-select-label-template-value="<%= add[:row_label] %>"
      data-stimeo--bulk-select-total-count-value="42"
      data-stimeo--bulk-select-announce-text-value="<%= announce_text %>">
   <p class="bulk-demo__context"><%= t("components.bulk_select.demo.page_context") %></p>
@@ -23,7 +36,7 @@
         <th scope="col"><%= t("components.bulk_select.demo.col_role") %></th>
       </tr>
     </thead>
-    <tbody data-bulk-demo="rows">
+    <tbody data-demos--bulk-select-target="rows">
       <% rows.each do |row| %>
         <% row_label = t("components.bulk_select.demo.select_row", name: row[:name]) %>
         <tr>
@@ -38,18 +51,16 @@
     </tbody>
   </table>
 
-  <%# Localized templates for demo.js's appended rows ({n} = row number, {name} = the
-      generated name), so dynamically-added rows match the page locale too. %>
-  <button class="demo-trigger" type="button" data-bulk-demo="add"
-          data-bulk-add-name="<%= t("components.bulk_select.demo.add_name_template") %>"
-          data-bulk-add-role="<%= t("components.bulk_select.demo.add_role") %>"
-          data-bulk-add-label="<%= t("components.bulk_select.demo.add_row_label") %>">
+  <button class="demo-trigger" type="button" disabled autocomplete="off"
+          data-demos--bulk-select-target="button"
+          data-action="click->demos--bulk-select#add
+                       turbo:morph-element->demos--bulk-select#enable">
     <%= t("components.bulk_select.demo.add_row") %>
   </button>
 
   <%# Sticky batch action bar. It carries role="toolbar", so stimeo--toolbar is composed
       onto it for the arrow-key movement and single tab stop that role calls for. %>
-  <div class="bulk-demo__bar" data-stimeo--bulk-select-target="bar" hidden
+  <div id="bulk-select-bar" class="bulk-demo__bar" data-stimeo--bulk-select-target="bar" hidden
        role="toolbar" data-controller="stimeo--toolbar"
        aria-label="<%= t("components.bulk_select.demo.bar_label") %>">
     <span class="bulk-demo__count">

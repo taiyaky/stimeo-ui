@@ -3,15 +3,25 @@ import { actionSource } from "../utils/action_source";
 import { hasModifierChord, isReservedArrowChord } from "../utils/arrow_step";
 import { AttributeLease } from "../utils/attribute_lease";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
-import { commitField, writeField } from "../utils/field_mirror";
-import { canTakeFocus } from "../utils/focus_candidate";
+import { commitField, mirrorValue } from "../utils/field_mirror";
+import {
+  canTakeFocus,
+  closestInFlatTree,
+  deepActiveElement,
+  isFocusWithin,
+} from "../utils/focus_candidate";
+import { HeldTarget } from "../utils/held_target";
+import { HeldTargets } from "../utils/held_targets";
 import { INTERACTIVE_HOST_SELECTOR, isInteractiveHost } from "../utils/interactive_host";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { isRtl } from "../utils/logical_scroll";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { MoveCounter } from "../utils/move_counter";
+import { dismissWithin, retreatFocus } from "../utils/retreat_focus";
 import { RovingTabindex } from "../utils/roving_tabindex";
 import type { StateReason } from "../utils/state_reason";
+import { SurfaceLease } from "../utils/surface_lease";
 import { targetSelector } from "../utils/target_selector";
 import { findTypeaheadMatch, isTypeaheadKey, Typeahead, typeaheadLabel } from "../utils/typeahead";
 
@@ -88,7 +98,8 @@ const NESTED_INTERACTIVE = INTERACTIVE_HOST_SELECTOR;
  *   `stimeo--tree-view:reconcile` instead of `select`: once per batch, and only
  *   when the selected item or its value differs from the selection last settled
  *   (on connect, by the user, or by the previous `reconcile`). Connecting
- *   reports nothing. While connected a `MutationObserver` watches the items'
+ *   reports nothing, except a selection that a morph changed as it moved the
+ *   tree. While connected a `MutationObserver` watches the items'
  *   `aria-selected` and `data-value`; `disconnect()` releases it.
  *
  * User `select` reports compare the resulting item and submitted value with the
@@ -98,6 +109,12 @@ const NESTED_INTERACTIVE = INTERACTIVE_HOST_SELECTOR;
  * A synchronous subscriber that commits another selection replaces the outer
  * confirmation's reports that have not started dispatching. Reading state or
  * confirming it unchanged does not replace them.
+ *
+ * A Turbo morph leaves the rows the user opened open and the tab stop where the user went,
+ * while the server renders what it rendered before; other values of its are taken over
+ * silently. Only an item with a `data-value` or an `id` keeps them: without either its
+ * element can come to stand for another row, so it starts as the server renders it. The
+ * selection is the server's after a morph, as the value of the field that submits it is.
  *
  * Item `aria-selected`, `tabindex` and `aria-expanded`, and target groups' `hidden`,
  * are borrowed. Losing a target role or the controller identifier returns the
@@ -149,15 +166,40 @@ export class TreeViewController extends Controller<HTMLElement> {
 
   declare readonly itemTargets: HTMLElement[];
   declare readonly groupTargets: HTMLElement[];
-  declare readonly fieldTarget: HTMLInputElement;
-  declare readonly hasFieldTarget: boolean;
+  declare readonly fieldTargets: HTMLInputElement[];
 
-  readonly #selected = new AttributeLease<HTMLElement>("aria-selected", this.identifier);
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
-  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this.identifier);
-  readonly #hidden = new AttributeLease<HTMLElement>("hidden", this.identifier);
-  readonly #roving = new RovingTabindex(
+  /** The form field that submits the value, and the earlier ones still held. */
+  readonly #fields = new HeldTarget(this, "field", () => this.fieldTargets);
+  /** @stimeoFollowsServer The selection is a form value, read back from the rows. */
+  readonly #selected = new AttributeLease<HTMLElement>("aria-selected", this, {
+    afterMorph: "server",
+  });
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
+  readonly #expanded = new AttributeLease<HTMLElement>("aria-expanded", this);
+  readonly #hidden = new SurfaceLease(this, (group) => retreatFocus(group, null));
+  readonly #items = new HeldTargets(
+    this,
+    "item",
     () => this.itemTargets,
+    (item) => {
+      this.#selected.return(item);
+      this.#tabindex.return(item);
+      this.#expanded.return(item);
+    },
+  );
+  readonly #groups = new HeldTargets(
+    this,
+    "group",
+    () => this.groupTargets,
+    (group) => this.#hidden.return(group),
+  );
+  /**
+   * Whether the server rendered the group of an item hidden last: the state of an item it
+   * renders without `aria-expanded`.
+   */
+  readonly #renderedHidden = new WeakMap<HTMLElement, boolean>();
+  readonly #roving = new RovingTabindex(
+    () => [...this.#items.all],
     (item, value) => this.#tabindex.write(item, String(value)),
   );
   readonly #typeahead = new Typeahead();
@@ -166,17 +208,22 @@ export class TreeViewController extends Controller<HTMLElement> {
    * mutation into a single selection pass; refused before `connect()` and after
    * `disconnect()`.
    */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileSelection());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileSelection(), {
+    acrossMoves: true,
+  });
   /** Watches the item attributes a page can rewrite in place; set while connected. */
   readonly #observer = new AuthoredMutationWatcher((records) => {
     if (this.#concernsItems(records)) this.#reconcile.schedule();
   });
-  /** The selection last settled: on connect, by the user, or by a reported pass. */
+  /**
+   * The selection last settled: on connect, unless a morph moved the tree, by the user, or by a
+   * reported pass.
+   */
   #settled: Selection = { item: null, value: "" };
   #connected = false;
   /**
    * Item targets in DOM order as of the last connect / target change. A removed
-   * item is gone from `itemTargets` by the time Stimulus reports it, so this is
+   * item is out of the tree by the time Stimulus reports it, so this is
    * the only record of where in the order the gap opened.
    */
   #order: HTMLElement[] = [];
@@ -219,27 +266,39 @@ export class TreeViewController extends Controller<HTMLElement> {
     });
   };
 
+  /** Where the focus goes from a row that a morph takes. */
+  readonly #itemFocus = new ItemFocus(() => this.itemTargets, {
+    stopAt: (item) => this.#focusItem(item, false),
+  });
+
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
 
   /**
    * Reconciles authored expansion state, establishes the single tab stop, and
-   * settles the selection without reporting it. Idempotent, so a Turbo cache
+   * settles the selection without reporting it; as a morph moves the tree, the pass
+   * it resumes compares with the selection settled last. Idempotent, so a Turbo cache
    * restore / morph re-runs it safely (re-adding the same listener reference is a
    * no-op per the DOM spec).
    */
   override connect(): void {
+    this.#fields.connect();
+    this.#items.connect();
+    this.#groups.connect();
     this.#listeners.add(this.element, "focusin", this.#onFocusIn);
     this.#listeners.add(this.element, "focusout", this.#onFocusOut);
     this.#seedFocused();
+    this.#connected = true;
     this.#reconcileExpansion();
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
     this.#normalizeSelection();
     this.#normalizeTabStop();
     this.#mirrorField(false);
-    this.#order = [...this.itemTargets];
-    this.#settled = this.#selection();
-    this.#connected = true;
+    this.#order = [...this.#items.all];
+    if (!this.#reconcile.isResuming(this.element)) this.#settled = this.#selection();
     this.#reconcile.observe(this.element);
+    this.#itemFocus.observe(this.element);
     this.#observeItems();
   }
 
@@ -249,7 +308,8 @@ export class TreeViewController extends Controller<HTMLElement> {
   }
 
   /** Brings the field that stays to the current selection when an earlier one leaves. */
-  fieldTargetDisconnected(): void {
+  fieldTargetDisconnected(field: HTMLInputElement): void {
+    this.#fields.depart(field);
     this.#reconcile.schedule();
   }
 
@@ -262,6 +322,7 @@ export class TreeViewController extends Controller<HTMLElement> {
     this.#listeners.dispose();
     this.#connected = false;
     this.#reconcile.disconnect();
+    this.#itemFocus.disconnect();
     this.#observer.disconnect();
     this.#typeahead.reset();
     this.#order = [];
@@ -272,23 +333,24 @@ export class TreeViewController extends Controller<HTMLElement> {
    * Seeds the focus record from the live document. A row can already hold focus
    * when the controller connects (a Turbo restore, or `data-controller` added to
    * a tree the user was already in), and the `focusin` listener alone would
-   * never learn about it.
+   * never learn about it. A row that a morph hid has lost it, which no event
+   * says either.
    */
   #seedFocused(): void {
-    this.#focused =
-      this.element.ownerDocument.activeElement?.closest<HTMLElement>('[role="treeitem"]') ?? null;
+    const active = deepActiveElement(this.element.ownerDocument);
+    const item = active && closestInFlatTree(active, '[role="treeitem"]');
+    this.#focused = item && isFocusWithin(item) ? (item as HTMLElement) : null;
   }
 
   /**
-   * Re-normalizes the tab stop when a `treeitem` is added at runtime, so an
-   * appended item carrying `tabindex="0"` cannot turn the tree into two Tab
-   * stops, and settles the selection once the batch is in. Skipped before
+   * Re-normalizes the tab stop and settles the selection once the batch a `treeitem`
+   * is added with is in, so an appended item carrying `tabindex="0"` cannot turn the
+   * tree into two Tab stops. Skipped before
    * `connect()`: Stimulus registers the initial targets first, and `connect()`
    * owns the initial tab-stop policy.
    */
   itemTargetConnected(): void {
     if (!this.#connected) return;
-    this.#normalizeTabStop();
     this.#trackOrder();
     this.#reconcile.schedule();
   }
@@ -306,7 +368,7 @@ export class TreeViewController extends Controller<HTMLElement> {
    * contract and is neither counted nor written.
    */
   #normalizeSelection(): void {
-    const items = this.itemTargets;
+    const items = this.#items.all;
     const selected = items.find((item) => item.getAttribute("aria-selected") === "true");
     for (const item of items) {
       this.#writeSelection(item, item === selected ? "true" : "false");
@@ -318,15 +380,14 @@ export class TreeViewController extends Controller<HTMLElement> {
    * Nothing selected, and an item that carries no value, both submit `""`.
    */
   #mirrorField(notify: boolean): void {
-    if (!this.hasFieldTarget) return;
-    const moved = writeField(this.fieldTarget, this.#selection().value);
-    if (moved && notify) commitField(this.fieldTarget);
+    const field = mirrorValue(this.#fields, this.#selection().value);
+    if (field && notify) commitField(field);
   }
 
   /** The selected item target, if any, and the value its field submits. */
   #selection(): Selection {
     const item =
-      this.itemTargets.find((candidate) => candidate.getAttribute("aria-selected") === "true") ??
+      this.#items.all.find((candidate) => candidate.getAttribute("aria-selected") === "true") ??
       null;
     return { item, value: item?.dataset.value ?? "" };
   }
@@ -371,7 +432,7 @@ export class TreeViewController extends Controller<HTMLElement> {
    * reconcile the tree.
    */
   #concernsItems(records: readonly MutationRecord[]): boolean {
-    const items = new Set<Node>(this.itemTargets);
+    const items = new Set<Node>(this.#items.all);
     return records.some((record) => items.has(record.target));
   }
 
@@ -401,23 +462,21 @@ export class TreeViewController extends Controller<HTMLElement> {
    * is reported as `reconcile` with no item.
    */
   itemTargetDisconnected(item: HTMLElement): void {
-    if (this.scope.containsElement(item) && this.itemTargets.includes(item)) return;
-    this.#selected.return(item);
-    this.#tabindex.return(item);
-    this.#expanded.return(item);
+    const wasStop = item.tabIndex === 0;
+    if (!this.#items.depart(item)) return;
     // Stimulus drains the target callbacks for a removed *tree* before calling
     // `disconnect()`; recovering a roving position for a widget that is already
     // gone would move focus for nothing.
     if (!this.#connected || !this.element.isConnected) return;
     const stranded = this.#focusDiedWith(item);
     if (stranded) this.#focused = null;
-    if (stranded || this.#roving.activeIndex === -1) {
+    if (stranded || (wasStop && this.#roving.activeIndex === -1)) {
       const next = this.#neighborOf(item);
-      if (next) this.#roving.setActive(this.itemTargets.indexOf(next), { focus: stranded });
+      if (next) this.#roving.setActive(this.#items.all.indexOf(next), { focus: stranded });
     }
     this.#reconcile.schedule();
     // Drop only the item just reported. One DOM mutation batch arrives as
-    // several callbacks, so rebuilding from `itemTargets` here would also erase
+    // several callbacks, so rebuilding from the targets here would also erase
     // the recorded position of every sibling whose callback has yet to run.
     this.#order = this.#order.filter((tracked) => tracked !== item);
   }
@@ -429,14 +488,15 @@ export class TreeViewController extends Controller<HTMLElement> {
 
   /** Returns a departed group's visibility, including after the controller identifier leaves. */
   groupTargetDisconnected(group: HTMLElement): void {
-    if (this.scope.containsElement(group) && this.groupTargets.includes(group)) return;
-    this.#hidden.return(group);
+    this.#groups.depart(group);
     this.#reconcile.schedule();
   }
 
   /** Writes visibility only while the structural child group is an owned target. */
   #writeGroupHidden(group: HTMLElement, hidden: boolean): void {
-    if (this.groupTargets.includes(group)) this.#hidden.write(group, hidden ? "" : null);
+    if (!this.#groups.includes(group)) return;
+    if (hidden) dismissWithin([group]);
+    this.#hidden.write(group, hidden ? "" : null);
   }
 
   /**
@@ -446,8 +506,9 @@ export class TreeViewController extends Controller<HTMLElement> {
    * {@link TreeViewController.#neighborOf} needs those slots.
    */
   #trackOrder(): void {
-    const live = this.itemTargets;
-    const pending = this.#order.filter((tracked) => !live.includes(tracked));
+    const live = [...this.#items.all];
+    const own = new Set(live);
+    const pending = this.#order.filter((tracked) => !own.has(tracked));
     if (pending.length === 0) {
       this.#order = live;
       return;
@@ -699,7 +760,7 @@ export class TreeViewController extends Controller<HTMLElement> {
   #select(item: HTMLElement, reason: StateReason = "user"): void {
     if (this.#isDisabled(item)) return;
     const generation = this.#connectionGeneration;
-    for (const candidate of this.itemTargets) {
+    for (const candidate of this.#items.all) {
       this.#writeSelection(candidate, candidate === item ? "true" : "false");
     }
     this.#flushMutations();
@@ -726,6 +787,11 @@ export class TreeViewController extends Controller<HTMLElement> {
     expanded: boolean,
     reason: StateReason = "user",
   ): void {
+    if (!expanded && this.#groups.includes(group)) {
+      dismissWithin([group]);
+      // A listener of a modal closed there can collapse the item itself.
+      if (!this.#isExpanded(item)) return;
+    }
     this.#expanded.write(item, String(expanded));
     this.#writeGroupHidden(group, !expanded);
     if (!expanded) this.#escapeCollapsedSubtree(item, group);
@@ -747,16 +813,16 @@ export class TreeViewController extends Controller<HTMLElement> {
       return;
     }
     // Focus is elsewhere on the page: relocate the tab stop without stealing it.
-    const activeIndex = this.#roving.activeIndex;
-    const tabbable = this.itemTargets[activeIndex];
+    const items = this.#items.all;
+    const tabbable = items[this.#roving.activeIndex];
     if (!tabbable || !group.contains(tabbable)) return;
-    const index = this.itemTargets.indexOf(item);
+    const index = items.indexOf(item);
     if (index !== -1) this.#roving.setActive(index);
   }
 
   /** Makes `item` the single tab stop and moves DOM focus to it. */
   #focusItem(item: HTMLElement, focus = true): void {
-    const index = this.itemTargets.indexOf(item);
+    const index = this.#items.all.indexOf(item);
     if (index !== -1) {
       this.#roving.setActive(index, { focus });
       return;
@@ -771,7 +837,7 @@ export class TreeViewController extends Controller<HTMLElement> {
     // Refusing is the honest outcome here — there is no better destination to
     // fall back to, since roving already declined this node.
     if (!canTakeFocus(item)) return;
-    item.tabIndex = -1;
+    this.#tabindex.write(item, "-1");
     item.focus();
   }
 
@@ -794,19 +860,38 @@ export class TreeViewController extends Controller<HTMLElement> {
    * Aligns each parent's `aria-expanded` with its child `group`'s `hidden`.
    * `aria-expanded` wins when authored (it is what assistive tech reads); a
    * parent without it derives one from `hidden` (establish-only-when-absent, so
-   * a restored snapshot is never clobbered). Disagreeing markup would otherwise
-   * strand the only tab stop on an invisible item.
+   * a restored snapshot is never clobbered), and again where a morph changes the
+   * `hidden` the server renders. Disagreeing markup would otherwise strand the only
+   * tab stop on an invisible item. Focus inside a group that goes moves to its parent.
    */
   #reconcileExpansion(): void {
-    for (const item of this.itemTargets) {
+    for (const item of this.#items.all) {
       const group = this.#childGroup(item);
       if (!group) continue;
-      if (item.hasAttribute("aria-expanded")) {
-        this.#writeGroupHidden(group, !this.#isExpanded(item));
-      } else {
-        this.#expanded.write(item, String(!group.hidden));
+      const read = this.#readFromGroup(item, group);
+      if (read !== null) this.#expanded.write(item, String(read));
+      if (!this.#isExpanded(item) && this.#groups.includes(group)) {
+        dismissWithin([group]);
+        if (group.contains(document.activeElement)) this.#focusItem(item);
       }
+      this.#writeGroupHidden(group, !this.#isExpanded(item));
     }
+  }
+
+  /**
+   * The expansion of an item that is to be read off its group: one without `aria-expanded`, and
+   * one the server renders without it whose group it renders another way than before. `null`
+   * where the item says it itself.
+   */
+  #readFromGroup(item: HTMLElement, group: HTMLElement): boolean | null {
+    const served = this.#hidden.served(group);
+    const isHidden = (served === undefined ? group.getAttribute("hidden") : served) !== null;
+    const before = this.#renderedHidden.get(item);
+    this.#renderedHidden.set(item, isHidden);
+    const isRendered = this.#expanded.displaced(item) || this.#expanded.isOther(item);
+    if (!item.hasAttribute("aria-expanded")) return isRendered ? !isHidden : !group.hidden;
+    const isMoved = before !== undefined && before !== isHidden;
+    return isMoved && this.#expanded.served(item) === null ? !isHidden : null;
   }
 
   /**
@@ -814,11 +899,18 @@ export class TreeViewController extends Controller<HTMLElement> {
    * (the DOM is the source of truth after a Turbo restore, so the user's roving
    * position survives); otherwise the selected item takes it (APG: a single-select
    * tree puts initial focus on its selected node), else the first visible item.
+   * A morph that moves the server's own stop to another of the items decides it, unless
+   * focus is in the tree, which leaves by the stop it came to.
    */
   #normalizeTabStop(): void {
-    const items = this.itemTargets;
+    const items = this.#items.all;
     const visible = this.#visibleItems;
-    const activeIndex = this.#roving.activeIndex;
+    const isStop = (item: HTMLElement) => item.tabIndex === 0 && !this.#tabindex.isOther(item);
+    const held = items.findIndex((item) => isStop(item) && this.#tabindex.written(item) === "0");
+    const moved = items.findIndex((item) => isStop(item) && this.#tabindex.displaced(item));
+    const isKept = held !== -1 && (moved === -1 || this.element.contains(document.activeElement));
+    const known = isKept ? held : moved;
+    const activeIndex = known === -1 ? this.#roving.activeIndex : known;
     const active = items[activeIndex];
     if (active && visible.includes(active)) {
       this.#roving.setActive(activeIndex);
@@ -837,7 +929,7 @@ export class TreeViewController extends Controller<HTMLElement> {
    * collapsed `role="group"` containers.
    */
   get #visibleItems(): HTMLElement[] {
-    return this.itemTargets.filter((item) => {
+    return this.#items.all.filter((item) => {
       let node: HTMLElement | null = item;
       while (node && node !== this.element) {
         if (node.hidden) return false;

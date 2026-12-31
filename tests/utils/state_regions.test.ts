@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { AttributeLease } from "../../src/utils/attribute_lease";
+import { focusRegions } from "../../src/utils/retreat_focus";
 import { StateRegions } from "../../src/utils/state_regions";
+import { leaseHost } from "../helpers/lease_host";
 import { flushMicrotasks } from "../helpers/timing";
 
 /**
@@ -16,9 +19,392 @@ describe("state regions", () => {
   const all = (root: ParentNode, selector: string): HTMLElement[] =>
     Array.from(root.querySelectorAll<HTMLElement>(selector));
 
+  describe("regions shared with attribute leases", () => {
+    it("publishes a leased attribute's record before changing its value", () => {
+      const region = mount("<button></button>");
+      const observer = new MutationObserver(() => {});
+      observer.observe(region, { attributes: true });
+      const lease = new AttributeLease("hidden", leaseHost("owner"));
+      lease.write(region, "");
+      lease.return(region);
+      expect(observer.takeRecords().map((change) => change.attributeName)).toEqual([
+        "data-owner-hidden-lease",
+        "hidden",
+        "data-owner-hidden-lease",
+        "hidden",
+      ]);
+      observer.disconnect();
+    });
+
+    it("keeps an already hidden authored value through reflection and an intervening cover", () => {
+      const region = mount('<button hidden="until-found"></button>');
+      const hide = vi.fn();
+      const owner = new StateRegions(
+        { whenTrue: () => [region], beforeHide: hide },
+        leaseHost("details"),
+      );
+      const cover = new AttributeLease("hidden", leaseHost("search"));
+      owner.reflect(region, false);
+      expect(region.outerHTML).toBe('<button hidden="until-found"></button>');
+      expect(hide).not.toHaveBeenCalled();
+      cover.write(region, null);
+      cover.return(region);
+      expect(hide).toHaveBeenCalledOnce();
+      expect(region.hidden).toBeTruthy();
+      owner.release(region);
+      expect(region.outerHTML).toBe('<button hidden="until-found"></button>');
+    });
+
+    describe("a region that departs from beneath a cover", () => {
+      const depart = (authored: string, isTrue: boolean) => {
+        const region = mount(`<p ${authored}></p>`);
+        const hide = vi.fn(() => region.hidden);
+        const owner = new StateRegions(
+          { whenTrue: () => [region], beforeHide: hide },
+          leaseHost("details"),
+        );
+        const covers = ["search", "page"].map(
+          (name) => new AttributeLease("hidden", leaseHost(name)),
+        );
+        owner.reflect(region, isTrue);
+        for (const cover of covers) cover.write(region, null);
+        owner.depart(region);
+        hide.mockClear();
+        return { region, hide, covers };
+      };
+
+      it.each([
+        ["shown", true],
+        ["hidden", false],
+      ])(
+        "moves focus out before the last cover gives the author's hidden back (%s)",
+        (_, isTrue) => {
+          const { region, hide, covers } = depart("hidden", isTrue);
+
+          covers[0]?.return(region);
+          expect(hide).not.toHaveBeenCalled();
+          covers[1]?.return(region);
+
+          expect(hide.mock.results.map(({ value }) => value)).toEqual([false]);
+          expect(region.outerHTML).toBe('<p hidden=""></p>');
+        },
+      );
+
+      it.each([
+        ["shows", null],
+        ["hides", ""],
+      ])("moves no focus where the author shows the region a cover %s", (_, covering) => {
+        const { region, hide, covers } = depart("", false);
+        covers[1]?.write(region, covering);
+
+        for (const cover of covers) cover.return(region);
+
+        expect(hide).not.toHaveBeenCalled();
+        expect(region.outerHTML).toBe("<p></p>");
+      });
+    });
+
+    it.each(["live", "copy"])("preserves both records and the authored value on a %s", (kind) => {
+      const region = mount('<button hidden="until-found"></button>');
+      const owner = new StateRegions({ whenTrue: () => [region] }, leaseHost("shared"));
+      const cover = new AttributeLease("hidden", leaseHost("shared"));
+      owner.reflect(region, true);
+      cover.write(region, null);
+      owner.reflect(region, false);
+      expect(region.hidden).toBe(false);
+      expect(region.getAttribute("data-shared-hidden-region")).toBe('["until-found",true]');
+      expect(region.getAttribute("data-shared-hidden-lease")).toBe(
+        '["until-found",null,"data-shared-hidden-region"]',
+      );
+      const restored = kind === "live" ? region : mount(region.outerHTML);
+      cover.return(restored);
+      expect(restored.getAttribute("hidden")).toBe("");
+      owner.release(restored);
+      expect(restored.outerHTML).toBe('<button hidden="until-found"></button>');
+    });
+
+    it.each(["next", "previous"])(
+      "retreats to the %s stop before a restored cover returns",
+      (direction) => {
+        const host = mount(
+          `<div><button></button><button></button>${direction === "next" ? "<button></button>" : ""}</div>`,
+        );
+        const region = all(host, "button")[1] as HTMLElement;
+        const live = vi.fn();
+        const owner = new StateRegions(
+          focusRegions(
+            () => [region],
+            () => true,
+            live,
+          ),
+          leaseHost("messages"),
+        );
+        const cover = new AttributeLease("hidden", leaseHost("banner"));
+        owner.reflect(region, false);
+        cover.write(region, null);
+        live.mockClear();
+        const restored = mount(host.outerHTML);
+        const buttons = all(restored, "button");
+        const target = buttons[1] as HTMLElement;
+        const destination = buttons[direction === "next" ? 2 : 0] as HTMLElement;
+        const moves: boolean[] = [];
+        destination.addEventListener("focus", () => moves.push(target.hasAttribute("hidden")));
+        target.focus();
+        expect(document.activeElement).toBe(target);
+        cover.return(target);
+        expect(target.hidden).toBe(true);
+        expect(moves).toEqual([false]);
+        expect(document.activeElement).toBe(destination);
+        expect(live).not.toHaveBeenCalled();
+        owner.release(restored);
+        expect(target.outerHTML).toBe("<button></button>");
+      },
+    );
+  });
+
+  describe.each(["hidden", "until-found"])('a copy of hidden="%s"', (authored) => {
+    const markup = `<p hidden="${authored}"></p>`;
+    const state = (region: HTMLElement, owner: string) =>
+      new StateRegions({ whenTrue: () => [region] }, leaseHost(owner));
+
+    it.each(["before", "after"])(
+      "keeps the upper region hidden when the lower region requests visibility %s the copy",
+      (when) => {
+        const region = mount(markup);
+        const lower = state(region, "lower");
+        lower.reflect(region, false);
+        state(region, "upper").reflect(region, false);
+        if (when === "before") lower.reflect(region, true);
+
+        const copy = mount(region.outerHTML);
+        const restoredLower = state(copy, "lower");
+        if (when === "after") restoredLower.reflect(copy, true);
+        expect(copy.getAttribute("hidden")).toBe(authored);
+        state(copy, "upper").release(copy);
+        expect(copy.getAttribute("hidden")).toBeNull();
+        restoredLower.release(copy);
+        expect(copy.outerHTML).toBe(markup);
+      },
+    );
+
+    it.each(["already hidden", "shown first"])(
+      "restores the lower region's last attribute value beneath a lease when it was %s",
+      (initial) => {
+        const region = mount(markup);
+        const lower = state(region, "lower");
+        if (initial === "shown first") lower.reflect(region, true);
+        lower.reflect(region, false);
+        new AttributeLease("hidden", leaseHost("upper")).write(region, null);
+
+        const copy = mount(region.outerHTML);
+        new AttributeLease("hidden", leaseHost("upper")).return(copy);
+        expect(copy.getAttribute("hidden")).toBe(initial === "shown first" ? "" : authored);
+        state(copy, "lower").release(copy);
+        expect(copy.outerHTML).toBe(markup);
+      },
+    );
+
+    it("preserves a later page edit when the upper region and lower lease release", () => {
+      const region = mount(markup);
+      const lower = new AttributeLease("hidden", leaseHost("lower"));
+      lower.write(region, authored);
+      state(region, "upper").reflect(region, false);
+      lower.write(region, null);
+
+      const copy = mount(region.outerHTML);
+      const edited = authored === "hidden" ? "until-found" : "hidden";
+      copy.setAttribute("hidden", edited);
+      state(copy, "upper").release(copy);
+      expect(copy.getAttribute("hidden")).toBe(edited);
+      new AttributeLease("hidden", leaseHost("lower")).return(copy);
+      expect(copy.outerHTML).toBe(`<p hidden="${edited}"></p>`);
+    });
+  });
+
   describe("one side", () => {
+    it("keeps both requests when a second owner hides the region during retreat", () => {
+      const region = mount("<button></button>");
+      const whenTrue = () => [region];
+      const cover = new StateRegions({ whenTrue }, leaseHost("upper"));
+      const beforeHide = () => cover.reflect(region, false);
+      const owner = new StateRegions({ whenTrue, beforeHide }, leaseHost("lower"));
+      owner.reflect(region, true);
+      owner.reflect(region, false);
+      expect(region.hidden).toBe(true);
+      cover.release(region);
+      expect(region.hidden).toBe(true);
+      owner.release(region);
+      expect(region.outerHTML).toBe("<button></button>");
+    });
+
+    it("runs the hidden owner's callback as its request becomes effective", () => {
+      const region = mount("<p></p>");
+      const whenTrue = () => [region];
+      const lower = vi.fn(() => region.hidden);
+      const upper = vi.fn();
+      const owner = new StateRegions({ whenTrue, beforeHide: lower }, leaseHost("lower"));
+      const cover = new StateRegions({ whenTrue, beforeHide: upper }, leaseHost("upper"));
+      owner.reflect(region, true);
+      cover.reflect(region, true);
+      owner.reflect(region, false);
+      expect(lower).not.toHaveBeenCalled();
+      cover.release(region);
+      expect(lower).toHaveReturnedWith(false);
+      expect(lower).toHaveBeenCalledOnce();
+      expect(upper).not.toHaveBeenCalled();
+      expect(region.hidden).toBe(true);
+    });
+
+    it.each(["write", "release"])("respects a new owner acquired during %s", (action) => {
+      const region = mount('<p hidden="until-found"></p>');
+      const whenTrue = () => [region];
+      const cover = new StateRegions({ whenTrue }, leaseHost("upper"));
+      const beforeHide = vi.fn().mockImplementationOnce(() => cover.reflect(region, true));
+      const owner = new StateRegions({ whenTrue, beforeHide }, leaseHost("lower"));
+      owner.reflect(region, true);
+      if (action === "write") owner.reflect(region, false);
+      else owner.release(region);
+      expect(beforeHide).toHaveBeenCalledOnce();
+      expect(region.hidden).toBe(false);
+      cover.release(region);
+      expect(region.hidden).toBe(true);
+      owner.release(region);
+      expect(region.outerHTML).toBe('<p hidden="until-found"></p>');
+    });
+
+    it.each(["write", "release"])("retains a page edit made during %s", (action) => {
+      const region = mount("<p hidden></p>");
+      const beforeHide = () => region.setAttribute("hidden", "until-found");
+      const owner = new StateRegions({ whenTrue: () => [region], beforeHide }, leaseHost("owner"));
+      owner.reflect(region, true);
+      if (action === "write") owner.reflect(region, false);
+      else owner.release(region);
+      expect(region.getAttribute("hidden")).toBe("until-found");
+      owner.release(region);
+      expect(region.getAttribute("hidden")).toBe("until-found");
+    });
+
+    it("keeps a new request made during release, including the author's value", () => {
+      const region = mount('<p hidden="until-found"></p>');
+      const beforeHide = vi.fn().mockImplementationOnce(() => owner.reflect(region, true));
+      const owner = new StateRegions({ whenTrue: () => [region], beforeHide }, leaseHost("owner"));
+      owner.reflect(region, true);
+      owner.release(region);
+      expect(region.hidden).toBe(false);
+      owner.release(region);
+      expect(beforeHide).toHaveBeenCalledTimes(2);
+      expect(region.outerHTML).toBe('<p hidden="until-found"></p>');
+    });
+
+    it.each(["write", "release"])(
+      "honors a new reflection across all regions during %s",
+      (action) => {
+        const host = mount("<div><p hidden></p><p hidden></p></div>");
+        const regions = all(host, "p");
+        const beforeHide = vi.fn().mockImplementationOnce(() => owner.reflect(host, true));
+        const owner = new StateRegions({ whenTrue: () => regions, beforeHide }, leaseHost("owner"));
+        owner.reflect(host, true);
+        if (action === "write") owner.reflect(host, false);
+        else owner.release(host);
+        expect(regions.map((region) => region.hidden)).toEqual([false, false]);
+        expect(beforeHide).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("keeps the new state of the entire pair when a focus handler reverses it", () => {
+      const host = mount("<div><p></p><p></p><p></p></div>");
+      const regions = all(host, "p");
+      const beforeHide = vi.fn();
+      const owner = new StateRegions(
+        {
+          whenTrue: () => regions.slice(0, 1),
+          whenFalse: () => regions.slice(1),
+          beforeHide,
+        },
+        leaseHost("owner"),
+      );
+      owner.reflect(host, false);
+      beforeHide.mockImplementationOnce(() => owner.reflect(host, false));
+      owner.reflect(host, true);
+      expect(regions.map((region) => region.hidden)).toEqual([true, false, false]);
+    });
+
+    it("uses the page value instead of a lower hide when the cover is unlinked", () => {
+      const region = mount("<p></p>");
+      const whenTrue = () => [region];
+      const move = vi.fn();
+      const lower = new StateRegions({ whenTrue, beforeHide: move }, leaseHost("lower"));
+      const cover = new StateRegions({ whenTrue }, leaseHost("cover"));
+      lower.reflect(region, false);
+      region.hidden = false;
+      cover.reflect(region, true);
+      move.mockClear();
+      cover.release(region);
+      expect(move).not.toHaveBeenCalled();
+      expect(region.hidden).toBe(false);
+    });
+
+    it.each(["show", "release"])("abandons a hide when its owner requests %s", (action) => {
+      const region = mount("<p></p>");
+      const beforeHide = vi.fn(() => {
+        if (action === "show") owner.reflect(region, true);
+        else owner.release(region);
+      });
+      const owner = new StateRegions({ whenTrue: () => [region], beforeHide }, leaseHost("owner"));
+      owner.reflect(region, true);
+      owner.reflect(region, false);
+      expect(beforeHide).toHaveBeenCalledOnce();
+      expect(region.hidden).toBe(false);
+      owner.release(region);
+      expect(region.outerHTML).toBe("<p></p>");
+    });
+
+    it("keeps focus when a lower hold still shows an authored hidden region", () => {
+      const region = mount('<p hidden><button type="button">Keep</button></p>');
+      const input = region.querySelector("button") as HTMLElement;
+      const lower = new StateRegions({ whenTrue: () => [region] }, leaseHost("lower"));
+      const upper = new StateRegions(
+        { whenTrue: () => [region], beforeHide: () => input.blur() },
+        leaseHost("upper"),
+      );
+      lower.reflect(region, true);
+      upper.reflect(region, true);
+      input.focus();
+      upper.release(region);
+      expect(region.hidden).toBe(false);
+      expect(document.activeElement).toBe(input);
+    });
+
+    it("calls beforeHide only for an effective hide, including release to another owner or author", () => {
+      const region = mount('<p hidden="until-found"></p>');
+      const seen: [HTMLElement, HTMLElement["hidden"]][] = [];
+      const options = {
+        whenTrue: () => [region],
+        beforeHide: (target: HTMLElement) => seen.push([target, target.hidden]),
+      };
+      const lower = new StateRegions(options, leaseHost("lower"));
+      const upper = new StateRegions(options, leaseHost("upper"));
+      lower.reflect(region, true);
+      upper.reflect(region, true);
+      lower.reflect(region, false);
+      expect(seen).toEqual([]);
+      upper.release(region);
+      expect(seen).toEqual([[region, false]]);
+      expect(region.hidden).toBe(true);
+      lower.reflect(region, false);
+      expect(seen).toHaveLength(1);
+      lower.reflect(region, true);
+      lower.reflect(region, false);
+      expect(seen).toHaveLength(2);
+      lower.reflect(region, true);
+      lower.release(region);
+      expect(seen).toHaveLength(3);
+      expect(seen.every(([target, hidden]) => target === region && !hidden)).toBe(true);
+      expect(region.getAttribute("hidden")).toBe("until-found");
+    });
+
     const regions = (root: ParentNode) =>
-      new StateRegions({ whenTrue: () => all(root, "[data-region]") }, "stimeo--probe");
+      new StateRegions({ whenTrue: () => all(root, "[data-region]") }, leaseHost("stimeo--probe"));
 
     it("shows every region while the state holds and hides them when it lifts", () => {
       const host = mount(`<div><p data-region hidden>a</p><p data-region hidden>b</p></div>`);
@@ -43,10 +429,10 @@ describe("state regions", () => {
       const root = mount(`<div><section id="host"></section><p data-region hidden>a</p></div>`);
       const host = root.querySelector("#host") as HTMLElement;
 
-      new StateRegions({ whenTrue: () => all(root, "[data-region]") }, "stimeo--probe").reflect(
-        host,
-        true,
-      );
+      new StateRegions(
+        { whenTrue: () => all(root, "[data-region]") },
+        leaseHost("stimeo--probe"),
+      ).reflect(host, true);
 
       expect(all(root, "[data-region]")[0]?.hidden).toBe(true);
     });
@@ -59,7 +445,7 @@ describe("state regions", () => {
           whenTrue: () => all(root, "[data-on]"),
           whenFalse: () => all(root, "[data-off]"),
         },
-        "stimeo--probe",
+        leaseHost("stimeo--probe"),
       );
 
     it("shows the half that belongs to the state and hides the other", () => {
@@ -180,7 +566,7 @@ describe("state regions", () => {
           whenTrue: () => all(root, "[data-on]"),
           whenFalse: () => all(root, "[data-off]"),
         },
-        "stimeo--probe",
+        leaseHost("stimeo--probe"),
       );
     const pair = `<button><span data-off>open</span><span data-on hidden>close</span></button>`;
 
@@ -199,7 +585,7 @@ describe("state regions", () => {
       const host = mount(`<div><p data-region>shown by the author</p></div>`);
       const state = new StateRegions(
         { whenTrue: () => all(host, "[data-region]") },
-        "stimeo--probe",
+        leaseHost("stimeo--probe"),
       );
       state.reflect(host, false);
 
@@ -213,7 +599,7 @@ describe("state regions", () => {
       const region = host.querySelector("[data-region]") as HTMLElement;
       const state = new StateRegions(
         { whenTrue: () => all(host, "[data-region]") },
-        "stimeo--probe",
+        leaseHost("stimeo--probe"),
       );
       state.reflect(host, true);
       expect(region.hasAttribute("hidden")).toBe(false);
@@ -246,7 +632,7 @@ describe("state regions", () => {
           whenTrue: () => (declared ? all(host, "[data-on]") : []),
           whenFalse: () => (declared ? all(host, "[data-off]") : []),
         },
-        "stimeo--probe",
+        leaseHost("stimeo--probe"),
       );
       state.reflect(host, true);
       declared = false;
@@ -262,7 +648,7 @@ describe("state regions", () => {
       const region = root.querySelector("[data-region]") as HTMLElement;
       const state = new StateRegions(
         { whenTrue: () => all(root, "[data-region]") },
-        "stimeo--probe",
+        leaseHost("stimeo--probe"),
       );
       state.reflect(region, false);
 
@@ -277,9 +663,10 @@ describe("state regions", () => {
       );
       const svg = host.querySelector("svg") as SVGSVGElement;
 
-      new StateRegions({ whenTrue: () => all(host, "[data-region]") }, "stimeo--probe").release(
-        host,
-      );
+      new StateRegions(
+        { whenTrue: () => all(host, "[data-region]") },
+        leaseHost("stimeo--probe"),
+      ).release(host);
 
       expect(svg.getAttribute("data-stimeo--probe-hidden-region")).toBe("[null,true]");
     });
@@ -355,7 +742,7 @@ describe("state regions", () => {
         whenTrue: () => all(host, "[data-on]"),
         whenFalse: () => all(host, "[data-off]"),
       },
-      "stimeo--probe",
+      leaseHost("stimeo--probe"),
     );
     const on = host.querySelector("[data-on]") as HTMLElement;
     const off = host.querySelector("[data-off]") as HTMLElement;
@@ -378,7 +765,7 @@ describe("state regions", () => {
     const host = mount(`<div><span data-on>on</span><span data-off hidden>off</span></div>`);
     const state = new StateRegions(
       { whenTrue: () => all(host, "[data-on]"), whenFalse: () => all(host, "[data-off]") },
-      "stimeo--probe",
+      leaseHost("stimeo--probe"),
     );
     state.reflect(host, true);
     const seen: string[] = [];
@@ -422,7 +809,7 @@ describe("state regions records", () => {
     const region = document.querySelector("[data-region]") as HTMLElement;
     if (authored === null) region.removeAttribute("hidden");
     else region.setAttribute("hidden", authored);
-    new StateRegions({ whenTrue: () => [region] }, OWNER).reflect(region, isTrue);
+    new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER)).reflect(region, isTrue);
     return region.cloneNode(true) as HTMLElement;
   };
 
@@ -434,7 +821,7 @@ describe("state regions records", () => {
     ] as const) {
       const restored = restoredRegion(authored, isTrue);
       document.body.replaceChildren(restored);
-      const state = new StateRegions({ whenTrue: () => [restored] }, OWNER);
+      const state = new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER));
 
       state.reflect(restored, isTrue);
       state.release(restored);
@@ -462,10 +849,10 @@ describe("state regions records", () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
       const region = document.querySelector("[data-region]") as HTMLElement;
       region.setAttribute(RECORD, malformed);
-      new StateRegions({ whenTrue: () => [region] }, OWNER).reflect(region, false);
+      new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER)).reflect(region, false);
       const restored = region.cloneNode(true) as HTMLElement;
       document.body.replaceChildren(restored);
-      const state = new StateRegions({ whenTrue: () => [restored] }, OWNER);
+      const state = new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER));
 
       state.reflect(restored, false);
       state.release(restored);
@@ -480,8 +867,8 @@ describe("state regions records", () => {
     const shared = () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
       const region = document.querySelector("[data-region]") as HTMLElement;
-      const first = new StateRegions({ whenTrue: () => [region] }, OWNER);
-      const second = new StateRegions({ whenTrue: () => [region] }, OWNER);
+      const first = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
+      const second = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
       first.reflect(region, false);
       second.reflect(region, true);
       return { region, first, second };
@@ -514,11 +901,11 @@ describe("state regions records", () => {
     it("gives the second of them its own hold on a copy the first took the recorded one of", () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
       const region = document.querySelector("[data-region]") as HTMLElement;
-      new StateRegions({ whenTrue: () => [region] }, OWNER).reflect(region, false);
+      new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER)).reflect(region, false);
       const restored = region.cloneNode(true) as HTMLElement;
       document.body.replaceChildren(restored);
-      const first = new StateRegions({ whenTrue: () => [restored] }, OWNER);
-      const second = new StateRegions({ whenTrue: () => [restored] }, OWNER);
+      const first = new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER));
+      const second = new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER));
 
       first.reflect(restored, false);
       second.reflect(restored, true);
@@ -532,8 +919,8 @@ describe("state regions records", () => {
     it("hands back a region an earlier instance hid once the later one that hid it too releases last", () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
       const region = document.querySelector("[data-region]") as HTMLElement;
-      const first = new StateRegions({ whenTrue: () => [region] }, OWNER);
-      const second = new StateRegions({ whenTrue: () => [region] }, OWNER);
+      const first = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
+      const second = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
       first.reflect(region, false);
       second.reflect(region, false);
 
@@ -554,7 +941,7 @@ describe("state regions records", () => {
       const restored = restoredRegion(authored, isTrue);
       document.body.replaceChildren(restored);
 
-      new StateRegions({ whenTrue: () => [restored] }, OWNER).release(restored);
+      new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER)).release(restored);
 
       expect(restored.getAttribute("hidden")).toBe(authored);
       expect(restored.hasAttribute(RECORD)).toBe(false);
@@ -565,7 +952,7 @@ describe("state regions records", () => {
     const restored = restoredRegion(null, false);
     document.body.replaceChildren(restored);
     restored.hidden = false;
-    const state = new StateRegions({ whenTrue: () => [restored] }, OWNER);
+    const state = new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER));
 
     state.release(restored);
 
@@ -578,7 +965,7 @@ describe("state regions records", () => {
     document.body.replaceChildren(restored);
     // The page hid the region after the earlier instance showed it.
     restored.setAttribute("hidden", "");
-    const state = new StateRegions({ whenTrue: () => [restored] }, OWNER);
+    const state = new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER));
 
     state.reflect(restored, true);
     state.release(restored);
@@ -595,7 +982,7 @@ describe("state regions records", () => {
           whenTrue: () => Array.from(root.querySelectorAll<HTMLElement>("[data-on]")),
           whenFalse: () => Array.from(root.querySelectorAll<HTMLElement>("[data-off]")),
         },
-        OWNER,
+        leaseHost(OWNER),
       );
     pair(host).reflect(host, false);
     (host.querySelector("[data-off]") as HTMLElement).remove();
@@ -612,7 +999,7 @@ describe("state regions records", () => {
   it("keeps the author's hidden it read first, though the page changed the region before its next write", () => {
     document.body.innerHTML = "<div><p data-region>region</p></div>";
     const region = document.querySelector("[data-region]") as HTMLElement;
-    const state = new StateRegions({ whenTrue: () => [region] }, OWNER);
+    const state = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
     state.reflect(region, true);
     region.hidden = true;
 
@@ -635,7 +1022,7 @@ describe("state regions records", () => {
       const region = document.querySelector("[data-region]") as HTMLElement;
       region.setAttribute(RECORD, malformed);
 
-      new StateRegions({ whenTrue: () => [region] }, OWNER).release(region);
+      new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER)).release(region);
 
       expect(region.getAttribute("hidden")).toBe("");
       expect(region.getAttribute(RECORD)).toBe(malformed);
@@ -645,7 +1032,7 @@ describe("state regions records", () => {
   it("drops the record on release, also when a consumer has moved the region since", () => {
     document.body.innerHTML = "<div><p data-region>region</p></div>";
     const region = document.querySelector("[data-region]") as HTMLElement;
-    const state = new StateRegions({ whenTrue: () => [region] }, OWNER);
+    const state = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
     state.reflect(region, false);
     region.hidden = false;
 
@@ -664,7 +1051,7 @@ describe("state regions records", () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
       const region = document.querySelector("[data-region]") as HTMLElement;
       if (authored !== null) region.setAttribute("hidden", authored);
-      const state = new StateRegions({ whenTrue: () => [region] }, OWNER);
+      const state = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
       state.reflect(region, !hidden);
       state.reflect(region, hidden);
       region.hidden = hidden;
@@ -684,7 +1071,7 @@ describe("state regions records", () => {
         const { region } = moved(authored, hidden);
         const restored = region.cloneNode(true) as HTMLElement;
         document.body.replaceChildren(restored);
-        new StateRegions({ whenTrue: () => [restored] }, OWNER).release(restored);
+        new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER)).release(restored);
 
         expect(restored.getAttribute("hidden")).toBe(authored);
         expect(restored.hasAttribute(RECORD)).toBe(false);
@@ -694,7 +1081,7 @@ describe("state regions records", () => {
     it("places no record where it leaves the author's hidden", () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
       const region = document.querySelector("[data-region]") as HTMLElement;
-      const state = new StateRegions({ whenTrue: () => [region] }, OWNER);
+      const state = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
       state.reflect(region, true);
 
       state.reflect(region, true);
@@ -712,7 +1099,7 @@ describe("state regions records", () => {
         document.body.innerHTML = "<div><p data-region>region</p></div>";
         const region = document.querySelector("[data-region]") as HTMLElement;
         if (authored !== null) region.setAttribute("hidden", authored);
-        const state = new StateRegions({ whenTrue: () => [region] }, OWNER);
+        const state = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
 
         state.reflect(region, away);
         expect(region.hasAttribute(RECORD)).toBe(true);
@@ -726,7 +1113,7 @@ describe("state regions records", () => {
     it("keeps the record of an until-found its write replaced with a plain hidden", () => {
       document.body.innerHTML = '<div><p data-region hidden="until-found">region</p></div>';
       const region = document.querySelector("[data-region]") as HTMLElement;
-      const state = new StateRegions({ whenTrue: () => [region] }, OWNER);
+      const state = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
       state.reflect(region, true);
 
       state.reflect(region, false);
@@ -735,7 +1122,7 @@ describe("state regions records", () => {
       expect(region.getAttribute(RECORD)).toBe('["until-found",true]');
       const restored = region.cloneNode(true) as HTMLElement;
       document.body.replaceChildren(restored);
-      new StateRegions({ whenTrue: () => [restored] }, OWNER).release(restored);
+      new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER)).release(restored);
       expect(restored.getAttribute("hidden")).toBe("until-found");
     });
   });
@@ -743,8 +1130,8 @@ describe("state regions records", () => {
   it("gives the record of the instance left holding a region back, though the page moved the region", () => {
     document.body.innerHTML = "<div><p data-region>region</p></div>";
     const region = document.querySelector("[data-region]") as HTMLElement;
-    const first = new StateRegions({ whenTrue: () => [region] }, OWNER);
-    const second = new StateRegions({ whenTrue: () => [region] }, OWNER);
+    const first = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
+    const second = new StateRegions({ whenTrue: () => [region] }, leaseHost(OWNER));
     first.reflect(region, false);
     second.reflect(region, true);
     region.hidden = true;
@@ -756,16 +1143,16 @@ describe("state regions records", () => {
     first.release(region);
     expect(region.hasAttribute("hidden")).toBe(false);
     document.body.replaceChildren(restored);
-    new StateRegions({ whenTrue: () => [restored] }, OWNER).release(restored);
+    new StateRegions({ whenTrue: () => [restored] }, leaseHost(OWNER)).release(restored);
     expect(restored.hasAttribute("hidden")).toBe(false);
   });
 
   describe("instances of two owners on one region", () => {
     const outerRecord = "data-stimeo--outer-hidden-region";
     const outerOf = (region: HTMLElement) =>
-      new StateRegions({ whenTrue: () => [region] }, "stimeo--outer");
+      new StateRegions({ whenTrue: () => [region] }, leaseHost("stimeo--outer"));
     const innerOf = (region: HTMLElement) =>
-      new StateRegions({ whenTrue: () => [region] }, "stimeo--inner");
+      new StateRegions({ whenTrue: () => [region] }, leaseHost("stimeo--inner"));
     /** A region authored in view, hidden by an outer instance and then shown by an inner one. */
     const stacked = () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
@@ -884,7 +1271,7 @@ describe("state regions records", () => {
         document.body.innerHTML = "<div><p data-region>region</p></div>";
         const region = document.querySelector("[data-region]") as HTMLElement;
         const instance = (owner: string, of: HTMLElement) =>
-          new StateRegions({ whenTrue: () => [of] }, owner);
+          new StateRegions({ whenTrue: () => [of] }, leaseHost(owner));
         const lower = first.includes("-b") ? first : second;
         const page = first.includes("-t") ? first : second;
         const upper = `${page}-upper`;
@@ -910,7 +1297,10 @@ describe("state regions records", () => {
     it("hands back the page's visibility from the instance written over it once the instance it lay on released first", () => {
       document.body.innerHTML = "<div><p data-region>region</p></div>";
       const region = document.querySelector("[data-region]") as HTMLElement;
-      new StateRegions({ whenTrue: () => [region] }, "stimeo--lower").reflect(region, false);
+      new StateRegions({ whenTrue: () => [region] }, leaseHost("stimeo--lower")).reflect(
+        region,
+        false,
+      );
       region.hidden = false;
       const outer = outerOf(region);
       const inner = innerOf(region);
@@ -1112,7 +1502,7 @@ describe("state regions records", () => {
 
   describe("after the page replaced the visibility of the top instance", () => {
     const of = (owner: string, region: HTMLElement) =>
-      new StateRegions({ whenTrue: () => [region] }, owner);
+      new StateRegions({ whenTrue: () => [region] }, leaseHost(owner));
     const regionRecords = (region: Element) =>
       region.getAttributeNames().filter((name) => name.endsWith("-hidden-region"));
 
@@ -1144,7 +1534,7 @@ describe("state regions records", () => {
       const region = document.querySelector("[data-region]") as HTMLElement;
       const make = (target: HTMLElement) =>
         ["stimeo--first", "stimeo--second"].map(
-          (owner) => new StateRegions({ whenTrue: () => [target] }, owner),
+          (owner) => new StateRegions({ whenTrue: () => [target] }, leaseHost(owner)),
         );
       const [first, second] = make(region);
       first?.reflect(region, false);
@@ -1170,7 +1560,7 @@ describe("state regions records", () => {
       const region = document.querySelector("[data-region]") as HTMLElement;
       const make = (target: HTMLElement) =>
         ["stimeo--first", "stimeo--second"].map(
-          (owner) => new StateRegions({ whenTrue: () => [target] }, owner),
+          (owner) => new StateRegions({ whenTrue: () => [target] }, leaseHost(owner)),
         );
       const [first, second] = make(region);
       first?.reflect(region, false);
@@ -1193,7 +1583,7 @@ describe("state regions records", () => {
       const region = document.querySelector("[data-region]") as HTMLElement;
       const make = (target: HTMLElement) =>
         ["stimeo--a", "stimeo--b", "stimeo--a"].map(
-          (owner) => new StateRegions({ whenTrue: () => [target] }, owner),
+          (owner) => new StateRegions({ whenTrue: () => [target] }, leaseHost(owner)),
         );
       const [first, other, second] = make(region);
       first?.reflect(region, false);

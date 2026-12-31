@@ -1,6 +1,10 @@
 import { Controller } from "@hotwired/stimulus";
+import { AttributeLease } from "../utils/attribute_lease";
 import { BlurDeferral } from "../utils/blur_deferral";
+import { DetachGate } from "../utils/detach_gate";
+import { isFocusWithin } from "../utils/focus_candidate";
 import { FrameCoalescer } from "../utils/frame_coalescer";
+import { HeldTarget } from "../utils/held_target";
 import { LayoutObserver } from "../utils/layout_observer";
 import { ListenerSet } from "../utils/listener_set";
 import { logicalScrollMetrics, physicalScrollDelta } from "../utils/logical_scroll";
@@ -41,6 +45,9 @@ const DIRECTION_PARAM = "direction-param";
  *
  * `change` dispatches `{ start: boolean, end: boolean }`.
  *
+ * **A Turbo morph changes none of this**, whatever the server renders: only the page
+ * the user scrolls knows the room that is left. No element needs an `id` for that.
+ *
  * @remarks
  * Behavior only — shadows, arrows, and gradients are the consumer's CSS;
  * `data-overflow-*` carry no ARIA semantics. All observers/listeners are released
@@ -74,8 +81,7 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
   static actions = ["scrollByPage"] as const;
   static events = ["change"] as const;
 
-  declare readonly viewportTarget: HTMLElement;
-  declare readonly hasViewportTarget: boolean;
+  declare readonly viewportTargets: HTMLElement[];
 
   declare orientationValue: string;
   declare thresholdValue: number;
@@ -90,27 +96,57 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
   readonly #onScroll = (): void => this.#frames.schedule(() => this.#refresh());
   #connected = false;
   #observedViewport: HTMLElement | null = null;
+  /** Same-direction page presses extend the pending smooth scroll from its destination. */
+  #pageRequest: { direction: "start" | "end"; position: number } | null = null;
+  readonly #forgetPage = (event?: Event): void => {
+    // A page button can be inside the viewport. Its activation extends the sequence.
+    if (
+      (event?.type === "pointerdown" ||
+        (event instanceof KeyboardEvent && (event.key === "Enter" || event.key === " "))) &&
+      event.target instanceof Element &&
+      event.target
+        .closest(this.#directionButtonSelector)
+        ?.closest(`[data-controller~="${this.identifier}"]`) === this.element
+    ) {
+      return;
+    }
+    this.#pageRequest = null;
+  };
   readonly #observedContent = new Set<Element>();
   #mutationObserver: MutationObserver | null = null;
-  /**
-   * Boundary buttons whose native `disabled` is held back while they hold focus.
-   *
-   * Completing the deferral is what actually disables the button, so the release
-   * callback — unlike {@link #cancelPendingButtonDisable} — applies it.
-   */
-  readonly #pendingButtonDisables = new BlurDeferral<HTMLButtonElement>((button) => {
-    this.#restorePendingMarkers(button);
-    // If the author disabled it while focus was pending, do not claim ownership.
-    if (!button.disabled) this.#disableButton(button);
-  });
+  /** The two hooks on the viewport, which only this page can tell. */
+  readonly #startHook = new AttributeLease("data-overflow-start", this);
+  readonly #endHook = new AttributeLease("data-overflow-end", this);
+  /** The viewport measured, given its own attributes back once it is none any more. */
+  readonly #viewports = new HeldTarget(
+    this,
+    "viewport",
+    () => this.viewportTargets,
+    (viewport) => this.#returnViewport(viewport),
+  );
+  /** What a page button without room is lent: `disabled`, or `aria-disabled` while it has focus. */
+  readonly #disabled = new AttributeLease("disabled", this);
+  readonly #disabledHook = new AttributeLease("data-overflow-indicator-disabled", this);
+  readonly #ariaDisabled = new AttributeLease("aria-disabled", this);
+  readonly #pendingHook = new AttributeLease("data-overflow-indicator-pending-disabled", this);
+  /** The page buttons of the last pass, each given its own state back once it is none any more. */
+  #pageButtons: readonly HTMLButtonElement[] = [];
+  /** Boundary buttons whose native `disabled` is held back while they hold focus. */
+  readonly #pendingButtonDisables = new BlurDeferral<HTMLButtonElement>((button) =>
+    this.#disableButton(button),
+  );
+  /** Tells a move of the element within the page from its departure. */
+  readonly #gate = new DetachGate();
   /** Last reported room, so `change` fires only on transitions. */
   #state: { start: boolean; end: boolean } | null = null;
 
   readonly #morphRender = new MorphRenderWatcher(() => this.#refresh());
 
   override connect(): void {
+    this.#gate.cancel();
     this.#morphRender.observe(this.element);
     this.#connected = true;
+    this.#viewports.connect();
     this.#syncViewport();
   }
 
@@ -118,9 +154,13 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
     this.#morphRender.disconnect();
     this.#connected = false;
     this.#stopObservingViewport();
-    this.#layout.disconnect();
-    this.#clearPendingButtonDisables();
-    this.#state = null;
+    this.#gate.disconnected(this, () => {
+      this.#state = null;
+      // What leaves the page keeps its disabled buttons, for the cached copy to show.
+      const isLeft = this.element.isConnected && DetachGate.isDetached(this);
+      const { elements: pending } = this.#pendingButtonDisables;
+      for (const button of isLeft ? this.#pageButtons : pending) this.#returnButton(button);
+    });
   }
 
   viewportTargetConnected(): void {
@@ -128,11 +168,14 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
   }
 
   viewportTargetDisconnected(viewport: HTMLElement): void {
+    this.#viewports.depart(viewport);
+    // One that only moved is measured anew where it is now.
     if (this.#observedViewport === viewport) this.#stopObservingViewport();
     this.#syncViewport();
   }
 
   orientationValueChanged(): void {
+    this.#forgetPage();
     if (this.#connected) this.#refresh();
   }
 
@@ -146,17 +189,24 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
    * @stimeoRenderRoot
    */
   #refresh(): void {
-    if (!this.hasViewportTarget) return;
-    const vp = this.viewportTarget;
+    const vp = this.#observedViewport;
+    if (!vp) return;
     const horizontal = this.orientationValue !== "vertical";
     const t = this.#threshold;
     const { position: scrollPos, max: maxScroll } = logicalScrollMetrics(vp, horizontal);
 
+    // A smooth scroll can land without scrollend. Allow for subpixel rounding and
+    // a destination clamped by a content resize.
+    const request = this.#pageRequest;
+    if (request && Math.abs(scrollPos - Math.min(request.position, maxScroll)) < 1) {
+      this.#forgetPage();
+    }
+
     const start = scrollPos > t;
     const end = scrollPos < maxScroll - t;
 
-    vp.setAttribute("data-overflow-start", start ? "true" : "false");
-    vp.setAttribute("data-overflow-end", end ? "true" : "false");
+    this.#startHook.write(vp, String(start));
+    this.#endHook.write(vp, String(end));
     this.#syncButtons(start, end);
 
     if (!this.#state || this.#state.start !== start || this.#state.end !== end) {
@@ -167,17 +217,26 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
 
   /** Scrolls one viewport page toward the `direction` param (`start`/`end`). */
   scrollByPage(event: Event): void {
-    if (!this.hasViewportTarget) return;
+    const vp = this.#viewports.resolve();
+    if (!vp) return;
     const direction = this.#directionFromEvent(event);
     if (!direction) return;
     if (this.#state && !this.#state[direction]) return;
 
-    const vp = this.viewportTarget;
     const horizontal = this.orientationValue !== "vertical";
     const page = horizontal ? vp.clientWidth : vp.clientHeight;
     const logicalDelta = direction === "start" ? -page : page;
-    const delta = physicalScrollDelta(vp, horizontal, logicalDelta);
+    const { position, max } = logicalScrollMetrics(vp, horizontal);
     const behavior: ScrollBehavior = prefersReducedMotion() ? "instant" : "smooth";
+    const from =
+      behavior === "smooth" && this.#pageRequest?.direction === direction
+        ? this.#pageRequest.position
+        : position;
+    const delta = physicalScrollDelta(vp, horizontal, from + logicalDelta - position);
+    this.#pageRequest =
+      behavior === "smooth"
+        ? { direction, position: Math.min(max, Math.max(0, from + logicalDelta)) }
+        : null;
 
     if (horizontal) {
       vp.scrollBy({ left: delta, behavior });
@@ -188,55 +247,36 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
 
   /** Mirrors remaining room onto any direction buttons by toggling `disabled`. */
   #syncButtons(start: boolean, end: boolean): void {
-    for (const button of this.#pendingButtonDisables.elements) {
-      if (
-        !button.isConnected ||
-        button.closest(`[data-controller~='${this.identifier}']`) !== this.element
-      ) {
-        this.#cancelPendingButtonDisable(button);
-      }
+    const buttons = this.#buttons();
+    for (const button of this.#pageButtons) {
+      if (!buttons.includes(button)) this.#returnButton(button);
     }
-    const buttons = this.element.querySelectorAll<HTMLButtonElement>(this.#directionButtonSelector);
+    this.#pageButtons = buttons;
     for (const button of buttons) {
-      if (button.closest(`[data-controller~='${this.identifier}']`) !== this.element) {
-        continue;
-      }
       const direction = button.getAttribute(this.#directionParam);
       if (direction === "start") this.#toggleButton(button, start);
       else if (direction === "end") this.#toggleButton(button, end);
     }
   }
 
+  /** The page buttons that belong to this controller, not to one nested in it. */
+  #buttons(): HTMLButtonElement[] {
+    return Array.from(
+      this.element.querySelectorAll<HTMLButtonElement>(this.#directionButtonSelector),
+    ).filter(
+      (button) => button.closest(`[data-controller~='${this.identifier}']`) === this.element,
+    );
+  }
+
   /**
-   * Reflects the remaining room onto a page button's `disabled`, owning only the
-   * `disabled` it sets itself via a marker (`data-overflow-indicator-disabled`,
-   * like `number-input`/`conditional-fields`). An author-disabled button (e.g. the
-   * whole control disabled) is therefore never blindly re-enabled.
+   * Reflects the remaining room onto a page button's `disabled`. One the author disabled
+   * (e.g. the whole control disabled) is left as it is, and never re-enabled.
    */
   #toggleButton(button: HTMLButtonElement, hasRoom: boolean): void {
-    // A restored Turbo snapshot can carry pending markers from the previous visit
-    // that this instance never created; release them from the DOM record before
-    // deciding, or the displaced `aria-disabled` would never be given back.
-    if (
-      !this.#pendingButtonDisables.has(button) &&
-      button.hasAttribute("data-overflow-indicator-pending-disabled")
-    ) {
-      this.#cancelPendingButtonDisable(button);
-    }
-    if (hasRoom) {
-      this.#cancelPendingButtonDisable(button);
-      if (button.hasAttribute("data-overflow-indicator-disabled")) {
-        button.disabled = false;
-        button.removeAttribute("data-overflow-indicator-disabled");
-      }
-      return;
-    }
-    if (button.disabled) return; // already disabled (possibly by the author) — leave it
-    if (document.activeElement === button) {
-      this.#deferButtonDisable(button);
-    } else {
-      this.#disableButton(button);
-    }
+    const isLent = this.#disabled.written(button) !== undefined;
+    if (hasRoom || (button.disabled && !isLent)) this.#returnButton(button);
+    else if (!isLent && isFocusWithin(button)) this.#deferButtonDisable(button);
+    else this.#disableButton(button);
   }
 
   /**
@@ -244,67 +284,52 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
    * inoperability with `aria-disabled` and making its action a no-op meanwhile.
    */
   #deferButtonDisable(button: HTMLButtonElement): void {
-    if (this.#pendingButtonDisables.has(button)) return;
-    button.setAttribute("data-overflow-indicator-pending-disabled", "");
-    // The ownership marker carries the value we displace, so the DOM alone is
-    // enough to undo it. A snapshot Turbo takes while the controller is still
-    // connected carries these markers, and a restored visit brings them back while
-    // the new instance has no in-memory record of them — an empty marker means
-    // "there was none".
-    button.setAttribute(
-      "data-overflow-indicator-aria-disabled",
-      button.getAttribute("aria-disabled") ?? "",
-    );
-    button.setAttribute("aria-disabled", "true");
+    this.#ariaDisabled.write(button, "true");
+    this.#pendingHook.write(button, "");
     this.#pendingButtonDisables.defer(button);
   }
 
   #disableButton(button: HTMLButtonElement): void {
-    button.disabled = true;
-    button.setAttribute("data-overflow-indicator-disabled", "");
+    this.#ariaDisabled.return(button);
+    this.#pendingHook.return(button);
+    this.#disabled.write(button, "");
+    this.#disabledHook.write(button, "");
   }
 
-  /** Cancels a pending disable without applying it, restoring the displaced state. */
-  #cancelPendingButtonDisable(button: HTMLButtonElement): void {
+  /** Gives a page button back what it was lent, a `disabled` still to come included. */
+  #returnButton(button: HTMLButtonElement): void {
     this.#pendingButtonDisables.release(button);
-    this.#restorePendingMarkers(button);
-  }
-
-  /**
-   * Drops the pending marker and gives back the `aria-disabled` it displaced.
-   *
-   * Reads the displaced value from the DOM rather than memory: a snapshot Turbo takes
-   * while the controller is still connected carries the markers, so a restored page
-   * can arrive with markers this instance never wrote.
-   */
-  #restorePendingMarkers(button: HTMLButtonElement): void {
-    button.removeAttribute("data-overflow-indicator-pending-disabled");
-    const displaced = button.getAttribute("data-overflow-indicator-aria-disabled");
-    if (displaced !== null) {
-      button.removeAttribute("data-overflow-indicator-aria-disabled");
-      if (button.getAttribute("aria-disabled") === "true") {
-        if (displaced === "") button.removeAttribute("aria-disabled");
-        else button.setAttribute("aria-disabled", displaced);
-      }
+    for (const lease of [
+      this.#disabled,
+      this.#disabledHook,
+      this.#ariaDisabled,
+      this.#pendingHook,
+    ]) {
+      lease.return(button);
     }
   }
 
-  #clearPendingButtonDisables(): void {
-    for (const button of this.#pendingButtonDisables.elements) {
-      this.#cancelPendingButtonDisable(button);
-    }
+  /** Gives a viewport back its own hooks, if it had any. */
+  #returnViewport(viewport: HTMLElement): void {
+    this.#startHook.return(viewport);
+    this.#endHook.return(viewport);
   }
 
   /** Moves resize/mutation/load observation to the current viewport target. */
   #syncViewport(): void {
     if (!this.#connected) return;
-    const next = this.hasViewportTarget ? this.viewportTarget : null;
+    if (this.#viewports.take()) this.#state = null;
+    const next = this.#viewports.current;
     if (next === this.#observedViewport) return;
+    for (const former of this.#viewports.earlier) this.#returnViewport(former);
     this.#stopObservingViewport();
     if (!next) return;
 
     this.#observedViewport = next;
     this.#viewportListeners.add(next, "scroll", this.#onScroll, { passive: true });
+    for (const event of ["scrollend", "wheel", "pointerdown", "keydown"]) {
+      this.#viewportListeners.add(next, event, this.#forgetPage, { passive: true });
+    }
     this.#layout.observe(next);
     this.#layout.observeViewport();
     this.#layout.observeDescendantLoads(next);
@@ -324,7 +349,6 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
         attributeFilter: ["class", "style", "hidden"],
       });
     }
-    this.#state = null;
     this.#refresh();
   }
 
@@ -346,16 +370,14 @@ export class OverflowIndicatorController extends Controller<HTMLElement> {
   }
 
   #stopObservingViewport(): void {
+    this.#forgetPage();
     this.#frames.cancel();
     this.#viewportListeners.dispose();
     this.#mutationObserver?.disconnect();
     this.#mutationObserver = null;
-    this.#layout.unobserveDescendantLoads();
-    if (this.#observedViewport) this.#layout.unobserve(this.#observedViewport);
-    for (const content of this.#observedContent) this.#layout.unobserve(content);
+    this.#layout.disconnect();
     this.#observedContent.clear();
     this.#observedViewport = null;
-    this.#layout.unobserveViewport();
   }
 
   get #threshold(): number {

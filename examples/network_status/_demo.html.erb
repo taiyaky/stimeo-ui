@@ -1,17 +1,30 @@
 <%# The initial banner reflects navigator.onLine. The buttons simulate online and
     offline events on window. The shared announcer receives an assertive message
-    when connectivity is lost and a polite message when it returns. %>
-<div class="network-demo">
+    when connectivity is lost and a polite message when it returns. The id lets a
+    Turbo morph tell that this is still the same element, so it leaves the banner alone.
+    demos--network-status is this demo's own controller, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/network_status.
+    Save it as app/javascript/controllers/demos/network_status_controller.js.
+    The buttons stay disabled until it is connected.
+    autocomplete="off" keeps Firefox from enabling them early on a reload. %>
+<div class="network-demo" data-controller="demos--network-status">
   <div class="network-demo__controls">
-    <button class="demo-trigger" type="button" data-network-demo="offline">
+    <button class="demo-trigger" type="button" disabled autocomplete="off"
+            data-demos--network-status-target="button"
+            data-action="click->demos--network-status#goOffline
+                         turbo:morph-element->demos--network-status#enableButtons">
       <%= t("components.network_status.demo.go_offline") %>
     </button>
-    <button class="demo-trigger" type="button" data-network-demo="online">
+    <button class="demo-trigger" type="button" disabled autocomplete="off"
+            data-demos--network-status-target="button"
+            data-action="click->demos--network-status#goOnline
+                         turbo:morph-element->demos--network-status#enableButtons">
       <%= t("components.network_status.demo.go_online") %>
     </button>
   </div>
 
-  <div data-controller="stimeo--network-status"
+  <div id="network-status-demo"
+       data-controller="stimeo--network-status"
        data-stimeo--network-status-online-auto-hide-value="3000"
        data-stimeo--network-status-announce-text-value="<%=
          t("components.network_status.demo.offline_message") %>"

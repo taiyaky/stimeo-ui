@@ -8,7 +8,7 @@ import { recordListeners } from "./helpers/listeners";
 import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
-import { tick } from "./helpers/timing";
+import { flushMicrotasks, tick } from "./helpers/timing";
 
 /** One `role="menuitem"` command; `attributes` injects edge-case state (disabled, hidden). */
 const item = (id: string, label: string, attributes = "") => `
@@ -766,7 +766,7 @@ describe("MenubarController", () => {
     expect(document.activeElement).toBe(byId("file"));
   });
 
-  it("releases the document listener, the Escape layer, and pending timers on disconnect", () => {
+  it("releases the document listener, the Escape layer, and pending timers on disconnect", async () => {
     vi.useFakeTimers();
     try {
       byId("file").click();
@@ -774,6 +774,7 @@ describe("MenubarController", () => {
       expect(vi.getTimerCount()).toBeGreaterThan(0);
 
       disconnectAndStopApplication(application);
+      await flushMicrotasks();
 
       expect(vi.getTimerCount()).toBe(0);
       document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -788,7 +789,7 @@ describe("MenubarController", () => {
     }
   });
 
-  it("drops a pending Tab close on disconnect", () => {
+  it("drops a pending Tab close on disconnect", async () => {
     vi.useFakeTimers();
     try {
       byId("file").click();
@@ -796,6 +797,7 @@ describe("MenubarController", () => {
       expect(vi.getTimerCount()).toBe(1);
 
       menubarOf(application).disconnect();
+      await flushMicrotasks();
 
       expect(vi.getTimerCount()).toBe(0);
       vi.runOnlyPendingTimers();
@@ -2400,6 +2402,17 @@ describe("MenubarController under runtime DOM changes", () => {
     expect(byId("rt-help").tabIndex).toBe(-1);
   });
 
+  it("keeps the tab stop the page chose itself when a top item is prepended", async () => {
+    byId("rt-file").tabIndex = -1;
+    byId("rt-edit").tabIndex = 0;
+
+    byId("rt-file").insertAdjacentHTML("beforebegin", top("rt-help", "Help", null));
+    await tick();
+
+    expect(tabStops()).toEqual([byId("rt-edit")]);
+    expect(byId("rt-help").tabIndex).toBe(-1);
+  });
+
   it("hands the tab stop on when the top item holding it is removed", async () => {
     byId("rt-file").remove();
     await tick();
@@ -2543,7 +2556,7 @@ describe("MenubarController under runtime DOM changes", () => {
 
     const outer = new EscapeLayer();
     try {
-      outer.activate(document, { onDismiss: () => {} });
+      outer.activate(document, { onDismiss: () => {}, regions: () => [] });
       byId("rt-m-file").insertAdjacentHTML("beforeend", item("rt-extra", "Extra"));
       await tick();
 

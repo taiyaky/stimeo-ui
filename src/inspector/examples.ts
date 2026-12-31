@@ -77,8 +77,9 @@ export const PENDING_DEMO_CONTROLLERS: ReadonlySet<string> = new Set([]);
  *    a documented "demo not built yet" deferral, kept honest by the reverse
  *    check (an allowlisted controller acquiring a demo fails the build until
  *    the stale entry is removed).
- * 2. **Check-clean.** Every example must pass {@link checkSource} with no
- *    error-severity diagnostics against the same manifest it ships with.
+ * 2. **Check-clean.** {@link checkSource} must report nothing about an example,
+ *    warnings included, against the same manifest it ships with: users copy the
+ *    markup, and a warning copied is a warning in their own check.
  *
  * @throws Error listing every violation when an invariant is broken.
  */
@@ -114,9 +115,10 @@ export function buildExamplesIndex(
     }
   }
   for (const [id, demo] of byId) {
-    const errors = checkSource(demo.source, manifest).filter((d) => d.severity === "error");
-    for (const d of errors) {
-      problems.push(`example for "${id}" fails check: ${d.line}:${d.column} ${d.message}`);
+    for (const d of checkSource(demo.source, manifest)) {
+      problems.push(
+        `example for "${id}" fails check: ${d.line}:${d.column} ${d.severity} ${d.code}: ${d.message}`,
+      );
     }
   }
   if (problems.length > 0) {

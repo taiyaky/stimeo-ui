@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { syncActiveOption } from "../../src/utils/active_option";
 import { AttributeLease } from "../../src/utils/attribute_lease";
+import { leaseHost } from "../helpers/lease_host";
 
 /**
  * Tests for {@link syncActiveOption}.
@@ -80,7 +81,7 @@ describe("syncActiveOption", () => {
       const first = options[0] as HTMLElement;
       const last = options[199] as HTMLElement;
       first.removeAttribute("aria-selected");
-      const lease = new AttributeLease<HTMLElement>("aria-selected", "example");
+      const lease = new AttributeLease<HTMLElement>("aria-selected", leaseHost("example"));
       expect(syncActiveOption(options, first, lease)).toBe(1);
       const write = vi.spyOn(lease, "write");
 

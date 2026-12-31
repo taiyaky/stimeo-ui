@@ -1,13 +1,20 @@
 import { Controller } from "@hotwired/stimulus";
 import { announce, fillTemplate } from "../utils/announce";
+import { AttributeLease } from "../utils/attribute_lease";
 import { eventNumber, type NumericValueEvent } from "../utils/coerce";
+import { parseJsonObject } from "../utils/declared_value";
+import { DetachGate } from "../utils/detach_gate";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
 import { NUMBER_BOUNDS, type NumberValueConstraints } from "../utils/number_bounds";
 import { NumberValueReader } from "../utils/number_value";
 import { clampRange, rangeFraction } from "../utils/range";
+import { StylePropertyLease } from "../utils/style_property_lease";
 import { TemplateAttributeLease } from "../utils/template_attribute_lease";
 
 export type { NumericValueEvent } from "../utils/coerce";
+
+/** The custom property that carries the value as a share of its range. */
+const RATIO = "--stimeo--meter-ratio";
 
 /** Threshold segment a value falls into, reflected on `data-state`. */
 type MeterState = "low" | "medium" | "high";
@@ -19,7 +26,7 @@ type MeterReading = { value: number; ratio: number; state: MeterState };
  * Headless meter behavior backed by the WAI-ARIA `meter` role.
  *
  * Markup contract (identifier: `stimeo--meter`):
- *   <div data-controller="stimeo--meter" role="meter" aria-label="Disk usage"
+ *   <div id="disk" data-controller="stimeo--meter" role="meter" aria-label="Disk usage"
  *        aria-valuemin="0" aria-valuemax="100" aria-valuenow="72"
  *        data-stimeo--meter-value-value="72"
  *        data-stimeo--meter-low-value="50" data-stimeo--meter-high-value="80">
@@ -32,7 +39,9 @@ type MeterReading = { value: number; ratio: number; state: MeterState };
  * thresholds are present, classifies the value into a `low`/`medium`/`high`
  * segment on `data-state` so the consumer can color the bar.
  *
- * `change` dispatches `{ value: number, ratio: number, state: string }`.
+ * `change` dispatches `{ value: number, ratio: number, state: string }` with
+ * the segment code. The `{state}` token in both text templates uses the
+ * segment's display name from the `stateLabels` JSON object, or its code.
  *
  * @remarks
  * Behavior only. Because state must not be conveyed by color alone (WCAG 1.4.1),
@@ -43,12 +52,26 @@ type MeterReading = { value: number; ratio: number; state: MeterState };
  * back unless the page wrote its own meanwhile, which then stays. A changed template takes
  * the attribute over again. Threshold presence is read from the *attributes* (an absent
  * attribute means "no threshold"), not from a sentinel value.
+ *
+ * **A Turbo morph leaves the value `setValue` brought** when the element keeps an authored `id` or
+ * `data-value`, all present keys match, and the server renders the same `value`. A new server value
+ * is shown silently. An element with neither identity key always shows the server value after a
+ * morph.
  */
 export class MeterController extends Controller<HTMLElement> {
   /** Numeric read boundaries share one reader for this controller instance. */
   readonly #numbers = new NumberValueReader();
 
-  readonly #valueText = new TemplateAttributeLease<HTMLElement>("aria-valuetext", this.identifier);
+  readonly #valueText = new TemplateAttributeLease<HTMLElement>("aria-valuetext", this);
+
+  /** Owns the `value` Value that `setValue()` writes. */
+  readonly #value = new AttributeLease<HTMLElement>(`data-${this.identifier}-value-value`, this);
+  /** Own what the element shows of the value. */
+  readonly #min = new AttributeLease<HTMLElement>("aria-valuemin", this);
+  readonly #max = new AttributeLease<HTMLElement>("aria-valuemax", this);
+  readonly #now = new AttributeLease<HTMLElement>("aria-valuenow", this);
+  readonly #state = new AttributeLease<HTMLElement>("data-state", this);
+  readonly #fraction = new StylePropertyLease(RATIO, this);
 
   static override targets = ["bar"];
   static override values = {
@@ -59,6 +82,7 @@ export class MeterController extends Controller<HTMLElement> {
     low: { type: Number, default: 0 },
     high: { type: Number, default: 0 },
     optimum: { type: Number, default: 0 },
+    stateLabels: { type: String, default: "{}" },
     valueText: { type: String, default: "" },
   };
 
@@ -82,6 +106,7 @@ export class MeterController extends Controller<HTMLElement> {
   declare lowValue: number;
   declare highValue: number;
   declare optimumValue: number;
+  declare stateLabelsValue: string;
   declare valueTextValue: string;
   declare announceTextValue: string;
 
@@ -104,11 +129,17 @@ export class MeterController extends Controller<HTMLElement> {
 
   /**
    * Closes the window in which a queued repaint may still run, and returns
-   * `aria-valuetext` to the authored value unless the page wrote its own meanwhile.
+   * `aria-valuetext` to the authored value unless the page wrote its own meanwhile. An element
+   * that stays without the identifier gets back all the rest as well.
    */
   override disconnect(): void {
     this.#repaint.disconnect();
     this.#valueText.release(this.element);
+    if (!this.element.isConnected || !DetachGate.isDetached(this)) return;
+    this.#fraction.return(this.element);
+    for (const lease of [this.#value, this.#min, this.#max, this.#now, this.#state]) {
+      lease.return(this.element);
+    }
   }
 
   /**
@@ -119,7 +150,7 @@ export class MeterController extends Controller<HTMLElement> {
   setValue(event: NumericValueEvent): void {
     const next = eventNumber(event);
     if (next === null) return;
-    this.valueValue = this.#clamp(next);
+    this.#value.write(this.element, String(this.#clamp(next)));
     const shown = this.#shownState;
     const reading = this.#render();
     this.dispatch("change", { detail: reading });
@@ -127,7 +158,10 @@ export class MeterController extends Controller<HTMLElement> {
     // number itself is already exposed through `aria-valuenow`.
     if (reading.state !== shown) {
       announce(
-        fillTemplate(this.announceTextValue, { state: reading.state, value: reading.value }),
+        fillTemplate(this.announceTextValue, {
+          state: this.#stateLabel(reading.state),
+          value: reading.value,
+        }),
       );
     }
   }
@@ -159,6 +193,11 @@ export class MeterController extends Controller<HTMLElement> {
 
   /** Repaints when application code (or a Turbo morph) changes `valueText` at runtime. */
   valueTextValueChanged(): void {
+    this.#repaint.schedule();
+  }
+
+  /** Repaints the current reading when its segment's wording changes. */
+  stateLabelsValueChanged(): void {
     this.#repaint.schedule();
   }
 
@@ -197,14 +236,20 @@ export class MeterController extends Controller<HTMLElement> {
       ratio: rangeFraction(value, this.#safeMin, this.#safeMax),
       state: this.#stateOf(value),
     };
-    this.element.setAttribute("aria-valuemin", String(this.#safeMin));
-    this.element.setAttribute("aria-valuemax", String(this.#safeMax));
-    this.element.setAttribute("aria-valuenow", String(reading.value));
-    this.element.style.setProperty("--stimeo--meter-ratio", String(reading.ratio));
-    this.element.setAttribute("data-state", reading.state);
+    this.#min.write(this.element, String(this.#safeMin));
+    this.#max.write(this.element, String(this.#safeMax));
+    this.#now.write(this.element, String(reading.value));
+    this.#fraction.write(this.element, String(reading.ratio));
+    this.#state.write(this.element, reading.state);
     this.#applyValueText(reading);
     this.#shownState = reading.state;
     return reading;
+  }
+
+  /** Resolves the segment's display name independently of the other labels in the object. */
+  #stateLabel(state: MeterState): string {
+    const label = parseJsonObject(this.stateLabelsValue)?.[state];
+    return typeof label === "string" && label.trim() ? label : state;
   }
 
   /** Renders the template-derived reading while preserving the author's attribute ownership. */
@@ -212,7 +257,11 @@ export class MeterController extends Controller<HTMLElement> {
     this.#valueText.render(
       this.element,
       this.valueTextValue,
-      fillTemplate(this.valueTextValue, { value, percent: Math.round(ratio * 100), state }),
+      fillTemplate(this.valueTextValue, {
+        value,
+        percent: Math.round(ratio * 100),
+        state: this.#stateLabel(state),
+      }),
     );
   }
 

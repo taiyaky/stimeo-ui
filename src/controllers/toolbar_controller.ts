@@ -4,6 +4,8 @@ import { AttributeLease } from "../utils/attribute_lease";
 import { CompositionTracker } from "../utils/composition_tracker";
 import { ownerIndex } from "../utils/event_owner";
 import { inheritsFieldsetDisabled } from "../utils/focus_candidate";
+import { HeldTargets } from "../utils/held_targets";
+import { ItemFocus } from "../utils/item_focus";
 import { ListenerSet } from "../utils/listener_set";
 import { isRtl } from "../utils/logical_scroll";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
@@ -26,7 +28,7 @@ const STATE_ATTRIBUTES = ["disabled", "hidden"];
  * Markup contract (identifier: `stimeo--toolbar`):
  *   <div data-controller="stimeo--toolbar" role="toolbar" aria-label="Text formatting"
  *        data-stimeo--toolbar-orientation-value="horizontal">
- *     <button type="button" data-stimeo--toolbar-target="control">Bold</button>
+ *     <button id="bold" type="button" data-stimeo--toolbar-target="control">Bold</button>
  *     <!-- more controls -->
  *   </div>
  *
@@ -80,6 +82,11 @@ const STATE_ATTRIBUTES = ["disabled", "hidden"];
  * different value meanwhile. Moves within the scope and whole-root detach keep
  * the current stop; ownership records preserve the authored value across a cache copy.
  *
+ * **A Turbo morph leaves the Tab stop** when each control keeps an authored `id` or `data-value`,
+ * every present key matches, and the server renders its `tabindex` as before. A control it newly
+ * renders with `tabindex="0"` takes the stop. Controls with neither identity key read the server's
+ * `tabindex`.
+ *
  * Known constraint: a toolbar that contains a text input competes with it for
  * the arrow keys — the APG expects the toolbar to own them. Keep free-text
  * fields outside the toolbar (IME composition is yielded to, but caret movement
@@ -97,10 +104,20 @@ export class ToolbarController extends Controller<HTMLElement> {
   declare orientationValue: string;
   declare wrapValue: boolean;
 
-  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this.identifier);
+  readonly #tabindex = new AttributeLease<HTMLElement>("tabindex", this);
   readonly #managedControls = new WeakSet<HTMLElement>();
-  readonly #roving = new RovingTabindex(
+  /** The controls, each counted until its departure is delivered. */
+  readonly #controls = new HeldTargets(
+    this,
+    "control",
     () => this.controlTargets,
+    (control) => {
+      this.#managedControls.delete(control);
+      this.#tabindex.return(control);
+    },
+  );
+  readonly #roving = new RovingTabindex(
+    () => [...this.#controls.all],
     (control, value) => this.#writeTabindex(control, value),
   );
   readonly #composition = new CompositionTracker();
@@ -114,12 +131,16 @@ export class ToolbarController extends Controller<HTMLElement> {
   #connected = false;
 
   readonly #morph = new MorphRenderWatcher(() => this.#ensureTabStop());
+  /** Where the focus goes from a control that a morph takes. */
+  readonly #itemFocus = new ItemFocus(() => this.controlTargets);
 
   /** The listeners of one connection, released together on `disconnect()`. */
   readonly #listeners = new ListenerSet();
 
   override connect(): void {
     this.#morph.observe(this.element);
+    this.#itemFocus.observe(this.element);
+    this.#controls.connect();
     this.#ensureTabStop();
     this.#listeners.add(this.element, "keydown", this.#onKeydown);
     this.#listeners.add(this.element, "focusin", this.#onFocusin);
@@ -150,6 +171,7 @@ export class ToolbarController extends Controller<HTMLElement> {
 
   override disconnect(): void {
     this.#morph.disconnect();
+    this.#itemFocus.disconnect();
     this.#connected = false;
     this.#listeners.dispose();
     this.#composition.disconnect();
@@ -170,10 +192,7 @@ export class ToolbarController extends Controller<HTMLElement> {
 
   /** Returns a departed control's tabindex and preserves a stop among the survivors. */
   controlTargetDisconnected(control: HTMLElement): void {
-    if (!this.scope.containsElement(control) || !this.controlTargets.includes(control)) {
-      this.#managedControls.delete(control);
-      this.#tabindex.return(control);
-    }
+    this.#controls.depart(control);
     if (!this.#connected) return;
     this.#ensureTabStop();
   }
@@ -208,7 +227,7 @@ export class ToolbarController extends Controller<HTMLElement> {
    */
   readonly #onFocusin = (event: FocusEvent): void => {
     const index = this.#indexOf(event.target);
-    const control = index === -1 ? undefined : this.controlTargets[index];
+    const control = this.#controls.all[index];
     if (!control || !this.#isNavigable(control)) return;
     this.#roving.setActive(index);
   };
@@ -256,25 +275,24 @@ export class ToolbarController extends Controller<HTMLElement> {
     }
 
     event.preventDefault();
-    if (target) this.#roving.setActive(this.controlTargets.indexOf(target), { focus: true });
+    if (target) this.#roving.setActive(this.#controls.all.indexOf(target), { focus: true });
   }
 
   /**
-   * Re-establishes the single Tab stop: keep the current one while it is still
-   * navigable, else hand it to the first navigable control. `-1` (no Tab stop at
+   * Re-establishes the single Tab stop: take the one the server's last morph newly
+   * rendered, or keep the current one, while it is navigable, else hand it to the first navigable control. `-1` (no Tab stop at
    * all) is reached only when every control is unavailable, and is recovered
    * from as soon as one becomes navigable again. Idempotent by construction, so
    * connect, the target callbacks, the observer, and keydown can all call it.
    */
   #ensureTabStop(): void {
-    const active = this.#roving.activeIndex;
-    const activeEl = active === -1 ? null : this.controlTargets[active];
-    if (activeEl && this.#isNavigable(activeEl)) {
-      this.#roving.setActive(active);
-      return;
-    }
-    const first = this.#navigableControls[0];
-    this.#roving.setActive(first ? this.controlTargets.indexOf(first) : -1);
+    const navigable = this.#navigableControls;
+    const rendered = navigable.find(
+      (control) => control.getAttribute("tabindex") === "0" && this.#tabindex.displaced(control),
+    );
+    const active = this.#controls.all[this.#roving.activeIndex];
+    const kept = active && this.#isNavigable(active) ? active : navigable[0];
+    this.#roving.setActive(this.#controls.all.indexOf((rendered ?? kept) as HTMLElement));
   }
 
   /**
@@ -285,7 +303,7 @@ export class ToolbarController extends Controller<HTMLElement> {
    * navigable control is used instead, so an arrow key always escapes.
    */
   #nextNavigable(fromIndex: number, delta: number): HTMLElement | undefined {
-    const controls = this.controlTargets;
+    const controls = this.#controls.all;
     const length = controls.length;
     const wrap: RovingWrap = this.wrapValue ? "wrap" : "clamp";
     let index = fromIndex;
@@ -300,14 +318,14 @@ export class ToolbarController extends Controller<HTMLElement> {
     return origin && this.#isNavigable(origin) ? origin : this.#navigableControls[0];
   }
 
-  /** Index in `controlTargets` of the control owning `target` (it or a descendant). */
+  /** Index among the controls of the one owning `target` (it or a descendant). */
   #indexOf(target: EventTarget | null): number {
-    return ownerIndex(this.controlTargets, target);
+    return ownerIndex(this.#controls.all, target);
   }
 
   /** Controls eligible for the roving tab stop (excludes native disabled / hidden). */
   get #navigableControls(): HTMLElement[] {
-    return this.controlTargets.filter((control) => this.#isNavigable(control));
+    return this.#controls.all.filter((control) => this.#isNavigable(control));
   }
 
   /**

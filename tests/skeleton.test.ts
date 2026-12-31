@@ -1,5 +1,6 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DialogController } from "../src/controllers/dialog_controller";
 import { SkeletonController } from "../src/controllers/skeleton_controller";
 import { expectNoA11yViolations } from "./helpers/a11y";
 import { query } from "./helpers/dom";
@@ -227,6 +228,28 @@ describe("SkeletonController", () => {
     expect(root().getAttribute("aria-busy")).toBe("true");
     expect(placeholder().hidden).toBe(false);
     expect(content().hidden).toBe(true);
+  });
+
+  it("shows the content alone when the modal it closes in the placeholder asks for a reset", async () => {
+    await start();
+    placeholder().removeAttribute("aria-hidden");
+    placeholder().innerHTML = `
+      <div data-controller="stimeo--dialog">
+        <button data-action="stimeo--dialog#open">Stop loading</button>
+        <div hidden role="dialog" aria-modal="true" aria-label="Stop loading?"
+             data-stimeo--dialog-target="dialog"><button>Go on</button></div>
+      </div>`;
+    application.register("stimeo--dialog", DialogController);
+    await vi.advanceTimersByTimeAsync(0);
+    query("[data-action='stimeo--dialog#open']").click();
+    expect(query("[role='dialog']").hidden).toBe(false);
+    root().addEventListener("stimeo--dialog:close", () => instance().reset(), { once: true });
+
+    instance().ready();
+
+    expect(query("[role='dialog']").hidden).toBe(true);
+    expect([placeholder().hidden, content().hidden]).toEqual([true, false]);
+    expect(root().getAttribute("aria-busy")).toBe("false");
   });
 
   it("keeps a restored ready state on connect", async () => {

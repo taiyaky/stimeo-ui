@@ -1,35 +1,44 @@
-<%# The trigger toggles the menu and reflects its state in aria-expanded. %>
-<div class="dropdown" data-controller="stimeo--dropdown">
-  <button
-    type="button"
-    class="demo-trigger"
-    aria-expanded="false"
-    data-stimeo--dropdown-target="trigger"
-    data-action="click->stimeo--dropdown#toggle">
-    <%= t("components.dropdown.demo.trigger") %>
-  </button>
+<%# The trigger toggles the menu and reflects its state in aria-expanded.
+    demos--event-readout is a controller the demos share, not part of stimeo-ui.
+    Its source is in the JS tab at https://stimeo-labs.com/components/dropdown.
+    Save it as app/javascript/controllers/demos/event_readout_controller.js. %>
+<div data-controller="demos--event-readout"
+     data-action="stimeo--dropdown:open->demos--event-readout#show
+                  stimeo--dropdown:close->demos--event-readout#show">
+  <div class="dropdown" data-controller="stimeo--dropdown">
+    <button
+      type="button"
+      class="demo-trigger"
+      aria-expanded="false"
+      data-stimeo--dropdown-target="trigger"
+      data-action="click->stimeo--dropdown#toggle">
+      <%= t("components.dropdown.demo.trigger") %>
+    </button>
 
-  <%# Each placeholder link closes the menu and prevents navigation.
-      Omit :prevent on links that navigate to a destination. %>
-  <ul class="dropdown__menu" data-stimeo--dropdown-target="menu" hidden>
-    <li><a class="demo-menuitem" href="#profile"
-      data-action="click->stimeo--dropdown#close:prevent"><%= t(
-      "components.dropdown.demo.profile"
-    ) %></a></li>
-    <li><a class="demo-menuitem" href="#settings"
-      data-action="click->stimeo--dropdown#close:prevent"><%= t(
-      "components.dropdown.demo.settings"
-    ) %></a></li>
-    <li><a class="demo-menuitem" href="#sign-out"
-      data-action="click->stimeo--dropdown#close:prevent"><%= t(
-      "components.dropdown.demo.sign_out"
-    ) %></a></li>
-  </ul>
+    <%# Each placeholder link closes the menu and prevents navigation.
+        Omit :prevent on links that navigate to a destination.
+        With an id, the open menu stays open when Turbo morphs the page. %>
+    <ul id="dropdown-menu" class="dropdown__menu" data-stimeo--dropdown-target="menu" hidden>
+      <li><a class="demo-menuitem" href="#profile"
+        data-action="click->stimeo--dropdown#close:prevent"><%= t(
+        "components.dropdown.demo.profile"
+      ) %></a></li>
+      <li><a class="demo-menuitem" href="#settings"
+        data-action="click->stimeo--dropdown#close:prevent"><%= t(
+        "components.dropdown.demo.settings"
+      ) %></a></li>
+      <li><a class="demo-menuitem" href="#sign-out"
+        data-action="click->stimeo--dropdown#close:prevent"><%= t(
+        "components.dropdown.demo.sign_out"
+      ) %></a></li>
+    </ul>
+  </div>
+
+  <%# This visual readout is hidden from assistive technology.
+      The label is translated and API identifiers retain their original spelling. %>
+  <p class="demo-readout" aria-hidden="true">
+    <span><%= t("catalog.readout.events") %></span>
+    <span class="demo-readout__value" data-demos--event-readout-target="output"
+          data-action="turbo:morph-element->demos--event-readout#keepText">—</span>
+  </p>
 </div>
-
-<%# This visual readout is hidden from assistive technology.
-    The label is translated and API identifiers retain their original spelling. %>
-<p class="demo-readout" aria-hidden="true">
-  <span><%= t("catalog.readout.events") %></span>
-  <span class="demo-readout__value" data-readout>—</span>
-</p>

@@ -1,5 +1,6 @@
 import { Application } from "@hotwired/stimulus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DialogController } from "../src/controllers/dialog_controller";
 import { PopoverController } from "../src/controllers/popover_controller";
 import { EscapeLayer } from "../src/utils/escape_layer";
 import { expectNoA11yViolations } from "./helpers/a11y";
@@ -9,6 +10,7 @@ import { captureSpeech } from "./helpers/speech";
 import { captureStateEvents } from "./helpers/state_events";
 import { disconnectAndStopApplication } from "./helpers/stimulus";
 import { tick } from "./helpers/timing";
+import { morphElement } from "./helpers/turbo_morph";
 
 /**
  * Behavioral tests for {@link PopoverController}: the modeless dialog contract —
@@ -160,7 +162,7 @@ describe("PopoverController", () => {
     // this popover must stay transparent until that layer goes away.
     let aboveDismissed = 0;
     const above = new EscapeLayer();
-    above.activate(document, { onDismiss: () => aboveDismissed++ });
+    above.activate(document, { onDismiss: () => aboveDismissed++, regions: () => [] });
     const first = keyEvent("Escape", { bubbles: true, cancelable: true });
     // Neither layer receives focus while the document stack chooses the Escape owner.
     typeKey(document.body, first);
@@ -369,9 +371,10 @@ describe("PopoverController", () => {
     expect(panel().hidden).toBe(true);
   });
 
-  it("removes the controller keydown listener on disconnect", () => {
+  it("removes the controller keydown listener on disconnect", async () => {
     trigger().click();
     controller().disconnect();
+    await tick();
     // An Escape after teardown must not throw or mutate anything further.
     pressKey(query<HTMLInputElement>("#field"), "Escape", { bubbles: true });
     expect(panel().hidden).toBe(false);
@@ -476,7 +479,7 @@ describe("PopoverController", () => {
 
     panel().remove();
     await tick();
-    expect(instance.hasPanelTarget).toBe(false);
+    expect(instance.panelTargets).toEqual([]);
 
     instance.close();
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
@@ -1034,6 +1037,354 @@ describe("PopoverController", () => {
       expect(capture.names()).toEqual(["open"]);
     });
 
+    describe("a panel that comes while the state is not the current panel's", () => {
+      const arrivalOf = (id: string) => {
+        const arrived = freshPanel();
+        arrived.id = id;
+        return arrived;
+      };
+      const shown = (element: HTMLElement) => [
+        trigger().getAttribute("aria-expanded"),
+        !element.hidden,
+      ];
+
+      beforeEach(async () => {
+        disconnectAndStopApplication(application);
+        await start(defaultPanelInner, true);
+      });
+
+      it.each([
+        ["the same item", "pop", true],
+        ["the item that stood in", "other", false],
+      ])(
+        "shows the state of the panel the user opened, where two replace it: %s",
+        async (_, id, open) => {
+          trigger().click();
+          const between = arrivalOf("other");
+          panel().replaceWith(between);
+          trigger().focus();
+          const last = arrivalOf(id);
+
+          between.replaceWith(last);
+          await tick();
+
+          expect(shown(last)).toEqual([String(open), open]);
+        },
+      );
+
+      it.each([
+        ["takes its place at once", true],
+        ["comes once it has left", false],
+      ])(
+        "starts closed where the one the user opened stood in for another, and %s",
+        async (_, atOnce) => {
+          const between = arrivalOf("other");
+          panel().replaceWith(between);
+          trigger().click();
+          expect(shown(between)).toEqual(["true", true]);
+          const last = arrivalOf("last");
+
+          if (atOnce) between.replaceWith(last);
+          else between.remove();
+          await tick();
+          if (!atOnce) root().append(last);
+          await tick();
+
+          expect(shown(last)).toEqual(["false", false]);
+        },
+      );
+
+      it.each([
+        ["in a later task", true],
+        ["in the same task", false],
+      ])(
+        "starts closed after the one the user opened while its mark was away, %s",
+        async (_, later) => {
+          const attribute = "data-stimeo--popover-target";
+          const former = panel();
+          former.removeAttribute(attribute);
+          trigger().click();
+          former.setAttribute(attribute, "panel");
+          if (later) {
+            await tick();
+            expect(shown(former)).toEqual(["true", true]);
+          }
+          const next = arrivalOf("other");
+
+          if (later) former.replaceWith(next);
+          else former.before(next);
+          await tick();
+
+          expect(shown(next)).toEqual(["false", false]);
+        },
+      );
+
+      it.each([
+        ["the same item", "pop", true],
+        ["another item", "other", false],
+      ])(
+        "shows the state of the panel that left with its successor, once %s comes",
+        async (_, id, open) => {
+          trigger().click();
+          await tick();
+          const again = arrivalOf("pop");
+          panel().replaceWith(again);
+          trigger().focus();
+          again.remove();
+          await tick();
+          const last = arrivalOf(id);
+
+          root().append(last);
+          await tick();
+
+          expect(shown(last)).toEqual([String(open), open]);
+        },
+      );
+
+      it("starts closed ahead of the open one, whose mark was away for a moment", async () => {
+        trigger().click();
+        const open = panel();
+        const mark = "data-stimeo--popover-target";
+        const ahead = arrivalOf("other");
+        open.removeAttribute(mark);
+        open.before(ahead);
+        trigger().focus();
+        open.setAttribute(mark, "panel");
+        await tick();
+
+        expect(shown(ahead)).toEqual(["false", false]);
+        expect(open.hidden).toBe(true);
+      });
+
+      it.each([
+        ["left", (current: HTMLElement) => current.remove()],
+        [
+          "lost its mark",
+          (current: HTMLElement) => current.removeAttribute("data-stimeo--popover-target"),
+        ],
+      ])("is open where the user opened it as the panel %s", async (_, away) => {
+        away(panel());
+        trigger().click();
+        await tick();
+        const arrived = arrivalOf("other");
+        root().append(arrived);
+        await tick();
+
+        expect(shown(arrived)).toEqual(["true", true]);
+      });
+    });
+
+    describe("a panel of another item that takes the open one's place", () => {
+      /** Another item's panel, which the server renders like the first one. */
+      const other = (id = "other") => {
+        const arrived = freshPanel();
+        arrived.id = id;
+        return arrived;
+      };
+      const expectClosed = (arrived: HTMLElement) => {
+        expect(arrived.hidden).toBe(true);
+        expect(trigger().getAttribute("aria-expanded")).toBe("false");
+        expect(capture.seen).toEqual([]);
+        // It holds neither Escape nor the scroll any more.
+        expect(pressEscape()).toBe(false);
+        arrived.hidden = false;
+        window.dispatchEvent(new Event("scroll"));
+        expect(arrived.hidden).toBe(false);
+      };
+
+      beforeEach(async () => {
+        disconnectAndStopApplication(application);
+        await start(defaultPanelInner, true);
+        trigger().click();
+        capture.clear();
+      });
+
+      it.each<[string, (departed: HTMLElement, arrived: HTMLElement) => void | Promise<void>]>([
+        ["in one task", (departed, arrived) => departed.replaceWith(arrived)],
+        [
+          "after a while without one",
+          async (departed, arrived) => {
+            departed.remove();
+            await tick();
+            root().append(arrived);
+          },
+        ],
+        [
+          "ahead of it",
+          async (departed, arrived) => {
+            departed.before(arrived);
+            await tick();
+            departed.remove();
+          },
+        ],
+        [
+          "as the popover moves",
+          (departed, arrived) => {
+            document.body.append(root());
+            departed.replaceWith(arrived);
+          },
+        ],
+      ])("starts closed %s", async (_, replace) => {
+        const arrived = other();
+
+        await replace(panel(), arrived);
+        await tick();
+
+        expectClosed(arrived);
+        arrived.hidden = true;
+        trigger().click();
+        expect(arrived.hidden).toBe(false);
+        expect(capture.names()).toEqual(["open"]);
+      });
+
+      it("starts over once, and is a panel like any other from then on", async () => {
+        const arrived = other();
+        panel().replaceWith(arrived);
+        await tick();
+        // The page shows the panel by itself, which an outside click ends and reports.
+        arrived.hidden = false;
+
+        query("#outside").click();
+
+        expect(arrived.hidden).toBe(true);
+        expect(capture.reasons()).toEqual(["outside"]);
+      });
+
+      it("starts closed though the server renders it open", async () => {
+        const arrived = other();
+        arrived.hidden = false;
+
+        panel().replaceWith(arrived);
+        await tick();
+
+        expectClosed(arrived);
+      });
+
+      it("ends a modal left open in it", async () => {
+        application.register("stimeo--dialog", DialogController);
+        const arrived = other();
+        arrived.innerHTML = `
+          <div data-controller="stimeo--dialog">
+            <button id="more" data-stimeo--dialog-target="trigger"
+                    data-action="stimeo--dialog#open">More</button>
+            <div role="dialog" aria-modal="true" aria-label="More" hidden
+                 data-stimeo--dialog-target="dialog"><button>Done</button></div>
+          </div>`;
+        arrived.hidden = false;
+        document.body.append(arrived);
+        await tick();
+        query("#more").click();
+        expect(query("#outside").closest("[inert]")).not.toBeNull();
+
+        panel().replaceWith(arrived);
+        await tick();
+
+        expect(query("#outside").closest("[inert]")).toBeNull();
+      });
+
+      it("opens where the user opened the popover while it had no panel", async () => {
+        panel().remove();
+        await tick();
+        trigger().click();
+        trigger().click();
+        capture.clear();
+        const arrived = other();
+
+        root().append(arrived);
+        await tick();
+
+        expect(arrived.hidden).toBe(false);
+        expect(trigger().getAttribute("aria-expanded")).toBe("true");
+        expect(pressEscape()).toBe(true);
+        expect(capture.reasons()).toEqual(["escape"]);
+      });
+
+      it.each([
+        ["has taken its place", false],
+        ["is still to come", true],
+      ])("opens where the page asks for it though it reads open, when it %s", async (_, waits) => {
+        const arrived = other();
+        const former = panel();
+        if (waits) former.remove();
+        else former.replaceWith(arrived);
+        if (waits) await tick();
+
+        controller().open();
+        await tick();
+        root().append(arrived);
+        await tick();
+
+        expect(arrived.hidden).toBe(false);
+        expect(trigger().getAttribute("aria-expanded")).toBe("true");
+        expect(capture.seen).toEqual([]);
+        expect(pressEscape()).toBe(true);
+      });
+
+      it("closes for the open one while that one's attribute is away", async () => {
+        const held = panel();
+        const behind = other();
+        held.after(behind);
+        await tick();
+
+        held.removeAttribute("data-stimeo--popover-target");
+        controller().toggle();
+        held.setAttribute("data-stimeo--popover-target", "panel");
+        await tick();
+
+        expect([held.hidden, behind.hidden]).toEqual([true, true]);
+        expect(trigger().getAttribute("aria-expanded")).toBe("false");
+        expect(capture.names()).toEqual(["close"]);
+      });
+
+      it("starts closed once the open one has left for good, whatever read the state before", async () => {
+        const held = panel();
+        const behind = other();
+        held.after(behind);
+        await tick();
+
+        held.removeAttribute("data-stimeo--popover-target");
+        // Any handler of the popover resolves the panel.
+        query("#open").focus();
+        await tick();
+
+        expectClosed(behind);
+      });
+
+      it.each([
+        ["no id where it had one", "pop", ""],
+        ["an id where it had none", "", "other"],
+        ["no id either", "", ""],
+      ])("starts closed with %s", async (_, former, id) => {
+        const departed = panel();
+        departed.id = former;
+        const arrived = other(id);
+
+        departed.replaceWith(arrived);
+        await tick();
+
+        expectClosed(arrived);
+      });
+
+      it.each([
+        ["id", "pop"],
+        ["data-value", "42"],
+      ])("is the same item with the %s it had, and takes the open state", async (name, value) => {
+        const departed = panel();
+        const arrived = other("");
+        for (const element of [departed, arrived]) {
+          element.removeAttribute("id");
+          element.setAttribute(name, value);
+        }
+
+        departed.replaceWith(arrived);
+        await tick();
+
+        expect(arrived.hidden).toBe(false);
+        expect(trigger().getAttribute("aria-expanded")).toBe("true");
+        expect(pressEscape()).toBe(true);
+      });
+    });
+
     it("leaves the DOM alone when the panel's disconnect follows the controller's", async () => {
       disconnectAndStopApplication(application);
       await start(defaultPanelInner, true);
@@ -1043,6 +1394,7 @@ describe("PopoverController", () => {
       // Stimulus tears down the controller first, then each of its targets.
       controller().disconnect();
       controller().panelTargetDisconnected(shown);
+      await tick();
       expect(shown.hidden).toBe(false);
       expect(trigger().getAttribute("aria-expanded")).toBe("true");
       expect(pressEscape()).toBe(false);
@@ -1065,6 +1417,7 @@ describe("PopoverController", () => {
       controller().panelTargetDisconnected(departed);
       controller().disconnect();
       controller().panelTargetDisconnected(departed);
+      await tick();
       expect(trigger().getAttribute("aria-expanded")).toBe("true");
       expect(pressEscape()).toBe(false);
       expect(capture.names()).toEqual(["open"]);
@@ -1173,6 +1526,254 @@ describe("PopoverController", () => {
       panel().hidden = false;
       window.dispatchEvent(new Event("scroll"));
       expect(panel().hidden).toBe(false);
+    });
+  });
+
+  // --- Morphs and moves ---
+
+  describe("a state that lasts beyond a morph or a move", () => {
+    const root = () => query("[data-controller='stimeo--popover']");
+    const pressEscape = () => typeKey(document.activeElement ?? document.body, "Escape");
+    const newer = new EscapeLayer();
+    let capture: ReturnType<typeof captureStateEvents>;
+
+    beforeEach(() => {
+      capture = captureStateEvents("stimeo--popover");
+    });
+
+    afterEach(() => {
+      newer.deactivate();
+      capture.stop();
+    });
+
+    /** Renders the page with `change` made to the popover as the server first sent it. */
+    const morph = async (change: (host: HTMLElement) => void) => {
+      const rendered = document.createElement("div");
+      rendered.innerHTML = served;
+      const host = query("[data-controller='stimeo--popover']", rendered);
+      change(host);
+      morphElement(query("main"), query("main", rendered));
+      await tick();
+    };
+    let served = "";
+    const serve = async (panelInner = defaultPanelInner, closeOnScroll = false) => {
+      disconnectAndStopApplication(application);
+      const starting = start(panelInner, closeOnScroll);
+      served = document.body.innerHTML;
+      await starting;
+    };
+
+    it("opens where the server shows the panel, silently and without a focus move", async () => {
+      await serve(defaultPanelInner, true);
+      query("#outside").focus();
+
+      await morph((host) => query("#pop", host).removeAttribute("hidden"));
+
+      expect(panel().hidden).toBe(false);
+      expect(trigger().getAttribute("aria-expanded")).toBe("true");
+      expect(document.activeElement).toBe(query("#outside"));
+      expect(capture.seen).toEqual([]);
+      query("#outside").blur();
+      window.dispatchEvent(new Event("scroll"));
+      expect(capture.reasons()).toEqual(["scroll"]);
+      trigger().click();
+      await morph((host) => query("#pop", host).setAttribute("hidden", ""));
+      expect(panel().hidden).toBe(true);
+      await morph((host) => query("#pop", host).removeAttribute("hidden"));
+      pressEscape();
+      expect(capture.reasons()).toEqual(["scroll", "user", "escape"]);
+    });
+
+    describe("on a panel that is rendered in place without an id", () => {
+      const marked = () => query("[data-stimeo--popover-target='panel']");
+      const renders = (attributes: Record<string, string>) =>
+        morph((host) => {
+          const rendered = query("#pop", host);
+          for (const name of ["id", "hidden"]) rendered.removeAttribute(name);
+          for (const [name, value] of Object.entries(attributes)) {
+            rendered.setAttribute(name, value);
+          }
+        });
+
+      describe.each<[string, Record<string, string>, Record<string, string>]>([
+        ["it never hides", {}, {}],
+        ["it hid before", { hidden: "" }, {}],
+        ["with an id now", {}, { id: "next" }],
+        ["with another data-value", { "data-value": "41" }, { "data-value": "42" }],
+      ])("starts closed where the server shows one %s", (_, before, after) => {
+        it.each([
+          ["closed", false],
+          ["open", true],
+        ])("and it is %s", async (_, isOpen) => {
+          await serve(defaultPanelInner, true);
+          await renders(before);
+          if (isOpen) trigger().click();
+          const panel = marked();
+          expect(panel.hidden).toBe(!isOpen);
+          capture.clear();
+
+          await renders(after);
+
+          expect(marked()).toBe(panel);
+          expect(panel.hidden).toBe(true);
+          expect(trigger().getAttribute("aria-expanded")).toBe("false");
+          expect(pressEscape().defaultPrevented).toBe(false);
+          panel.hidden = false;
+          window.dispatchEvent(new Event("scroll"));
+          expect(panel.hidden).toBe(false);
+          expect(capture.seen).toEqual([]);
+        });
+      });
+
+      it("opens where the server shows one that a data-value identifies", async () => {
+        await serve();
+        await renders({ "data-value": "42", hidden: "" });
+        const panel = marked();
+        expect(panel.hidden).toBe(true);
+
+        await renders({ "data-value": "42" });
+
+        expect(marked()).toBe(panel);
+        expect(panel.hidden).toBe(false);
+        expect(trigger().getAttribute("aria-expanded")).toBe("true");
+        expect(capture.seen).toEqual([]);
+      });
+
+      it("stays open where a morph renders its content alone", async () => {
+        await serve();
+        await renders({});
+        trigger().click();
+        const fresh = query("#field").cloneNode() as HTMLElement;
+        fresh.title = "Fresh";
+
+        morphElement(query("#field"), fresh);
+        await tick();
+
+        expect(query("#field").title).toBe("Fresh");
+        expect(marked().hidden).toBe(false);
+        expect(trigger().getAttribute("aria-expanded")).toBe("true");
+      });
+    });
+
+    /** Opens a modal inside the open panel. */
+    const openModalInside = async () => {
+      await serve(
+        `<div id="more-host" data-controller="stimeo--dialog">
+           <button id="more" data-stimeo--dialog-target="trigger"
+                   data-action="stimeo--dialog#open">More</button>
+           <div id="inner" role="dialog" aria-modal="true" aria-label="More" hidden
+                data-stimeo--dialog-target="dialog"><button>Done</button></div>
+         </div>`,
+        true,
+      );
+      application.register("stimeo--dialog", DialogController);
+      await tick();
+      trigger().click();
+      query("#more").click();
+      expect(query("#outside").closest("[inert]")).not.toBeNull();
+      capture.clear();
+    };
+
+    it("lets go of Escape and scroll, and of a modal inside, where the server hides the panel", async () => {
+      await openModalInside();
+
+      await morph((host) => query("#pop", host).setAttribute("hidden", "until-found"));
+
+      expect(panel().hidden).toBe(true);
+      expect(trigger().getAttribute("aria-expanded")).toBe("false");
+      expect(query("#outside").closest("[inert]")).toBeNull();
+      expect(capture.seen).toEqual([]);
+      panel().hidden = false;
+      window.dispatchEvent(new Event("scroll"));
+      pressEscape();
+      expect(panel().hidden).toBe(false);
+    });
+
+    it("holds Escape and scroll where a listener of the modal inside opens the panel again", async () => {
+      for (const dismissal of ["escape", "scroll"]) {
+        await openModalInside();
+        const reopen = () => controller().open();
+        query("#more-host").addEventListener("stimeo--dialog:close", reopen, { once: true });
+
+        await morph((host) => query("#pop", host).setAttribute("hidden", "until-found"));
+
+        expect(panel().hidden).toBe(false);
+        expect(trigger().getAttribute("aria-expanded")).toBe("true");
+        if (dismissal === "escape") pressEscape();
+        else window.dispatchEvent(new Event("scroll"));
+        expect(panel().hidden).toBe(true);
+        expect(capture.reasons()).toEqual(["api", dismissal]);
+      }
+    });
+
+    it.each([
+      ["another id", "next"],
+      ["no id", ""],
+    ])(
+      "stays closed where the server shows the former panel and marks one with %s",
+      async (_, id) => {
+        await serve();
+
+        await morph((host) => {
+          const former = query("#pop", host);
+          const next = former.cloneNode(true) as HTMLElement;
+          next.id = id;
+          former.removeAttribute("data-stimeo--popover-target");
+          former.hidden = false;
+          former.after(next);
+        });
+
+        const marked = query("[data-stimeo--popover-target='panel']");
+        expect([query("#pop").hidden, marked.hidden]).toEqual([false, true]);
+        expect(trigger().getAttribute("aria-expanded")).toBe("false");
+        expect(pressEscape().defaultPrevented).toBe(false);
+        expect(capture.seen).toEqual([]);
+      },
+    );
+
+    it("leaves a panel the page showed itself alone when a morph reaches the popover", async () => {
+      panel().hidden = false;
+
+      root().dispatchEvent(new Event("turbo:morph-element", { bubbles: true }));
+      await tick();
+
+      expect(panel().hidden).toBe(false);
+      query("#outside").click();
+      expect(capture.names()).toEqual(["close"]);
+    });
+
+    it("keeps its place on the Escape stack and its scroll dismissal when it moves", async () => {
+      await serve(defaultPanelInner, true);
+      trigger().click();
+      const onDismiss = vi.fn(() => newer.deactivate());
+      newer.activate(document, { onDismiss, regions: () => [document.body] });
+      capture.clear();
+
+      document.body.append(root());
+      await tick();
+
+      expect(panel().hidden).toBe(false);
+      expect(trigger().getAttribute("aria-expanded")).toBe("true");
+      pressEscape();
+      expect(onDismiss).toHaveBeenCalledOnce();
+      expect(capture.seen).toEqual([]);
+      window.dispatchEvent(new Event("scroll"));
+      expect(capture.reasons()).toEqual(["scroll"]);
+    });
+
+    it("shows its state on a panel that arrived as it moved", async () => {
+      trigger().click();
+      const arrived = panel().cloneNode(true) as HTMLElement;
+      arrived.hidden = true;
+      const host = root();
+
+      document.body.append(host);
+      panel().replaceWith(arrived);
+      await tick();
+
+      expect(arrived.hidden).toBe(false);
+      expect(trigger().getAttribute("aria-expanded")).toBe("true");
+      expect(capture.names()).toEqual(["open"]);
     });
   });
 

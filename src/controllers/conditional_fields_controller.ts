@@ -2,10 +2,12 @@ import { Controller } from "@hotwired/stimulus";
 import { setAttributeIfChanged } from "../utils/attribute_write";
 import { AuthoredMutationWatcher } from "../utils/authored_mutation_watcher";
 import { ownerIndex } from "../utils/event_owner";
-import { canTakeFocus } from "../utils/focus_candidate";
+import { canTakeFocus, deepActiveElement } from "../utils/focus_candidate";
 import { FormResetWatcher } from "../utils/form_reset_watcher";
+import { HeldTargets } from "../utils/held_targets";
 import { ListenerSet } from "../utils/listener_set";
 import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { dismissWithin } from "../utils/retreat_focus";
 import { TabindexLoan } from "../utils/tabindex_loan";
 
 /** Trigger controls whose live state drives region visibility. */
@@ -76,7 +78,8 @@ type ExpectedAttribute = string | null;
  * @remarks
  * Behavior only. Trigger `input` / `change`, dynamic targets and descendants,
  * condition attributes, Values, native form reset, and Turbo retained-element
- * morphs all reconcile against the live DOM. Direct writes to an input's live
+ * morphs all reconcile against the live DOM. The triggers hold form values, so a
+ * morph shows the regions for what the server renders in them. Direct writes to an input's live
  * `checked` / `value` property remain observable only when the caller also emits
  * the corresponding native event. DOM repair is silent. User input or the public
  * action dispatches `stimeo--conditional-fields:change`; a lifecycle, Value,
@@ -100,15 +103,23 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
   declare disableHiddenValue: boolean;
   declare matchValue: string;
 
-  /** Logical state last committed for each current region; rebuilt on every connect. */
-  #lastVisible = new WeakMap<HTMLElement, boolean>();
+  /** Logical state last committed for each current region. */
+  readonly #lastVisible = new WeakMap<HTMLElement, boolean>();
+  readonly #triggers = new HeldTargets<Trigger>(this, "trigger", () => this.triggerTargets);
+  readonly #regions = new HeldTargets(
+    this,
+    "region",
+    () => this.regionTargets,
+    (region) => this.#departed.add(region),
+  );
   /** Elements that left the region set, held until a pass gives back what was written on them. */
   readonly #departed = new Set<HTMLElement>();
   /** Regions whose `hidden` this controller set because their declared condition is false. */
   readonly #concealed = new WeakSet<HTMLElement>();
 
+  #connected = false;
   /** Coalesces one target/morph/mutation batch into one full DOM reconciliation. */
-  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileDom());
+  readonly #reconcile = new MorphRenderWatcher(() => this.#reconcileDom(), { acrossMoves: true });
   readonly #listeners = new ListenerSet();
   readonly #formReset = new FormResetWatcher(
     (form) => this.#hasTriggerOwnedBy(form),
@@ -122,17 +133,37 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
   /** Evaluates only events whose source is one of this instance's live trigger targets. */
   readonly #onTriggerInput = (event: Event): void => {
     const target = event.target;
-    const triggers = this.triggerTargets;
+    const triggers = this.#triggers.all;
     if (target instanceof Element && triggers.some((trigger) => trigger === target)) {
       this.#commitChange(triggers);
     }
   };
 
-  /** Reflects initial live state and opens every retained-DOM reconciliation path. */
+  /**
+   * Leaves the region that holds focus as it is through a morph, for the pass after it to move the
+   * focus before hiding it. The condition decides over its `hidden`, not the server.
+   */
+  readonly #onBeforeMorph = (event: Event): void => {
+    const { newElement } = (event as CustomEvent<{ newElement?: HTMLElement }>).detail;
+    const region = event.target as HTMLElement;
+    if (!newElement || !region.contains(deepActiveElement(document))) return;
+    if (this.#regions.includes(region) && this.#predicateFor(newElement)) {
+      newElement.hidden = region.hidden;
+    }
+  };
+
+  /**
+   * Reflects initial live state and opens every retained-DOM reconciliation path. As a morph moves
+   * the element, the state is left to the pass it resumes.
+   */
   override connect(): void {
     this.#rootTabindex.reclaim(this.element);
-    this.#lastVisible = new WeakMap();
-    this.#settle();
+    this.#connected = true;
+    this.#triggers.connect();
+    this.#regions.connect();
+    if (!this.#reconcile.isResuming(this.element)) this.#settle();
+    // A listener of a modal closed there can turn the controller off.
+    if (!this.#connected) return;
     this.#reconcile.observe(this.element);
     this.#observer.observe(this.element, {
       attributes: OBSERVED_ATTRIBUTES,
@@ -141,11 +172,13 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
     });
     this.#listeners.add(this.element, "change", this.#onTriggerInput);
     this.#listeners.add(this.element, "input", this.#onTriggerInput);
+    this.#listeners.add(this.element, "turbo:before-morph-element", this.#onBeforeMorph);
     this.#formReset.observe();
   }
 
   /** Releases all external resources and returns the temporary focus landmark loan. */
   override disconnect(): void {
+    this.#connected = false;
     this.#reconcile.disconnect();
     this.#observer.disconnect();
     this.#listeners.dispose();
@@ -159,7 +192,8 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
   }
 
   /** Reconciles after a trigger target is removed or replaced. */
-  triggerTargetDisconnected(): void {
+  triggerTargetDisconnected(trigger: Trigger): void {
+    this.#triggers.depart(trigger);
     this.#reconcile.schedule();
   }
 
@@ -171,14 +205,13 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
   /**
    * Queues a departed region for the return of its written state and reconciles the rest.
    *
-   * The return is queued rather than immediate because teardown reports every
-   * region as disconnected, and a disconnected controller leaves its derived state
-   * in the DOM. The pass that drains the queue skips an element that is still a
-   * region, which drops what teardown queued, and keeps a departure queued before
-   * a disconnect for the pass after the reconnect.
+   * The return is queued rather than immediate because a disconnected controller
+   * leaves its derived state in the DOM. The pass that drains the queue skips an
+   * element that is a region again, and a departure queued before a disconnect is
+   * kept for the pass after the reconnect.
    */
   regionTargetDisconnected(region: HTMLElement): void {
-    this.#departed.add(region);
+    this.#regions.depart(region);
     this.#reconcile.schedule();
   }
 
@@ -204,8 +237,9 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
    *
    * @stimeoRenderRoot
    */
-  #settle(triggers: Trigger[] = this.triggerTargets): RegionTransition[] {
-    const regions = this.regionTargets;
+  #settle(triggers: readonly Trigger[] = this.#triggers.all): RegionTransition[] {
+    dismissWithin(this.#regions.all.filter((region) => !this.#isVisible(region, triggers)));
+    const regions = this.#regions.all;
     const plan = new Map<HTMLElement, boolean>();
     for (const region of regions) plan.set(region, this.#isVisible(region, triggers));
     for (const departed of this.#departed) {
@@ -231,7 +265,7 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
   }
 
   /** Reports logical transitions caused by user input or the public action. */
-  #commitChange(triggers: Trigger[] = this.triggerTargets): void {
+  #commitChange(triggers: readonly Trigger[] = this.#triggers.all): void {
     for (const detail of this.#settle(triggers)) {
       this.dispatch("change", { detail });
     }
@@ -313,7 +347,7 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
   }
 
   /** Whether a region's declared condition holds across `triggers` per `match`. */
-  #isVisible(region: HTMLElement, triggers: Trigger[]): boolean {
+  #isVisible(region: HTMLElement, triggers: readonly Trigger[]): boolean {
     const predicate = this.#predicateFor(region);
     if (predicate === null) return !region.hidden;
     return (
@@ -360,7 +394,7 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
 
   /** Moves focus after the caller establishes that the active node is being hidden. */
   #moveFocus(plan: ReadonlyMap<HTMLElement, boolean>): void {
-    const destination = this.triggerTargets.find(
+    const destination = this.#triggers.all.find(
       (trigger) => canTakeFocus(trigger) && this.#survivesPlan(trigger, plan),
     );
     if (destination) {
@@ -385,8 +419,8 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
 
   /** Queues one relevant repair for a batch already separated from controller writes. */
   #onMutations(records: MutationRecord[]): void {
-    const triggers = this.triggerTargets;
-    const regions = this.regionTargets;
+    const triggers = this.#triggers.all;
+    const regions = this.#regions.all;
     if (
       records.some(
         (record) =>
@@ -399,12 +433,16 @@ export class ConditionalFieldsController extends Controller<HTMLElement> {
   }
 
   /** Whether an authored mutation target belongs to a trigger, region, or managed control. */
-  #elementAffectsState(target: Element, triggers: Trigger[], regions: HTMLElement[]): boolean {
+  #elementAffectsState(
+    target: Element,
+    triggers: readonly Trigger[],
+    regions: readonly HTMLElement[],
+  ): boolean {
     return ownerIndex(triggers, target) !== -1 || ownerIndex(regions, target) !== -1;
   }
 
   /** Whether a form owns at least one current trigger, including `form=` associations. */
   #hasTriggerOwnedBy(form: HTMLFormElement): boolean {
-    return this.triggerTargets.some((trigger) => trigger.form === form);
+    return this.#triggers.all.some((trigger) => trigger.form === form);
   }
 }

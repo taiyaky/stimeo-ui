@@ -1,23 +1,17 @@
 import { Controller } from "@hotwired/stimulus";
+import { AttributeLease } from "../utils/attribute_lease";
 import { DetachGate } from "../utils/detach_gate";
+import { tabStopsWithin } from "../utils/focus_candidate";
 import { ListenerSet } from "../utils/listener_set";
+import { MorphRenderWatcher } from "../utils/morph_render_watcher";
+import { leavePlaces, retreatFocus } from "../utils/retreat_focus";
 import { SubmissionOwner } from "../utils/submission_owner";
-import { TransientHooks } from "../utils/transient_hooks";
+import { SurfaceLease } from "../utils/surface_lease";
+import { dropCopiedBusy } from "../utils/turbo_busy";
 
-/** The hook a connection may find written by an earlier, now-gone one. */
-const TRANSIENT = new TransientHooks({ attributes: ["data-optimistic"] });
-
-/** Records that this controller wrote `hidden`, and the authored value to put back. */
-const HIDDEN_MARKER = "data-optimistic-toggled";
-
-/** The same record for `aria-busy` on the controller element. */
-const BUSY_MARKER = "data-optimistic-busy";
-
-/** Marker value standing for "the attribute was not there". */
-const AUTHORED_ABSENT = "absent";
-
-/** Marker prefix carrying the authored attribute value that follows it. */
-const AUTHORED_VALUE = "value:";
+/** What focus can go to in `faces`: a face that is a control itself, and the controls inside. */
+const controlsIn = (faces: readonly HTMLElement[]): HTMLElement[] =>
+  faces.flatMap((face) => [face, ...tabStopsWithin(face)]);
 
 /**
  * Headless **optimistic UI** for Turbo form submissions — a server-bound
@@ -30,7 +24,7 @@ const AUTHORED_VALUE = "value:";
  * listens to Turbo's own `turbo:submit-*` events.
  *
  * Markup contract (identifier: `stimeo--optimistic`):
- *   <form data-controller="stimeo--optimistic" method="post" action="/likes">
+ *   <form id="like-form" data-controller="stimeo--optimistic" method="post" action="/likes">
  *     <button type="submit" aria-label="Like">
  *       <span data-stimeo--optimistic-target="hide">♡</span>
  *       <span hidden data-stimeo--optimistic-target="show">♥</span>
@@ -48,11 +42,11 @@ const AUTHORED_VALUE = "value:";
  * failure rolls back the attributes it owns and dispatches `rollback`. Ownership is
  * released before either event is dispatched.
  *
- * Targets changed by the controller carry their authored `hidden` state in
- * `data-optimistic-toggled`. The root carries its authored `aria-busy` in
- * `data-optimistic-busy`, with an absent value recorded on a form root where
- * Turbo owns `aria-busy`. The records travel with a Turbo cache snapshot so
- * `connect()` can roll back the attributes the controller still owns.
+ * What the controller writes is leased: the `hidden` of each face it moved, with the authored
+ * value recorded in `data-<identifier>-hidden-lease`, and the element's own two attributes.
+ * The records travel with a Turbo cache snapshot, so `connect()` can roll back the attributes
+ * the controller still owns. On a form root Turbo writes `aria-busy` as well: its mark stays
+ * while the request runs, and a snapshot taken then gives it up.
  *
  * @remarks
  * Behavior only — what "optimistic" looks like is the author's markup (the
@@ -66,6 +60,11 @@ const AUTHORED_VALUE = "value:";
  * `connect()` rolls back the pending state in a restored Turbo cache snapshot.
  * An in-page move keeps a submission in flight and preserves its ownership.
  * On a real detach the listeners go with the element.
+ *
+ * **A Turbo morph leaves the optimistic state on** while the submission runs, where the element
+ * retains an authored `id` or `data-value` and all its present keys match. The faces need none. A
+ * failure then restores the faces the server rendered last. With neither identity key the element
+ * shows the server state after a morph, and its submission still ends with `commit` or `rollback`.
  */
 export class OptimisticController extends Controller<HTMLElement> {
   static override targets = ["show", "hide"];
@@ -77,6 +76,22 @@ export class OptimisticController extends Controller<HTMLElement> {
   readonly #submission = new SubmissionOwner();
   readonly #gate = new DetachGate();
   readonly #listeners = new ListenerSet();
+  /** Owns the `data-optimistic` that says a submission is under way. */
+  readonly #pending = new AttributeLease<HTMLElement>("data-optimistic", this);
+  /** Owns the element's `aria-busy` for the length of a submission. */
+  readonly #busy = new AttributeLease<HTMLElement>("aria-busy", this);
+  /** Owns the `hidden` of the faces it moved; one that goes hidden again hands focus on first. */
+  readonly #hidden = new SurfaceLease(this, (face) =>
+    retreatFocus(face, controlsIn(this.hideTargets)),
+  );
+  /** Shows the state on what a morph brought, or takes it off with the element's own hook. */
+  readonly #morphs = new MorphRenderWatcher(
+    () => {
+      if (this.#isPending) this.#apply();
+      else this.#revert();
+    },
+    { acrossMoves: true },
+  );
 
   /** True between `connect()` and `disconnect()`, so a repeat connect rewinds nothing. */
   #connected = false;
@@ -89,109 +104,87 @@ export class OptimisticController extends Controller<HTMLElement> {
     const restored = !this.#connected && !this.#gate.pending;
     this.#gate.cancel();
     this.#connected = true;
-    if (restored && this.element.hasAttribute("data-optimistic")) this.#revert();
+    if (restored && this.element.hasAttribute("data-optimistic")) {
+      this.#revert();
+      dropCopiedBusy(this.element);
+      // A listener of a modal closed there can turn the controller off.
+      if (!this.#connected) return;
+    }
     this.#listeners.add(this.element, "turbo:submit-start", this.#onSubmitStart);
     this.#listeners.add(this.element, "turbo:submit-end", this.#onSubmitEnd);
+    this.#morphs.observe(this.element);
   }
 
   override disconnect(): void {
     this.#connected = false;
     this.#listeners.dispose();
+    this.#morphs.disconnect();
     // Ownership outlives an in-page move or a `data-turbo-permanent` carry; a real detach
-    // forgets it.
+    // forgets it, and with it the end that would give everything back. A page that leaves keeps
+    // the state: Turbo copies it only then, and the copy is rolled back as it connects.
     this.#gate.disconnected(this, () => {
       this.#submission.clear();
+      if (this.element.isConnected) this.#revert();
     });
+  }
+
+  /** Gives a face that is no longer one its own `hidden` back, even after `disconnect()`. */
+  showTargetDisconnected(face: HTMLElement): void {
+    if (!this.#faces.has(face)) this.#hidden.return(face);
+  }
+
+  /** Does the same for a face of the other side. */
+  hideTargetDisconnected(face: HTMLElement): void {
+    this.showTargetDisconnected(face);
   }
 
   readonly #onSubmitStart = (event: Event): void => {
     this.#submission.begin(event);
-    // Turbo owns `aria-busy` on a form and marks it before this event, so what is
-    // there now is Turbo's, not the author's. Recording it would put Turbo's value
-    // back on a page restored mid-submit, where no terminal ever arrives to clear it.
-    if (this.element instanceof HTMLFormElement && !this.element.hasAttribute(BUSY_MARKER)) {
-      this.element.setAttribute(BUSY_MARKER, AUTHORED_ABSENT);
-    }
-    this.#write(this.element, "aria-busy", "true", BUSY_MARKER);
-    this.element.setAttribute("data-optimistic", "true");
-    for (const target of this.showTargets) this.#setHidden(target, false);
-    for (const target of this.hideTargets) this.#setHidden(target, true);
+    this.#apply();
   };
 
   readonly #onSubmitEnd = (event: Event): void => {
     const success = this.#submission.resolve(event);
     if (success === null) return;
-    if (success) {
-      // Keep the toggled faces (the server response owns the final DOM) but drop
-      // their records, so a later failure cannot revert a confirmed state.
-      this.element.removeAttribute("data-optimistic");
-      this.#restore(this.element, "aria-busy", BUSY_MARKER, "true");
-      for (const target of [...this.showTargets, ...this.hideTargets]) {
-        target.removeAttribute(HIDDEN_MARKER);
-      }
-      this.dispatch("commit");
-    } else {
-      this.#revert();
-      this.dispatch("rollback");
-    }
+    // The faces a success leaves are no longer this controller's: the server response owns the
+    // final DOM, and a later failure cannot revert a confirmed state.
+    if (success) for (const face of this.#faces) this.#hidden.adopt(face);
+    this.#revert();
+    if (success) this.dispatch("commit");
+    else this.dispatch("rollback");
   };
 
-  /** Hides or reveals a target, recording the authored `hidden` on first write. */
-  #setHidden(target: HTMLElement, hidden: boolean): void {
-    if (target.hasAttribute("hidden") === hidden) return;
-    this.#write(target, "hidden", hidden ? "" : null, HIDDEN_MARKER);
-  }
-
-  /** Writes an attribute, recording what it displaced under `marker` once. */
-  #write(element: Element, attribute: string, value: string | null, marker: string): void {
-    if (!element.hasAttribute(marker)) {
-      const authored = element.getAttribute(attribute);
-      element.setAttribute(
-        marker,
-        authored === null ? AUTHORED_ABSENT : `${AUTHORED_VALUE}${authored}`,
-      );
-    }
-    if (value === null) element.removeAttribute(attribute);
-    else element.setAttribute(attribute, value);
-  }
-
   /**
-   * Puts back the value `marker` recorded and drops the record.
-   *
-   * `written` is what this controller last put in the attribute. Anything else
-   * there now belongs to whoever wrote it — Turbo owns `aria-busy` on a form and
-   * clears it before the terminal arrives, and a consumer may have moved a face
-   * mid-flight — so the record is dropped without touching the attribute. A
-   * marker value that is neither `absent` nor `value:…` names no authored value, so
-   * the attribute goes back to being absent.
+   * Shows the optimistic state. The faces that go hand focus on to the ones that are shown then,
+   * once the modals open inside them are closed.
    */
-  #restore(element: Element, attribute: string, marker: string, written: string | null): void {
-    const recorded = element.getAttribute(marker);
-    if (recorded === null) return;
-    element.removeAttribute(marker);
-    if (element.getAttribute(attribute) !== written) return;
-    if (recorded.startsWith(AUTHORED_VALUE)) {
-      element.setAttribute(attribute, recorded.slice(AUTHORED_VALUE.length));
-      return;
-    }
-    element.removeAttribute(attribute);
+  #apply(): void {
+    this.#busy.write(this.element, "true");
+    this.#pending.write(this.element, "true");
+    for (const target of this.showTargets) this.#setHidden(target, null);
+    leavePlaces(this.hideTargets, controlsIn(this.showTargets));
+    for (const target of this.hideTargets) this.#setHidden(target, "");
   }
 
-  /**
-   * Resets the pending state and restores attributes still owned by the controller.
-   *
-   * A face can be registered on both sides, and the hide pass runs last, so what
-   * this controller wrote there is `hidden` — matching it against the reveal's
-   * absent value instead would read as someone else's write and leave the face
-   * hidden. Each target is therefore restored once, against the write it last
-   * received.
-   */
+  /** Hides or reveals a face, and leaves one alone that already is. */
+  #setHidden(face: HTMLElement, hidden: "" | null): void {
+    if (face.hasAttribute("hidden") !== (hidden !== null)) this.#hidden.write(face, hidden);
+  }
+
+  /** Puts back everything this controller wrote and nothing has written since. */
   #revert(): void {
-    TRANSIENT.reset(this.element);
-    this.#restore(this.element, "aria-busy", BUSY_MARKER, "true");
-    const hidden = new Set(this.hideTargets);
-    for (const target of new Set([...this.showTargets, ...this.hideTargets])) {
-      this.#restore(target, "hidden", HIDDEN_MARKER, hidden.has(target) ? "" : null);
-    }
+    for (const face of this.#faces) this.#hidden.return(face);
+    this.#pending.return(this.element);
+    this.#busy.return(this.element);
+  }
+
+  /** The faces, one registered on both sides once; the ones a failure shows again come first. */
+  get #faces(): ReadonlySet<HTMLElement> {
+    return new Set([...this.hideTargets, ...this.showTargets]);
+  }
+
+  /** Whether the element still shows the hook this controller wrote. */
+  get #isPending(): boolean {
+    return this.#pending.written(this.element) === this.element.getAttribute("data-optimistic");
   }
 }
